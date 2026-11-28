@@ -582,9 +582,21 @@ impl<'a> LogicalPlanner<'a> {
             .filter(|r| !r.types.is_empty())
             .filter_map(|r| r.variable.as_ref())
             .collect();
-        self.wildcard_relationships = relationships
+        let untyped: Vec<_> = relationships
             .iter()
-            .any(|r| r.types.is_empty() && r.variable.as_ref().is_none_or(|v| !typed.contains(v)));
+            .filter(|r| {
+                r.types.is_empty() && r.variable.as_ref().is_none_or(|v| !typed.contains(v))
+            })
+            .collect();
+        // An untyped relationship otherwise takes every configured type (`infer_labels`),
+        // and branching pins each branch's labels, so it plans as typed alternation.
+        self.wildcard_relationships = !untyped.is_empty()
+            && (untyped.iter().any(|r| r.length.is_some())
+                || reads_entity_whole(query)
+                || self
+                    .config
+                    .iter_relationship_mappings()
+                    .any(|(_, m)| m.source_label.is_none() || m.target_label.is_none()));
         self.rich_paths = crate::path_value::needs_values(query, self.config);
         self.plan_query(query)
     }
@@ -2477,6 +2489,33 @@ impl<'a> LogicalPlanner<'a> {
     }
 }
 
+/// Whether `query` reads a node or relationship variable whole (`RETURN a`, `collect(r)`)
+/// rather than only its properties. An untyped relationship's route returns those as
+/// records with every label's properties; typed alternation returns columns.
+fn reads_entity_whole(query: &CypherQuery) -> bool {
+    /// Names under `key`: `Variable` is a variable read as a value, `variable` one a
+    /// pattern binds (or a property reads).
+    fn names(value: &serde_json::Value, key: &str, out: &mut HashSet<String>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if let Some(serde_json::Value::String(name)) = fields.get(key) {
+                    out.insert(name.clone());
+                }
+                fields.values().for_each(|v| names(v, key, out));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| names(v, key, out)),
+            _ => {}
+        }
+    }
+    let Ok(text) = serde_json::to_value(query) else {
+        return true;
+    };
+    let (mut read, mut bound) = (HashSet::new(), HashSet::new());
+    names(&text, "Variable", &mut read);
+    names(&text, "variable", &mut bound);
+    !read.is_disjoint(&bound)
+}
+
 /// Unname every named path (`p = ...`) whose variable nothing in its query reads, so it
 /// plans as the same pattern unnamed. A path value costs an inventory of the label's
 /// nodes, read in full, that `count(*)` or a property return never looks at. Each UNION
@@ -3869,5 +3908,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// An untyped relationship plans as typed alternation, unless the query reads a node
+    /// or relationship whole or a configured type has no endpoint labels.
+    #[test]
+    fn untyped_relationships_plan_as_typed_alternation() {
+        let labeled = GraphConfig::builder()
+            .node_table("A", "id")
+            .node_table("B", "id")
+            .rel_table("T", "A", "A", "src", "dst")
+            .rel_table("L", "A", "B", "src", "dst")
+            .build()
+            .unwrap();
+        let unlabeled = GraphConfig::builder()
+            .node_table("A", "id")
+            .rel_table("T", "A", "A", "src", "dst")
+            .with_relationship_mapping(crate::config::RelationshipMapping::new("U", "src", "dst"))
+            .build()
+            .unwrap();
+        let plan = |config: &GraphConfig, query: &str| {
+            let query = parse_cypher_query(query).unwrap();
+            format!("{:?}", LogicalPlanner::new(config).plan(&query).unwrap())
+        };
+        for (config, query, records) in [
+            (&labeled, "MATCH (a:A)-[r]->(b) RETURN a.id, b.id", false),
+            (&labeled, "MATCH (a)-[]-(b:B) RETURN a.id", false),
+            (&labeled, "MATCH (a:A)-[]->(b) RETURN b", true),
+            (&labeled, "MATCH (a:A)-[r]->(b) RETURN r", true),
+            (&labeled, "MATCH (a:A)-[*1..2]->(b) RETURN b.id", true),
+            (&unlabeled, "MATCH (a:A)-[r]->(b:A) RETURN a.id", true),
+        ] {
+            let plan = plan(config, query);
+            assert_eq!(plan.contains("PathMatch"), records, "{query}: {plan}");
+        }
     }
 }

@@ -750,3 +750,97 @@ def test_trail_followed_by_same_type_hop_uses_local_expansion(use_csr, types):
     assert rows(engine.execute(reverse)) == sorted(expected)
     if use_csr:
         assert "TrailWalkExec: start=p__id" in engine.explain(reverse)
+
+
+# Two node labels and three types: T and S join A to A, L joins A to B. T has a
+# parallel edge (1->2 twice) and a self-loop (3->3).
+UNTYPED_CONFIG = (
+    GraphConfig.builder()
+    .node_table("A", "id")
+    .node_table("B", "id")
+    .rel_table("T", "A", "A", "src", "dst")
+    .rel_table("S", "A", "A", "src", "dst")
+    .rel_table("L", "A", "B", "src", "dst")
+    .build()
+)
+UNTYPED_TABLES = {
+    "A": pa.table({"id": [1, 2, 3], "name": ["x", "y", "z"]}),
+    "B": pa.table({"id": [1, 2], "name": ["b1", "b2"]}),
+    "T": pa.table({"src": [1, 1, 2, 3], "dst": [2, 2, 3, 3], "w": [5, 5, 6, 7]}),
+    "S": pa.table({"src": [1], "dst": [3], "k": ["s"]}),
+    "L": pa.table({"src": [1, 2], "dst": [1, 2]}),
+}
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize(
+    ("untyped", "typed"),
+    [
+        (
+            "(a:A)-[r]->(b:A) RETURN a.id, b.id, r.w",
+            "(a:A)-[r:T|S]->(b:A) RETURN a.id, b.id, r.w",
+        ),
+        ("(a:A)<-[]-(b:A) RETURN a.id, b.id", "(a:A)<-[:T|S]-(b:A) RETURN a.id, b.id"),
+        # Both orientations, the self-loop once and the parallel edges twice each.
+        ("(a:A)-[]-(b:A) RETURN a.id, b.id", "(a:A)-[:T|S]-(b:A) RETURN a.id, b.id"),
+        ("(a:A)-[]->(b:B) RETURN a.id, b.id", "(a:A)-[:L]->(b:B) RETURN a.id, b.id"),
+        (
+            "(a:A)-[]->(x:A)-[]->(b:A) RETURN a.id, b.id",
+            "(a:A)-[:T|S]->(x:A)-[:T|S]->(b:A) RETURN a.id, b.id",
+        ),
+        # An end without a label takes each type's own label.
+        ("(b:B)<-[]-(a) RETURN a.id, b.id", "(b:B)<-[:L]-(a) RETURN a.id, b.id"),
+        ("(a)-[]->(b) RETURN a.id, b.id", "(a)-[:T|S|L]->(b) RETURN a.id, b.id"),
+        # The typed hop in another clause stays typed.
+        (
+            "(a:A)-[:T]->(x:A) MATCH (x)-[]->(b) RETURN a.id, b.id",
+            "(a:A)-[:T]->(x:A) MATCH (x)-[:T|S|L]->(b) RETURN a.id, b.id",
+        ),
+        # After WITH, `y` is a new node, of either label, not the A before it.
+        (
+            "(y:A) WITH max(y.id) AS n MATCH (b:A)-[]->(y) RETURN n, b.id, y.id",
+            "(y:A) WITH max(y.id) AS n MATCH (b:A)-[:T|S|L]->(y) RETURN n, b.id, y.id",
+        ),
+    ],
+)
+def test_untyped_relationships_plan_as_typed_alternation(use_csr, untyped, typed):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
+    assert rows(engine.execute(f"MATCH {untyped}")) == rows(
+        engine.execute(f"MATCH {typed}")
+    )
+    plan = engine.explain(f"MATCH {untyped}")
+    physical = plan[plan.index("physical_plan") :]
+    assert "PathMatchExec" not in physical
+    assert ("CsrExpandExec" in physical) == use_csr
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # A whole node or relationship comes back as a record on this route.
+        "MATCH (a:A)-[]->(b:A) RETURN a",
+        "MATCH (a:A)-[r]->(b:A) RETURN r",
+        "MATCH (a:A)-[*1..2]->(b:A) RETURN a.id, b.id",
+    ],
+)
+def test_untyped_relationships_keep_records_where_needed(query):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=True)
+    assert "PathMatchExec" in engine.explain(query)
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Nothing reads b, so the hop used to be dropped and every A returned.
+        "MATCH (a:A)-[:M]->(b:A) RETURN a.id",
+        "MATCH (a:A)-[r:M]->(b:A) RETURN a.id, b.id",
+        "MATCH (a:A)-[:T|M]->(b:A) RETURN b.id",
+        "MATCH (a:A)-[:M*1..2]->(b:A) RETURN b.id",
+        "MATCH (a:A) WHERE (a)-[:M]->(:A) RETURN a.id",
+    ],
+)
+def test_unconfigured_relationship_types_are_named_in_the_error(use_csr, query):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
+    with pytest.raises(ValueError, match="Relationship type 'M' doesn't exist"):
+        engine.execute(query)

@@ -659,7 +659,7 @@ pub(crate) fn segment_sequences(
     for kind in types {
         let mapping = config
             .get_relationship_mapping(kind)
-            .ok_or_else(|| plan_error(format!("No mapping found for relationship type: {kind}")))?;
+            .ok_or_else(|| plan_error(crate::error::unknown_relationship_type_message(kind)))?;
         let Some((src, dst)) = mapping
             .source_label
             .as_deref()

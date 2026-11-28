@@ -82,10 +82,7 @@ impl DataFusionPlanner {
         };
 
         let rel_instance = ctx.next_relationship_instance(rel_type)?;
-        // Use case-insensitive lookups
-        let Some(rel_map) = self.config.get_relationship_mapping(rel_type) else {
-            return Ok(left_plan);
-        };
+        let rel_map = self.get_relationship_mapping(rel_type)?;
 
         // Resolves the `_temp_` variables of variable-length paths too.
         let Ok((_, node_map)) = self.get_target_node_mapping(ctx, source_variable) else {

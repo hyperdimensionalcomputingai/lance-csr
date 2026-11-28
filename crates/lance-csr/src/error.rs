@@ -92,6 +92,13 @@ pub(crate) fn unknown_node_label_message(label: &str) -> String {
     }
 }
 
+pub(crate) fn unknown_relationship_type_message(rel_type: &str) -> String {
+    format!(
+        "Relationship type '{rel_type}' doesn't exist. \
+         Register it in your GraphConfig with a relationship table"
+    )
+}
+
 impl From<datafusion_common::DataFusionError> for GraphError {
     fn from(source: datafusion_common::DataFusionError) -> Self {
         Self::DataFusion {

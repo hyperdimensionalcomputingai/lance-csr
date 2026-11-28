@@ -563,7 +563,6 @@ mod tests {
 
     #[test]
     fn test_expand_with_missing_relationship() {
-        // Test that expanding with non-existent relationship type handles gracefully
         let cfg = crate::config::GraphConfig::builder()
             .node_table("Person", "id")
             .rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")
@@ -589,16 +588,11 @@ mod tests {
             target_properties: Default::default(),
         };
 
-        let result = planner.plan(&expand);
-
-        // Should handle gracefully - either error or empty result
-        // The key is no panic
-        match result {
-            Ok(_) => {} // Graceful handling
-            Err(e) => {
-                // Should be a PlanError
-                assert!(matches!(e, crate::error::GraphError::PlanError { .. }));
-            }
-        }
+        // An unknown type is an error that names it, not a hop that is dropped.
+        let err = planner.plan(&expand).unwrap_err().to_string();
+        assert!(
+            err.contains("Relationship type 'NONEXISTENT_REL' doesn't exist"),
+            "{err}"
+        );
     }
 }
