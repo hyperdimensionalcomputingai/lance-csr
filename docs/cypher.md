@@ -160,6 +160,20 @@ RETURN length(p), nodes(p)
   once, and parallel edges stay distinct. Whole-node and path returns include the union of participating fields
   (with nulls where a label lacks a field); conflicting Arrow types for the same property name fail at planning
   time.
+- **How an untyped relationship runs** depends on what the query reads. If it reads nodes and relationships only
+  through their properties (`a.id`, `r.since`), a fixed-length untyped relationship runs exactly like the list of
+  every configured type: `(a:Account)-[r]->(b)` is planned as `[r:T|S|...]`, one branch per type that fits the
+  labels you wrote, each of which can use the CSR. If the query returns a whole node or relationship (`RETURN a`, `collect(r)`),
+  or the untyped relationship is variable-length, it runs on a slower route that builds a record for each node and
+  relationship, so that whole values carry every label's properties.
+
+!!! note "Untyped relationships cover the types in this engine's `GraphConfig`"
+
+    lance-csr learns which relationship types exist from the `GraphConfig` you pass to `CypherEngine`, not from
+    the Lance datasets. Stored CSR files (`persist_csr`) hold only the adjacency, not the schema. So when one
+    script writes the data and another queries it, the querying script must build a `GraphConfig` with every
+    relationship type it should see. Untyped relationships never match a type it leaves out, and a pattern that
+    names one, such as `[:M]`, raises `ValueError: Relationship type 'M' doesn't exist`.
 
 ### Relationship uniqueness and reuse
 

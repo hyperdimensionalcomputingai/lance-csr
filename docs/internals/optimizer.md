@@ -128,6 +128,13 @@ unrolled into the sequences of types whose endpoint labels chain, and each seque
 Combinations that the configuration can't pin down are an error rather than a guess: joining an edge type to the
 wrong node table silently matches wrong rows whenever two labels share ids.
 
+An untyped relationship branches the same way: it takes every configured type, and branching keeps the types
+whose endpoint labels fit, labelling each unlabeled end per branch. It falls back to `PathMatch` (with typed node
+records, so rows from different node tables stay apart) for every pattern in the query when the query reads a node
+or relationship variable whole, since `PathMatch` returns those as records and the branches as columns; when an
+untyped relationship is variable-length; or when a configured type has no endpoint labels, which only the Rust API
+allows.
+
 ### List comprehensions keep each row once
 
 `[p IN posts WHERE ...]` is evaluated relationally: the rows are numbered, each row's list becomes one row per element,

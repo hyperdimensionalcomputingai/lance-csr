@@ -19,7 +19,7 @@ impl DataFusionPlanner {
         self.config
             .get_relationship_mapping(rel_type)
             .ok_or_else(|| crate::error::GraphError::ConfigError {
-                message: format!("No mapping found for relationship type: {}", rel_type),
+                message: crate::error::unknown_relationship_type_message(rel_type),
                 location: snafu::Location::new(file!(), line!(), column!()),
             })
     }
@@ -129,7 +129,7 @@ mod tests {
         let planner = planner_with_basic_config();
         let err = planner.get_relationship_mapping("FRIENDS").unwrap_err();
         let msg = format!("{}", err);
-        assert!(msg.contains("No mapping found for relationship type"));
+        assert!(msg.contains("Relationship type 'FRIENDS' doesn't exist"));
         assert!(msg.contains("FRIENDS"));
     }
 

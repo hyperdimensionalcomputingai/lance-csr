@@ -373,11 +373,11 @@ def groups(meta: dict) -> list[dict]:
     }
     untyped = []
     for shape, text in untyped_shapes.items():
-        # Untyped queries assert no operator yet, so the group runs on main.
-        forms = [("typed", ":T|S", expand), ("untyped", "", None)]
+        # Between two Accounts, an untyped hop is planned as `[:T|S]`, on the CSR.
+        forms = [("typed", ":T|S", expand), ("untyped", "", expand)]
         if shape == "hop":
-            forms = [("typed", "r:T|S", expand), ("untyped", "r", None)]
-            forms.append(("anonymous", "", None))  # no variable: also untyped
+            forms = [("typed", "r:T|S", expand), ("untyped", "r", expand)]
+            forms.append(("anonymous", "", expand))  # no variable: also untyped
         for form, rel, operator in forms:
             untyped.append(
                 q(
