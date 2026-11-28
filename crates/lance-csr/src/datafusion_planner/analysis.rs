@@ -23,13 +23,6 @@ pub struct QueryAnalysis {
     pub required_datasets: HashSet<String>,
 }
 
-#[derive(Default)]
-pub(crate) struct RelationshipTypes {
-    /// Fixed-length variables read by labels/type, including their WITH names.
-    pub(crate) requested: HashSet<String>,
-    pub(crate) columns: crate::path_value::TypeColumns,
-}
-
 /// Represents a single relationship expansion with a unique instance ID
 #[derive(Debug, Clone)]
 pub struct RelationshipInstance {
@@ -44,7 +37,8 @@ pub struct RelationshipInstance {
 /// Planning context that tracks state during plan building
 pub struct PlanningContext<'a> {
     pub analysis: &'a QueryAnalysis,
-    pub(crate) introspection: Option<&'a RelationshipTypes>,
+    /// Variables whose fixed-length type is read, including names introduced by WITH.
+    pub(crate) requested_types: Option<&'a HashSet<String>>,
     pub(crate) path_sources: crate::path_inventory::SourceBatches,
     pub(crate) relationship_instance_idx: HashMap<String, usize>,
     /// Element rows of the list comprehensions being built, innermost last.
@@ -55,17 +49,11 @@ impl<'a> PlanningContext<'a> {
     pub fn new(analysis: &'a QueryAnalysis) -> Self {
         Self {
             analysis,
-            introspection: None,
+            requested_types: None,
             path_sources: Default::default(),
             relationship_instance_idx: HashMap::new(),
             comprehension_elements: Vec::new(),
         }
-    }
-
-    pub(crate) fn type_columns(&self) -> crate::path_value::TypeColumns {
-        self.introspection
-            .map(|info| info.columns)
-            .unwrap_or_default()
     }
 
     /// Skip the relationship instances that `planned` would take beyond `built`, as when
@@ -135,12 +123,12 @@ pub(crate) fn variable_length_target_label(
 }
 
 pub fn analyze(logical_plan: &LogicalOperator) -> Result<QueryAnalysis> {
-    analyze_with_types(logical_plan, &mut RelationshipTypes::default())
+    analyze_with_types(logical_plan, &mut HashSet::new())
 }
 
 pub(crate) fn analyze_with_types(
     logical_plan: &LogicalOperator,
-    types: &mut RelationshipTypes,
+    types: &mut HashSet<String>,
 ) -> Result<QueryAnalysis> {
     let mut analysis = QueryAnalysis::default();
     let mut rel_counter: HashMap<String, usize> = HashMap::new();
@@ -150,26 +138,17 @@ pub(crate) fn analyze_with_types(
 }
 
 /// Record consumers before visiting their input, so each WITH rename can carry
-/// demand back to the original hop in the existing analysis walk. The same walk notes
-/// the names in expressions, which can start an unaliased column's name.
-fn note_relationship_types(op: &LogicalOperator, types: &mut RelationshipTypes) {
+/// demand back to the original hop in the existing analysis walk.
+fn note_relationship_types(op: &LogicalOperator, requested: &mut HashSet<String>) {
     use crate::ast::{transform_boolean_values, transform_value, ValueExpression as V};
-    let requested = &mut types.requested;
-    let names = &mut types.columns;
-    let mut note = |value: &mut V| match value {
-        V::ScalarFunction { name, args } => {
-            names.note(name);
+    let mut note = |value: &mut V| {
+        if let V::ScalarFunction { name, args } = value {
             if name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("labels") {
                 if let [V::Variable(variable)] = args.as_slice() {
                     requested.insert(variable.to_lowercase());
                 }
             }
         }
-        V::AggregateFunction { name, .. } | V::Variable(name) | V::LocalVariable(name) => {
-            names.note(name)
-        }
-        V::Property(property) => names.note(&property.variable),
-        _ => {}
     };
     match op {
         LogicalOperator::Filter { predicate, .. } => {
@@ -210,131 +189,14 @@ fn note_relationship_types(op: &LogicalOperator, types: &mut RelationshipTypes) 
     }
 }
 
-/// Note the names `op` binds, which start the names of its columns.
-fn note_identifiers(op: &LogicalOperator, names: &mut crate::path_value::TypeColumns) {
-    let mut note = |name: &str| names.note(name);
-    match op {
-        LogicalOperator::ScanByLabel {
-            variable, label, ..
-        } => {
-            note(variable);
-            note(label);
-        }
-        LogicalOperator::Unwind { alias, label, .. } => {
-            note(alias);
-            label.iter().for_each(|label| note(label));
-        }
-        LogicalOperator::Expand {
-            source_variable,
-            target_variable,
-            target_label,
-            relationship_types,
-            relationship_variable,
-            ..
-        }
-        | LogicalOperator::VariableLengthExpand {
-            source_variable,
-            target_variable,
-            target_label,
-            relationship_types,
-            relationship_variable,
-            ..
-        } => {
-            note(source_variable);
-            note(target_variable);
-            note(target_label);
-            relationship_types.iter().for_each(|kind| note(kind));
-            relationship_variable.iter().for_each(|r| note(r));
-        }
-        LogicalOperator::Project { projections, .. } => {
-            projections
-                .iter()
-                .filter_map(|p| p.alias.as_deref())
-                .for_each(&mut note);
-        }
-        LogicalOperator::PathMatch { path, .. } => {
-            path.variable.iter().for_each(|p| note(p));
-            let nodes =
-                std::iter::once(&path.start_node).chain(path.segments.iter().map(|s| &s.end_node));
-            for node in nodes {
-                node.variable
-                    .iter()
-                    .chain(&node.labels)
-                    .for_each(|n| note(n));
-            }
-            for segment in &path.segments {
-                let relationship = &segment.relationship;
-                relationship
-                    .variable
-                    .iter()
-                    .chain(&relationship.types)
-                    .for_each(|n| note(n));
-            }
-        }
-        LogicalOperator::ShortestPath {
-            source_variable,
-            target_variable,
-            relationship_type,
-            path_variable,
-            ..
-        } => {
-            for name in [
-                source_variable,
-                target_variable,
-                relationship_type,
-                path_variable,
-            ] {
-                note(name);
-            }
-        }
-        LogicalOperator::OptionalMatch { keys, .. } => keys.iter().for_each(|k| note(k)),
-        LogicalOperator::ListComprehension {
-            variable,
-            label,
-            output,
-            ..
-        } => {
-            note(variable);
-            note(output);
-            label.iter().for_each(|label| note(label));
-        }
-        LogicalOperator::PathExists {
-            start,
-            hops,
-            end,
-            mark,
-            ..
-        } => {
-            note(start);
-            note(mark);
-            end.iter().for_each(|end| note(end));
-            for (kind, _, label) in hops {
-                note(kind);
-                note(label);
-            }
-        }
-        LogicalOperator::SingleRow
-        | LogicalOperator::QueryUnion { .. }
-        | LogicalOperator::Filter { .. }
-        | LogicalOperator::Join { .. }
-        | LogicalOperator::Distinct { .. }
-        | LogicalOperator::Sort { .. }
-        | LogicalOperator::Offset { .. }
-        | LogicalOperator::Limit { .. }
-        | LogicalOperator::Union { .. }
-        | LogicalOperator::ComprehensionElement => {}
-    }
-}
-
 /// Recursively analyze operators to build QueryAnalysis
 fn analyze_operator(
     op: &LogicalOperator,
     analysis: &mut QueryAnalysis,
     rel_counter: &mut HashMap<String, usize>,
-    types: &mut RelationshipTypes,
+    types: &mut HashSet<String>,
 ) -> Result<()> {
     note_relationship_types(op, types);
-    note_identifiers(op, &mut types.columns);
     match op {
         LogicalOperator::ScanByLabel {
             variable, label, ..

@@ -71,12 +71,13 @@ impl DataFusionPlanner {
         let Some(variable) = variable else {
             return Ok(plan);
         };
-        if !ctx.introspection.is_some_and(|info| {
-            !info.requested.is_empty() && info.requested.contains(&variable.to_lowercase())
-        }) {
+        if !ctx
+            .requested_types
+            .is_some_and(|vars| vars.contains(&variable.to_lowercase()))
+        {
             return Ok(plan);
         }
-        let column = ctx.type_columns().name(variable);
+        let column = crate::path_value::relationship_type_column(variable);
         let schema = plan.schema();
         if schema.has_column_with_unqualified_name(&column) {
             return Ok(plan);

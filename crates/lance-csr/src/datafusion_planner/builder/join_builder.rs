@@ -143,7 +143,7 @@ impl DataFusionPlanner {
             // A neighbour that fails the filter is skipped, and a row left with none keeps
             // one row of nulls: exactly a moved filter in an outer hop.
             Some(predicate) => {
-                let expr = self.boolean_expr(predicate, hop.schema(), ctx.type_columns())?;
+                let expr = self.boolean_expr(predicate, hop.schema())?;
                 // A predicate can read the relationship type that build_expand adds
                 // above this bare hop. Let the ordinary optional join bind it there.
                 if expr

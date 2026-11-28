@@ -215,12 +215,11 @@ impl DataFusionPlanner {
         let mut aggregates = Vec::new();
 
         let schema = input_plan.schema().clone();
-        let types = ctx.type_columns();
         let bound: Vec<ProjectionItem> = projections
             .iter()
             .map(|p| {
                 let (expression, used_type_column) =
-                    bind_value_with_type_column(&p.expression, &schema, types);
+                    bind_value_with_type_column(&p.expression, &schema);
                 let alias = p
                     .alias
                     .as_ref()
@@ -239,7 +238,7 @@ impl DataFusionPlanner {
         let mut late = Vec::new();
         for p in projections {
             // Grouping by a node groups by all its columns (`WITH b, count(*) AS n`).
-            if let Some(columns) = Self::entity_columns(&schema, &p.expression, None, types) {
+            if let Some(columns) = Self::entity_columns(&schema, &p.expression, None) {
                 let ValueExpression::Variable(var) = &p.expression else {
                     return Err(crate::error::GraphError::internal(
                         "entity_columns matched a variable",
@@ -271,7 +270,7 @@ impl DataFusionPlanner {
                 let first = aggregates.len();
                 split_aggregates(&mut rewritten, &mut aggregates);
                 for (column, aggregate) in &aggregates[first..] {
-                    let mut aggregate = self.value_expr(aggregate, &schema, types)?;
+                    let mut aggregate = self.value_expr(aggregate, &schema)?;
                     if let datafusion::logical_expr::Expr::AggregateFunction(f) = &mut aggregate {
                         // collect() gathers in the order of a preceding `WITH ... ORDER BY`.
                         if f.func.name() == "array_agg" && !f.params.distinct {
@@ -297,7 +296,7 @@ impl DataFusionPlanner {
                     }
                 }
                 // Group expressions: use raw expression for grouping, no alias
-                group_exprs.push(self.value_expr(&p.expression, &schema, types)?);
+                group_exprs.push(self.value_expr(&p.expression, &schema)?);
             }
         }
         late.extend(late_properties);
@@ -306,8 +305,7 @@ impl DataFusionPlanner {
         let mut final_projection = Vec::new();
         let mut agg_idx = 0;
         for p in projections {
-            if let Some(columns) =
-                Self::entity_columns(&schema, &p.expression, p.alias.as_deref(), types)
+            if let Some(columns) = Self::entity_columns(&schema, &p.expression, p.alias.as_deref())
             {
                 // After grouping, the node's columns are plain group columns of the same names.
                 for c in columns {

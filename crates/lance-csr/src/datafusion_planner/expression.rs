@@ -35,21 +35,16 @@ impl super::DataFusionPlanner {
         &self,
         expr: &ValueExpression,
         schema: &datafusion::common::DFSchema,
-        types: crate::path_value::TypeColumns,
     ) -> crate::error::Result<Expr> {
-        self.resolve_expr(to_df_value_expr(&bind_value(expr, schema, types)), schema)
+        self.resolve_expr(to_df_value_expr(&bind_value(expr, schema)), schema)
     }
 
     pub(crate) fn boolean_expr(
         &self,
         expr: &BooleanExpression,
         schema: &datafusion::common::DFSchema,
-        types: crate::path_value::TypeColumns,
     ) -> crate::error::Result<Expr> {
-        self.resolve_expr(
-            to_df_boolean_expr(&bind_boolean(expr, schema, types)),
-            schema,
-        )
+        self.resolve_expr(to_df_boolean_expr(&bind_boolean(expr, schema)), schema)
     }
     pub(crate) fn unresolved_value_expr(&self, value: &ValueExpression) -> Expr {
         self.type_parameters(to_df_value_expr(value))
@@ -560,9 +555,8 @@ fn cast_to(expr: Expr, data_type: arrow_schema::DataType) -> Expr {
 pub(crate) fn bind_value(
     expr: &ValueExpression,
     schema: &datafusion::common::DFSchema,
-    types: crate::path_value::TypeColumns,
 ) -> ValueExpression {
-    bind_value_with_type_column(expr, schema, types).0
+    bind_value_with_type_column(expr, schema).0
 }
 
 /// Also report whether binding introduced a private relationship-type column.
@@ -570,7 +564,6 @@ pub(crate) fn bind_value(
 pub(crate) fn bind_value_with_type_column(
     expr: &ValueExpression,
     schema: &datafusion::common::DFSchema,
-    types: crate::path_value::TypeColumns,
 ) -> (ValueExpression, bool) {
     let has = |name: &str| schema.has_column_with_unqualified_name(name);
     let entity_properties = |var: &str| {
@@ -651,7 +644,7 @@ pub(crate) fn bind_value_with_type_column(
                 }
             }
         }
-        _ => used_type_column |= bind_relationship_type(e, schema, types),
+        _ => used_type_column |= bind_relationship_type(e, schema),
     });
     (expr, used_type_column)
 }
@@ -662,7 +655,6 @@ pub(crate) fn bind_value_with_type_column(
 fn bind_relationship_type(
     expr: &mut ValueExpression,
     schema: &datafusion::common::DFSchema,
-    types: crate::path_value::TypeColumns,
 ) -> bool {
     let ValueExpression::ScalarFunction { name, args } = expr else {
         return false;
@@ -675,7 +667,7 @@ fn bind_relationship_type(
     let [ValueExpression::Variable(var)] = args.as_slice() else {
         return false;
     };
-    let column = types.name(var);
+    let column = crate::path_value::relationship_type_column(var);
     if schema.has_column_with_unqualified_name(&var.to_lowercase())
         || !schema.has_column_with_unqualified_name(&column)
     {
@@ -706,7 +698,6 @@ pub(crate) fn bind_dropped_relationship_types(
     expr: &mut ValueExpression,
     projected: &datafusion::common::DFSchema,
     input: &datafusion::common::DFSchema,
-    types: crate::path_value::TypeColumns,
 ) {
     crate::ast::transform_value(expr, &mut |e| {
         if let ValueExpression::ScalarFunction { args, .. } = e {
@@ -716,7 +707,7 @@ pub(crate) fn bind_dropped_relationship_types(
                 }
             }
         }
-        bind_relationship_type(e, input, types);
+        bind_relationship_type(e, input);
     });
 }
 
@@ -724,10 +715,9 @@ pub(crate) fn bind_dropped_relationship_types(
 pub(crate) fn bind_boolean(
     expr: &BooleanExpression,
     schema: &datafusion::common::DFSchema,
-    types: crate::path_value::TypeColumns,
 ) -> BooleanExpression {
     let mut expr = expr.clone();
-    crate::ast::transform_boolean_values(&mut expr, &mut |v| *v = bind_value(v, schema, types));
+    crate::ast::transform_boolean_values(&mut expr, &mut |v| *v = bind_value(v, schema));
     expr
 }
 

@@ -1684,6 +1684,104 @@ mod tests {
     use super::*;
     use crate::config::GraphConfig;
 
+    async fn relationship_type_frame(returns: &str) -> datafusion::dataframe::DataFrame {
+        use arrow_array::{ArrayRef, Int64Array};
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("Likes", "Person", "Person", "src", "dst")
+            .rel_table("Knows", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        let values = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let nodes = RecordBatch::try_from_iter([("id", values(vec![1, 2, 3]))]).unwrap();
+        let edge = |dst| {
+            RecordBatch::try_from_iter([("src", values(vec![1])), ("dst", values(vec![dst]))])
+                .unwrap()
+        };
+        let query = CypherQuery::new(&format!(
+            "MATCH (:Person)-[r:Likes|Knows]->(:Person) {returns}"
+        ))
+        .unwrap()
+        .with_config(config);
+        let (catalog, ctx) = query
+            .build_catalog_and_context_from_datasets(HashMap::from([
+                ("Person".into(), nodes),
+                ("Likes".into(), edge(2)),
+                ("Knows".into(), edge(3)),
+            ]))
+            .await
+            .unwrap();
+        query
+            .dataframe_with_catalog_and_context(Arc::new(catalog), ctx)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn relationship_type_column_is_computed_in_each_branch() {
+        use arrow_array::cast::AsArray;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::logical_expr::LogicalPlan;
+        let frame =
+            relationship_type_frame("RETURN r.dst AS target, type(r) AS kind ORDER BY target")
+                .await;
+        let mut branches = 0;
+        frame
+            .logical_plan()
+            .apply(|node| {
+                if let LogicalPlan::Union(union) = node {
+                    for branch in &union.inputs {
+                        assert!(branch
+                            .schema()
+                            .has_column_with_unqualified_name("__lance_csr_type__r"));
+                        branches += 1;
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(branches, 2);
+        let result = collect_batch(frame).await.unwrap();
+        // In target order the edge to 2 is Likes, and the edge to 3 is Knows.
+        assert_eq!(
+            result
+                .column(1)
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("Likes"), Some("Knows")]
+        );
+    }
+
+    #[tokio::test]
+    async fn relationship_type_column_is_dropped_from_returned_edge() {
+        let frame = relationship_type_frame("RETURN r, type(r) AS kind").await;
+        assert_eq!(frame.schema().field_names(), ["r__src", "r__dst", "kind"]);
+    }
+
+    #[tokio::test]
+    async fn relationship_type_orders_rows_after_projection_drops_edge() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        for (order, expected) in [("ASC", [3, 2]), ("DESC", [2, 3])] {
+            let frame = relationship_type_frame(&format!(
+                "WITH r AS e RETURN e.dst AS target ORDER BY type(e) {order}"
+            ))
+            .await;
+            let result = collect_batch(frame).await.unwrap();
+            assert_eq!(result.schema().fields().len(), 1);
+            assert_eq!(result.schema().field(0).name(), "target");
+            assert_eq!(
+                result
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .as_ref(),
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn union_distinct_all_and_schema_validation_execute() {
         use arrow_array::{Int64Array, RecordBatch};

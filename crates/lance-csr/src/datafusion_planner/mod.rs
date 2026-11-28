@@ -93,28 +93,24 @@ impl DataFusionPlanner {
 impl GraphPhysicalPlanner for DataFusionPlanner {
     fn plan(&self, logical_plan: &LogicalOperator) -> Result<LogicalPlan> {
         // Phase 1: Analyze query structure
-        let mut types = analysis::RelationshipTypes::default();
+        let mut types = std::collections::HashSet::new();
         let analysis = analysis::analyze_with_types(logical_plan, &mut types)?;
 
         // Phase 2: Build execution plan with context
         let mut ctx = PlanningContext::new(&analysis);
-        ctx.introspection = Some(&types);
+        ctx.requested_types = (!types.is_empty()).then_some(&types);
         let plan = self.build_operator(&mut ctx, logical_plan)?;
-        self.drop_relationship_types(plan, types.columns)
+        self.drop_relationship_types(plan)
     }
 }
 
 impl DataFusionPlanner {
     /// `plan` without the relationship type columns (see `with_relationship_type`) that a
     /// returned relationship carries along with its properties: they are not results.
-    pub(crate) fn drop_relationship_types(
-        &self,
-        plan: LogicalPlan,
-        types: crate::path_value::TypeColumns,
-    ) -> Result<LogicalPlan> {
+    pub(crate) fn drop_relationship_types(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
         use datafusion::common::Column;
         use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
-        let internal = |name: &str| types.contains(name);
+        let internal = |name: &str| name.starts_with(crate::path_value::RELATIONSHIP_TYPE_PREFIX);
         if !plan.schema().fields().iter().any(|f| internal(f.name())) {
             return Ok(plan);
         }

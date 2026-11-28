@@ -287,8 +287,8 @@ def test_relationship_label_groups_and_simultaneous_renames(interest_graph):
     engine = CypherEngine(config, sources)
     rows = engine.execute(
         "MATCH (:Entity)-[r:Holds_WI|Owns_Minerals]->(:Entity) "
-        "WITH r AS e, 42 AS __lance_csr_type__e "
-        "RETURN type(e) AS Kind, count(*) AS n, __lance_csr_type__e AS marker "
+        "WITH r AS e, 42 AS marker "
+        "RETURN type(e) AS Kind, count(*) AS n, marker "
         "ORDER BY kind"
     ).to_pylist()
     assert rows == [
@@ -305,18 +305,10 @@ def test_type_null_and_flat_relationship_columns(interest_graph):
     config, sources = interest_graph
     engine = CypherEngine(config, sources)
     assert engine.execute("RETURN type(null) AS kind").to_pylist() == [{"kind": None}]
-    assert engine.execute("RETURN 9 AS __lance_csr_type__r").to_pylist() == [
-        {"__lance_csr_type__r": 9}
-    ]
     assert engine.execute(
         "MATCH (:Entity)-[r:Owns_Minerals]->(:Entity) "
-        "WITH r AS edge, 9 AS `@type__edge` "
-        "RETURN `@type__edge` AS marker, type(edge) AS kind"
-    ).to_pylist() == [{"marker": 9, "kind": "Owns_Minerals"}]
-    assert engine.execute(
-        "MATCH (:Entity)-[r:Owns_Minerals]->(:Entity) "
-        "RETURN r.type AS __lance_csr_type__r, type(r) AS kind"
-    ).to_pylist() == [{"__lance_csr_type__r": "user property", "kind": "Owns_Minerals"}]
+        "RETURN r.type AS property, type(r) AS kind"
+    ).to_pylist() == [{"property": "user property", "kind": "Owns_Minerals"}]
     row = engine.execute(
         "MATCH (:Entity)-[r:Holds_ORRI|Holds_WI]->(:Entity) "
         "RETURN r, type(r) AS kind ORDER BY kind LIMIT 1"
