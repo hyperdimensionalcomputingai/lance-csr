@@ -2505,11 +2505,18 @@ pub struct CsrExpandExec {
     degrees: bool,
     /// Keep each input row without a neighbour once, with null added columns.
     outer: bool,
+    /// Most rows a partition emits, from a `LIMIT` that DataFusion pushed down.
+    fetch: Option<usize>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
 impl CsrExpandExec {
+    fn limited(mut self, fetch: Option<usize>) -> Self {
+        self.fetch = fetch;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         input: Arc<dyn ExecutionPlan>,
@@ -2547,6 +2554,7 @@ impl CsrExpandExec {
             traversal,
             degrees,
             outer,
+            fetch: None,
             schema,
             properties,
         }
@@ -3134,6 +3142,9 @@ impl DisplayAs for CsrExpandExec {
         if self.outer {
             write!(f, ", outer")?;
         }
+        if let Some(fetch) = self.fetch {
+            write!(f, ", fetch={fetch}")?;
+        }
         Ok(())
     }
 }
@@ -3190,8 +3201,37 @@ impl ExecutionPlan for CsrExpandExec {
             .into_iter()
             .next()
             .expect("CsrExpandExec has one child");
-        Ok(Arc::new(Self::new(
-            input,
+        Ok(Arc::new(
+            Self::new(
+                input,
+                self.key_column.clone(),
+                self.adjacency.clone(),
+                self.target.clone(),
+                self.edge.clone(),
+                self.target_filter.clone(),
+                self.edge_filter.clone(),
+                self.closing_column.clone(),
+                self.traversal.clone(),
+                self.degrees,
+                self.outer,
+                self.schema.clone(),
+            )
+            .limited(self.fetch),
+        ))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
+    }
+
+    /// Stop after `limit` rows per partition. A count's degree batch has one row per
+    /// input row, so a limit can't stop it early; DataFusion keeps its own limit there.
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        if self.degrees {
+            return None;
+        }
+        let plan = Self::new(
+            self.input.clone(),
             self.key_column.clone(),
             self.adjacency.clone(),
             self.target.clone(),
@@ -3203,7 +3243,8 @@ impl ExecutionPlan for CsrExpandExec {
             self.degrees,
             self.outer,
             self.schema.clone(),
-        )))
+        );
+        Some(Arc::new(plan.limited(limit)))
     }
 
     fn execute(
@@ -3277,155 +3318,186 @@ impl ExecutionPlan for CsrExpandExec {
         let traversal = self.traversal.clone();
         let degrees = self.degrees;
         let outer = self.outer;
+        // Under a pushed-down limit, a chunk asks for no more rows than are still owed, so
+        // a `LIMIT 10` fetches target columns for 10 rows, not a batch. Not when a filter
+        // drops rows after expansion: chunks that small would each pay a fetch for a few
+        // rows, so those chunks keep the batch size and the limit only stops the stream.
+        let size_to_limit = self.target_filter.is_none() && self.edge_filter.is_none();
+        let cut = |batch: RecordBatch, remaining: &mut Option<usize>| match remaining {
+            Some(rows) => {
+                let batch = batch.slice(0, batch.num_rows().min(*rows));
+                *rows -= batch.num_rows();
+                batch
+            }
+            None => batch,
+        };
         // Keep one input and one materialization in flight per partition. A hub's
         // remaining neighbours stay in the immutable adjacency until the next poll.
-        let stream = futures::stream::try_unfold((input, None), move |(mut input, mut pending)| {
-            let (adjacency, target, edge, target_filter, schema) = (
-                adjacency.clone(),
-                target.clone(),
-                edge.clone(),
-                target_filter.clone(),
-                schema.clone(),
-            );
-            let (edge_filter, edge_state) = (edge_filter.clone(), edge_state.clone());
-            let (target_state, scan_columns) = (target_state.clone(), scan_columns.clone());
-            let edge_columns_state = edge_columns_state.clone();
-            let traversal = traversal.clone();
-            async move {
-                loop {
-                    if pending.is_none() {
-                        let Some(batch) = input.next().await else {
+        let state = (input, None, self.fetch);
+        let stream =
+            futures::stream::try_unfold(state, move |(mut input, mut pending, mut remaining)| {
+                let (adjacency, target, edge, target_filter, schema) = (
+                    adjacency.clone(),
+                    target.clone(),
+                    edge.clone(),
+                    target_filter.clone(),
+                    schema.clone(),
+                );
+                let (edge_filter, edge_state) = (edge_filter.clone(), edge_state.clone());
+                let (target_state, scan_columns) = (target_state.clone(), scan_columns.clone());
+                let edge_columns_state = edge_columns_state.clone();
+                let traversal = traversal.clone();
+                async move {
+                    loop {
+                        if remaining == Some(0) {
                             return Ok(None);
+                        }
+                        let chunk_rows = match remaining {
+                            Some(rows) if size_to_limit => rows.min(batch_size),
+                            _ => batch_size,
                         };
-                        let mut expansion =
-                            BatchExpansion::try_new(batch?, key_index, closing_index)?;
-                        expansion.edge_rows = edge.is_some();
-                        let rows = expansion.keys.len();
-                        expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
-                        expansion.matched = outer.then(|| vec![false; rows]);
-                        let undecided = edges_known && edge_columns_state.columns.get().is_none();
-                        if let Some(edge) = edge.as_deref().filter(|_| undecided) {
-                            let keys = expansion.keys.iter().flatten();
-                            let expected: u64 =
-                                keys.map(|key| adjacency.degree_bound(key) as u64).sum();
-                            edge_columns_state
-                                .read_once(edge, 0, edge_scan_after.saturating_sub(expected))
-                                .await
-                                .map_err(|e| {
-                                    datafusion::common::DataFusionError::External(Box::new(e))
-                                })?;
-                        }
-                        pending = Some(expansion);
-                    }
-                    let expansion = pending.as_mut().expect("input batch just set");
-                    // Once built, the mask filters edges during expansion instead.
-                    let mask = edge_filter.as_ref().and(edge_state.mask.get().cloned());
-                    let mut filter = if mask.is_some() {
-                        None
-                    } else {
-                        edge_filter.as_deref()
-                    };
-                    expansion.edge_mask = mask;
-                    let chunk = match &traversal {
-                        Some(walk) => {
-                            expansion
-                                .next_path_chunk(walk, target.as_deref(), batch_size)
-                                .await
-                        }
-                        None => {
-                            expansion
-                                .next_chunk(&adjacency, target.as_deref(), batch_size)
-                                .await
-                        }
-                    };
-                    if chunk.rows.is_empty() {
-                        let done = pending.take().expect("input batch just set");
-                        if let Some(batch) = done.unmatched_batch(&schema)? {
-                            return Ok(Some((batch, (input, None))));
-                        }
-                        if let Some(batch) = done.degree_batch(&schema)? {
-                            return Ok(Some((batch, (input, None))));
-                        }
-                        continue;
-                    }
-                    let mut chunk = chunk;
-                    if let (Some(edge), Some(compiled)) = (&edge, filter) {
-                        // Decide before fetching: a chunk that crosses the threshold is
-                        // filtered by the new mask, without its own scattered fetch.
-                        // Same rule as `EdgeFilterState::mask_if_due`, kept inline: awaiting
-                        // that helper here slowed IC12 by 10% and custom query 30 by 6%.
-                        use std::sync::atomic::Ordering::Relaxed;
-                        let expanded = chunk.rows.len() as u64;
-                        if edge_state.expanded.fetch_add(expanded, Relaxed) + expanded >= mask_after
-                        {
-                            let _building = edge_state.building.lock().await;
-                            if edge_state.mask.get().is_none() {
-                                let mask = edge.rows.mask(compiled).await.map_err(|e| {
-                                    datafusion::common::DataFusionError::External(Box::new(e))
-                                })?;
-                                let _ = edge_state.mask.set(Arc::new(mask));
-                            }
-                        }
-                        if let Some(mask) = edge_state.mask.get() {
-                            let keep: Vec<bool> =
-                                chunk.edge_rows.iter().map(|&r| mask.contains(r)).collect();
-                            chunk.retain(&keep);
-                            filter = None;
-                        }
-                    }
-                    if let Some(target) = target.as_deref().filter(|_| !scan_columns.is_empty()) {
-                        // Same decision as the edge mask: this chunk already uses the read.
-                        use std::sync::atomic::Ordering::Relaxed;
-                        let fetched = chunk.target_positions.len() as u64;
-                        if target_state.columns.get().is_none()
-                            && target_state.fetched.fetch_add(fetched, Relaxed) + fetched
-                                >= scan_after
-                        {
-                            let _building = target_state.building.lock().await;
-                            if target_state.columns.get().is_none() {
-                                let columns =
-                                    target.rows.scan_columns(&scan_columns).await.map_err(|e| {
+                        if pending.is_none() {
+                            let Some(batch) = input.next().await else {
+                                return Ok(None);
+                            };
+                            let mut expansion =
+                                BatchExpansion::try_new(batch?, key_index, closing_index)?;
+                            expansion.edge_rows = edge.is_some();
+                            let rows = expansion.keys.len();
+                            expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
+                            expansion.matched = outer.then(|| vec![false; rows]);
+                            let undecided =
+                                edges_known && edge_columns_state.columns.get().is_none();
+                            if let Some(edge) = edge.as_deref().filter(|_| undecided) {
+                                let keys = expansion.keys.iter().flatten();
+                                let expected: u64 =
+                                    keys.map(|key| adjacency.degree_bound(key) as u64).sum();
+                                edge_columns_state
+                                    .read_once(edge, 0, edge_scan_after.saturating_sub(expected))
+                                    .await
+                                    .map_err(|e| {
                                         datafusion::common::DataFusionError::External(Box::new(e))
                                     })?;
-                                let _ = target_state.columns.set(columns.map(Arc::new));
+                            }
+                            pending = Some(expansion);
+                        }
+                        let expansion = pending.as_mut().expect("input batch just set");
+                        // Once built, the mask filters edges during expansion instead.
+                        let mask = edge_filter.as_ref().and(edge_state.mask.get().cloned());
+                        let mut filter = if mask.is_some() {
+                            None
+                        } else {
+                            edge_filter.as_deref()
+                        };
+                        expansion.edge_mask = mask;
+                        let chunk = match &traversal {
+                            Some(walk) => {
+                                expansion
+                                    .next_path_chunk(walk, target.as_deref(), chunk_rows)
+                                    .await
+                            }
+                            None => {
+                                expansion
+                                    .next_chunk(&adjacency, target.as_deref(), chunk_rows)
+                                    .await
+                            }
+                        };
+                        if chunk.rows.is_empty() {
+                            let done = pending.take().expect("input batch just set");
+                            if let Some(batch) = done.unmatched_batch(&schema)? {
+                                let batch = cut(batch, &mut remaining);
+                                return Ok(Some((batch, (input, None, remaining))));
+                            }
+                            if let Some(batch) = done.degree_batch(&schema)? {
+                                return Ok(Some((batch, (input, None, remaining))));
+                            }
+                            continue;
+                        }
+                        let mut chunk = chunk;
+                        if let (Some(edge), Some(compiled)) = (&edge, filter) {
+                            // Decide before fetching: a chunk that crosses the threshold is
+                            // filtered by the new mask, without its own scattered fetch.
+                            // Same rule as `EdgeFilterState::mask_if_due`, kept inline: awaiting
+                            // that helper here slowed IC12 by 10% and custom query 30 by 6%.
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let expanded = chunk.rows.len() as u64;
+                            if edge_state.expanded.fetch_add(expanded, Relaxed) + expanded
+                                >= mask_after
+                            {
+                                let _building = edge_state.building.lock().await;
+                                if edge_state.mask.get().is_none() {
+                                    let mask = edge.rows.mask(compiled).await.map_err(|e| {
+                                        datafusion::common::DataFusionError::External(Box::new(e))
+                                    })?;
+                                    let _ = edge_state.mask.set(Arc::new(mask));
+                                }
+                            }
+                            if let Some(mask) = edge_state.mask.get() {
+                                let keep: Vec<bool> =
+                                    chunk.edge_rows.iter().map(|&r| mask.contains(r)).collect();
+                                chunk.retain(&keep);
+                                filter = None;
                             }
                         }
-                    }
-                    let scanned = target_state.columns.get().cloned().flatten();
-                    if let Some((counts, loops)) = expansion.degrees.as_mut() {
-                        if let (Some(target), Some(compiled)) =
-                            (target.as_deref(), target_filter.as_deref())
+                        if let Some(target) = target.as_deref().filter(|_| !scan_columns.is_empty())
                         {
-                            filter_targets(target, scanned.as_deref(), compiled, &mut chunk)
-                                .await?;
+                            // Same decision as the edge mask: this chunk already uses the read.
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let fetched = chunk.target_positions.len() as u64;
+                            if target_state.columns.get().is_none()
+                                && target_state.fetched.fetch_add(fetched, Relaxed) + fetched
+                                    >= scan_after
+                            {
+                                let _building = target_state.building.lock().await;
+                                if target_state.columns.get().is_none() {
+                                    let columns =
+                                        target.rows.scan_columns(&scan_columns).await.map_err(
+                                            |e| {
+                                                datafusion::common::DataFusionError::External(
+                                                    Box::new(e),
+                                                )
+                                            },
+                                        )?;
+                                    let _ = target_state.columns.set(columns.map(Arc::new));
+                                }
+                            }
                         }
-                        let ends = chunk.key_values.iter().zip(&chunk.neighbor_values);
-                        for (&row, (&key, &neighbor)) in chunk.rows.iter().zip(ends) {
-                            counts[row as usize] += 1;
-                            loops[row as usize] += i64::from(key == neighbor);
+                        let scanned = target_state.columns.get().cloned().flatten();
+                        if let Some((counts, loops)) = expansion.degrees.as_mut() {
+                            if let (Some(target), Some(compiled)) =
+                                (target.as_deref(), target_filter.as_deref())
+                            {
+                                filter_targets(target, scanned.as_deref(), compiled, &mut chunk)
+                                    .await?;
+                            }
+                            let ends = chunk.key_values.iter().zip(&chunk.neighbor_values);
+                            for (&row, (&key, &neighbor)) in chunk.rows.iter().zip(ends) {
+                                counts[row as usize] += 1;
+                                loops[row as usize] += i64::from(key == neighbor);
+                            }
+                            continue;
                         }
-                        continue;
+                        let batch = materialize(
+                            &expansion.batch,
+                            chunk,
+                            target.as_deref(),
+                            scanned.as_deref(),
+                            edge.as_deref(),
+                            (&edge_columns_state, edge_scan_after),
+                            target_filter.as_deref(),
+                            filter,
+                            &schema,
+                            expansion.matched.as_deref_mut(),
+                        )
+                        .await?;
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        let batch = cut(batch, &mut remaining);
+                        return Ok(Some((batch, (input, pending, remaining))));
                     }
-                    let batch = materialize(
-                        &expansion.batch,
-                        chunk,
-                        target.as_deref(),
-                        scanned.as_deref(),
-                        edge.as_deref(),
-                        (&edge_columns_state, edge_scan_after),
-                        target_filter.as_deref(),
-                        filter,
-                        &schema,
-                        expansion.matched.as_deref_mut(),
-                    )
-                    .await?;
-                    if batch.num_rows() == 0 {
-                        continue;
-                    }
-                    return Ok(Some((batch, (input, pending))));
                 }
-            }
-        });
+            });
         let output: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(out_schema, stream));
         Ok(crate::exec_metrics::measure(

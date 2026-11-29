@@ -131,6 +131,12 @@ ProjectionExec: expr=[b__name@3 as b.name]
   positions, sized by DataFusion's batch size, before it fetches properties. It yields partway through a high-degree
   node's neighbour list. The exception is the sequential reads described above: once a hop switches to a sequential
   read, the loaded columns stay in memory for the rest of the query and are shared across partitions.
+- **A `LIMIT` stops the expansion.** DataFusion pushes a limit with no `ORDER BY` into the operator (shown as
+  `fetch=10` in the plan), and each partition then stops reading input once it has emitted that many rows. Its chunks
+  also ask for no more rows than are still owed, so `RETURN b.note LIMIT 10` fetches `note` for 10 rows per
+  partition, not for a whole batch. A hop with a target or relationship filter keeps full-size chunks, because the
+  filter can drop most of a chunk and many small chunks would each pay for a fetch; there the limit only stops the
+  stream. A count of degrees can't stop early, so its limit stays above it.
 - **Fast hashing on the hot path.** Integer-keyed maps on the per-edge lookup path use `ahash`, as Arrow and
   DataFusion do; with the standard library's SipHash, hashing dominated expansion time in profiles.
 - **A predicate pushdown boundary.** The node lists its own output columns in `prevent_predicate_push_down_columns`,

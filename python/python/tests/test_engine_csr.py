@@ -7,6 +7,7 @@ Every query runs on a CSR engine and a join-path engine over the same data; the
 sorted results must be identical.
 """
 
+from collections import Counter
 from itertools import chain
 
 import lance
@@ -584,3 +585,40 @@ def test_closing_edge_checks_bound_target(datasets):
         csr, "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(a) RETURN a.id"
     )
     assert "match=a__id" in plan
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_limit_stops_the_expansion(tmp_path, lazy):
+    # 18,000 edges, more than one batch per partition, so a limit that reached only the
+    # operator's output would still expand whole batches.
+    n = 3000
+    people = pa.table({"id": list(range(n)), "age": [i % 90 for i in range(n)]})
+    knows = pa.table(
+        {
+            "src": pa.array([i % n for i in range(6 * n)], pa.int64()),
+            "dst": pa.array([(i * 7 + 3) % (n + 5) for i in range(6 * n)], pa.int64()),
+        }
+    )
+    datasets = {"Person": people, "KNOWS": knows}
+    if lazy:
+        datasets = {
+            name: lance.write_dataset(table, tmp_path / name, max_rows_per_file=700)
+            for name, table in datasets.items()
+        }
+    engine = CypherEngine(CONFIG, datasets, use_csr=True)
+    queries = [
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.id, b.id, b.age",
+        # A target filter keeps whole chunks; the limit only stops the stream.
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 80 RETURN a.id, b.id",
+        "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN a.id, b.id",
+        # Edges to the five missing ids leave sources unmatched, emitted with nulls.
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) RETURN a.id, b.id",
+    ]
+    for query in queries:
+        every = Counter(tuple(r.values()) for r in engine.execute(query).to_pylist())
+        for limit in [1, 10, 5000]:
+            limited = engine.execute(f"{query} LIMIT {limit}").to_pylist()
+            assert len(limited) == min(limit, every.total()), query
+            assert not Counter(tuple(r.values()) for r in limited) - every, query
+    plan = physical_plan(engine, f"{queries[0]} LIMIT 10")
+    assert "fetch=10" in plan.split("CsrExpandExec", 1)[1].split("\n", 1)[0], plan
