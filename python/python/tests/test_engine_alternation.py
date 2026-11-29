@@ -814,12 +814,44 @@ def test_untyped_relationships_plan_as_typed_alternation(use_csr, untyped, typed
     assert ("CsrExpandExec" in physical) == use_csr
 
 
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("function", ["type", "labels"])
+def test_untyped_relationship_kind_uses_typed_branches(use_csr, function):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
+    query = f"MATCH (a:A)-[r]->(b:A) RETURN a.id, b.id, {function}(r) AS kind"
+    edges = [(1, 2, "T"), (1, 2, "T"), (1, 3, "S"), (2, 3, "T"), (3, 3, "T")]
+    expected = [
+        (a, b, [kind] if function == "labels" else kind) for a, b, kind in edges
+    ]
+    assert rows(engine.execute(query)) == expected
+    plan = engine.explain(query).split("physical_plan", 1)[1]
+    assert "PathMatchExec" not in plan
+    assert ("CsrExpandExec" in plan) == use_csr
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_untyped_optional_relationship_kind_preserves_unmatched_rows(use_csr):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
+    query = (
+        "MATCH (a:A) OPTIONAL MATCH (a)-[r]->(:A) WHERE type(r) = 'S' "
+        "RETURN a.id, type(r), labels(r) ORDER BY a.id"
+    )
+    result = engine.execute(query)
+    assert result.column_names == ["a.id", "type(r)", "labels(r)"]
+    assert rows(result) == [(1, "S", ["S"]), (2, None, None), (3, None, None)]
+
+
 @pytest.mark.parametrize(
     "query",
     [
         # A whole node or relationship comes back as a record on this route.
         "MATCH (a:A)-[]->(b:A) RETURN a",
         "MATCH (a:A)-[r]->(b:A) RETURN r",
+        "MATCH (a:A)-[r]->(b:A) RETURN type(r), r",
+        "MATCH (a:A)-[r]->(b:A) RETURN labels(r), labels(a)",
+        # The same name is a node in the second UNION arm.
+        "MATCH (:A)-[r]->(:A) RETURN labels(r) AS k "
+        "UNION ALL MATCH (R:A)-[]->(:A) RETURN labels(r) AS k",
         "MATCH (a:A)-[*1..2]->(b:A) RETURN a.id, b.id",
     ],
 )

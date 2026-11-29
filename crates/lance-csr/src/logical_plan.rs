@@ -581,7 +581,7 @@ impl<'a> LogicalPlanner<'a> {
         // and branching pins each branch's labels, so it plans as typed alternation.
         self.wildcard_relationships = !untyped.is_empty()
             && (untyped.iter().any(|r| r.length.is_some())
-                || reads_entity_whole(query)
+                || reads_entity_whole(query, &untyped)
                 || self
                     .config
                     .iter_relationship_mappings()
@@ -2485,29 +2485,86 @@ impl<'a> LogicalPlanner<'a> {
 
 /// Whether `query` reads a node or relationship variable whole (`RETURN a`, `collect(r)`)
 /// rather than only its properties. An untyped relationship's route returns those as
-/// records with every label's properties; typed alternation returns columns.
-fn reads_entity_whole(query: &CypherQuery) -> bool {
-    /// Names under `key`: `Variable` is a variable read as a value, `variable` one a
-    /// pattern binds (or a property reads).
-    fn names(value: &serde_json::Value, key: &str, out: &mut HashSet<String>) {
+/// records with every label's properties; typed alternation returns columns. A direct
+/// type or labels call on an unshadowed fixed-length relationship needs only its type.
+fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> bool {
+    use serde_json::Value;
+
+    fn visit<'a>(
+        value: &'a Value,
+        object: &mut impl FnMut(&'a serde_json::Map<String, Value>) -> bool,
+    ) {
         match value {
-            serde_json::Value::Object(fields) => {
-                if let Some(serde_json::Value::String(name)) = fields.get(key) {
-                    out.insert(name.clone());
-                }
-                fields.values().for_each(|v| names(v, key, out));
+            Value::Object(fields) if object(fields) => {
+                fields.values().for_each(|v| visit(v, object))
             }
-            serde_json::Value::Array(items) => items.iter().for_each(|v| names(v, key, out)),
+            Value::Array(items) => items.iter().for_each(|v| visit(v, object)),
             _ => {}
         }
     }
-    let Ok(text) = serde_json::to_value(query) else {
+    fn kind_argument(call: &Value) -> Option<&str> {
+        let name = call.get("name")?.as_str()?;
+        let [arg] = call.get("args")?.as_array()?.as_slice() else {
+            return None;
+        };
+        if name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("labels") {
+            arg.get("Variable")?.as_str()
+        } else {
+            None
+        }
+    }
+    let Ok(ast) = serde_json::to_value(query) else {
         return true;
     };
-    let (mut read, mut bound) = (HashSet::new(), HashSet::new());
-    names(&text, "Variable", &mut read);
-    names(&text, "variable", &mut bound);
-    !read.is_disjoint(&bound)
+    let mut kinds: HashSet<_> = untyped
+        .iter()
+        .filter_map(|r| r.variable.as_ref().map(|v| v.to_lowercase()))
+        .collect();
+    let mut bound = HashSet::new();
+    let mut read = HashSet::new();
+    visit(&ast, &mut |fields| {
+        if let Some(var) = fields.get("Variable").and_then(Value::as_str) {
+            read.insert(var);
+        }
+        if let Some(var) = fields.get("variable").and_then(Value::as_str) {
+            bound.insert(var);
+            // A property is a read. Any binding other than a fixed-length relationship
+            // can give this name a different meaning in another scope.
+            if !(fields.contains_key("property")
+                || (fields.contains_key("types") && fields.get("length") == Some(&Value::Null)))
+            {
+                kinds.remove(&var.to_lowercase());
+            }
+        }
+        if let Some(alias) = fields.get("alias").and_then(Value::as_str) {
+            kinds.remove(&alias.to_lowercase());
+        }
+        true
+    });
+    // Preserve the route of queries that already qualified for typed alternation.
+    if read.is_disjoint(&bound) {
+        return false;
+    }
+    if kinds.is_empty() {
+        return true;
+    }
+    let bound: HashSet<_> = bound.into_iter().map(str::to_lowercase).collect();
+    let mut whole = false;
+    visit(&ast, &mut |fields| {
+        if fields
+            .get("ScalarFunction")
+            .and_then(kind_argument)
+            .is_some_and(|v| kinds.contains(&v.to_lowercase()))
+        {
+            return false;
+        }
+        whole |= fields
+            .get("Variable")
+            .and_then(Value::as_str)
+            .is_some_and(|v| bound.contains(&v.to_lowercase()));
+        !whole
+    });
+    whole
 }
 
 /// Unname every named path (`p = ...`) whose variable nothing in its query reads, so it
@@ -3927,11 +3984,15 @@ mod tests {
         };
         for (config, query, records) in [
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN a.id, b.id", false),
+            (&labeled, "MATCH (a:A)-[r]->(b) RETURN type(r)", false),
+            (&labeled, "MATCH (a:A)-[r]->(b) RETURN labels(r)", false),
             (&labeled, "MATCH (a)-[]-(b:B) RETURN a.id", false),
             (&labeled, "MATCH (a:A)-[]->(b) RETURN b", true),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN r", true),
+            (&labeled, "MATCH (a:A)-[r]->(b) RETURN type(r), R", true),
             (&labeled, "MATCH (a:A)-[*1..2]->(b) RETURN b.id", true),
             (&unlabeled, "MATCH (a:A)-[r]->(b:A) RETURN a.id", true),
+            (&unlabeled, "MATCH (a:A)-[r]->(b:A) RETURN labels(r)", true),
         ] {
             let plan = plan(config, query);
             assert_eq!(plan.contains("PathMatch"), records, "{query}: {plan}");
