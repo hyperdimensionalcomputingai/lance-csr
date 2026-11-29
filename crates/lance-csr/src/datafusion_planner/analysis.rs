@@ -37,6 +37,8 @@ pub struct RelationshipInstance {
 /// Planning context that tracks state during plan building
 pub struct PlanningContext<'a> {
     pub analysis: &'a QueryAnalysis,
+    /// Variables whose fixed-length type is read, including names introduced by WITH.
+    pub(crate) requested_types: Option<&'a HashSet<String>>,
     pub(crate) path_sources: crate::path_inventory::SourceBatches,
     pub(crate) relationship_instance_idx: HashMap<String, usize>,
     /// Element rows of the list comprehensions being built, innermost last.
@@ -47,6 +49,7 @@ impl<'a> PlanningContext<'a> {
     pub fn new(analysis: &'a QueryAnalysis) -> Self {
         Self {
             analysis,
+            requested_types: None,
             path_sources: Default::default(),
             relationship_instance_idx: HashMap::new(),
             comprehension_elements: Vec::new(),
@@ -120,11 +123,70 @@ pub(crate) fn variable_length_target_label(
 }
 
 pub fn analyze(logical_plan: &LogicalOperator) -> Result<QueryAnalysis> {
+    analyze_with_types(logical_plan, &mut HashSet::new())
+}
+
+pub(crate) fn analyze_with_types(
+    logical_plan: &LogicalOperator,
+    types: &mut HashSet<String>,
+) -> Result<QueryAnalysis> {
     let mut analysis = QueryAnalysis::default();
     let mut rel_counter: HashMap<String, usize> = HashMap::new();
 
-    analyze_operator(logical_plan, &mut analysis, &mut rel_counter)?;
+    analyze_operator(logical_plan, &mut analysis, &mut rel_counter, types)?;
     Ok(analysis)
+}
+
+/// Record consumers before visiting their input, so each WITH rename can carry
+/// demand back to the original hop in the existing analysis walk.
+fn note_relationship_types(op: &LogicalOperator, requested: &mut HashSet<String>) {
+    use crate::ast::{transform_boolean_values, transform_value, ValueExpression as V};
+    let mut note = |value: &mut V| {
+        if let V::ScalarFunction { name, args } = value {
+            if name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("labels") {
+                if let [V::Variable(variable)] = args.as_slice() {
+                    requested.insert(variable.to_lowercase());
+                }
+            }
+        }
+    };
+    match op {
+        LogicalOperator::Filter { predicate, .. } => {
+            transform_boolean_values(&mut predicate.clone(), &mut note)
+        }
+        LogicalOperator::Sort { sort_items, .. } => {
+            for item in sort_items {
+                transform_value(&mut item.expression.clone(), &mut note);
+            }
+        }
+        LogicalOperator::Project { projections, .. } => {
+            for item in projections {
+                transform_value(&mut item.expression.clone(), &mut note);
+            }
+            if !requested.is_empty() {
+                for item in projections {
+                    if let (V::Variable(from), Some(to)) = (&item.expression, &item.alias) {
+                        if requested.contains(&to.to_lowercase()) {
+                            requested.insert(from.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        LogicalOperator::Unwind { expression, .. } => {
+            transform_value(&mut expression.clone(), &mut note)
+        }
+        LogicalOperator::ListComprehension {
+            list, keep, map, ..
+        } => {
+            transform_value(&mut list.clone(), &mut note);
+            transform_value(&mut map.clone(), &mut note);
+            if let Some(predicate) = keep {
+                transform_boolean_values(&mut predicate.clone(), &mut note);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Recursively analyze operators to build QueryAnalysis
@@ -132,7 +194,9 @@ fn analyze_operator(
     op: &LogicalOperator,
     analysis: &mut QueryAnalysis,
     rel_counter: &mut HashMap<String, usize>,
+    types: &mut HashSet<String>,
 ) -> Result<()> {
+    note_relationship_types(op, types);
     match op {
         LogicalOperator::ScanByLabel {
             variable, label, ..
@@ -153,7 +217,7 @@ fn analyze_operator(
             ..
         } => {
             // Recursively analyze input first
-            analyze_operator(input, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
 
             // Register the target variable with its label from the logical plan
             analysis
@@ -197,7 +261,7 @@ fn analyze_operator(
             ..
         } => {
             // Recursively analyze input first
-            analyze_operator(input, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
 
             let label = variable_length_target_label(
                 target_label,
@@ -232,12 +296,12 @@ fn analyze_operator(
         | LogicalOperator::Limit { input, .. }
         | LogicalOperator::Offset { input, .. }
         | LogicalOperator::Distinct { input } => {
-            analyze_operator(input, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
         }
         LogicalOperator::Join { left, right, .. }
         | LogicalOperator::QueryUnion { left, right, .. } => {
-            analyze_operator(left, analysis, rel_counter)?;
-            analyze_operator(right, analysis, rel_counter)?;
+            analyze_operator(left, analysis, rel_counter, types)?;
+            analyze_operator(right, analysis, rel_counter, types)?;
         }
         LogicalOperator::Unwind {
             input,
@@ -246,7 +310,7 @@ fn analyze_operator(
             ..
         } => {
             if let Some(op) = input {
-                analyze_operator(op, analysis, rel_counter)?;
+                analyze_operator(op, analysis, rel_counter, types)?;
             }
             if let Some(label) = label {
                 analysis.var_to_label.insert(alias.clone(), label.clone());
@@ -254,7 +318,7 @@ fn analyze_operator(
             }
         }
         LogicalOperator::PathMatch { input, path, .. } => {
-            analyze_operator(input, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
             for node in
                 std::iter::once(&path.start_node).chain(path.segments.iter().map(|s| &s.end_node))
             {
@@ -266,19 +330,19 @@ fn analyze_operator(
             }
         }
         LogicalOperator::ShortestPath { input, .. } => {
-            analyze_operator(input, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
         }
         // Same order as `build_optional_match` builds them: input, then the optional side.
         LogicalOperator::OptionalMatch {
             input, optional, ..
         } => {
-            analyze_operator(input, analysis, rel_counter)?;
-            analyze_operator(optional, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
+            analyze_operator(optional, analysis, rel_counter, types)?;
         }
         // Branch labels may differ; `build_union` re-derives them per branch.
         LogicalOperator::Union { inputs } => {
             for input in inputs {
-                analyze_operator(input, analysis, rel_counter)?;
+                analyze_operator(input, analysis, rel_counter, types)?;
             }
         }
         // Same order as `build_list_comprehension`: the rows, then the element plan.
@@ -289,19 +353,19 @@ fn analyze_operator(
             element,
             ..
         } => {
-            analyze_operator(input, analysis, rel_counter)?;
+            analyze_operator(input, analysis, rel_counter, types)?;
             if let Some(label) = label {
                 analysis
                     .var_to_label
                     .insert(variable.clone(), label.clone());
                 analysis.required_datasets.insert(label.clone());
             }
-            analyze_operator(element, analysis, rel_counter)?;
+            analyze_operator(element, analysis, rel_counter, types)?;
         }
         // The fallback holds the input; the builder keeps its relationship instances
         // in step whichever of the two it plans.
         LogicalOperator::PathExists { fallback, .. } => {
-            analyze_operator(fallback, analysis, rel_counter)?;
+            analyze_operator(fallback, analysis, rel_counter, types)?;
         }
         LogicalOperator::ComprehensionElement | LogicalOperator::SingleRow => {}
     }

@@ -18,6 +18,12 @@ pub(crate) const IDENTITY: &str = "__lance_csr_identity";
 pub(crate) const START: &str = "__lance_csr_start";
 pub(crate) const END: &str = "__lance_csr_end";
 const ENTITY: &str = "lance_csr.entity";
+/// Reserved prefix for the configured type carried beside a flat relationship.
+pub(crate) const RELATIONSHIP_TYPE_PREFIX: &str = "__lance_csr_type__";
+
+pub(crate) fn relationship_type_column(variable: &str) -> String {
+    format!("{RELATIONSHIP_TYPE_PREFIX}{}", variable.to_lowercase())
+}
 
 pub(crate) fn entity_kind(data_type: &DataType) -> Option<&str> {
     let DataType::Struct(fields) = data_type else {

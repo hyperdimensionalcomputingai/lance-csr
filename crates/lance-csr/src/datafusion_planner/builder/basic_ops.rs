@@ -55,6 +55,7 @@ impl DataFusionPlanner {
             let mut analysis = ctx.analysis.clone();
             Self::collect_labels(input, &mut analysis.var_to_label);
             let mut branch = PlanningContext::new(&analysis);
+            branch.requested_types = ctx.requested_types;
             branch.relationship_instance_idx = ctx.relationship_instance_idx.clone();
             branch.path_sources = ctx.path_sources.clone();
             branch.comprehension_elements = ctx.comprehension_elements.clone();
@@ -127,10 +128,12 @@ impl DataFusionPlanner {
             let mut analysis = ctx.analysis.clone();
             Self::collect_labels(input, &mut analysis.var_to_label);
             let mut branch = PlanningContext::new(&analysis);
+            branch.requested_types = ctx.requested_types;
             branch.relationship_instance_idx = ctx.relationship_instance_idx.clone();
             branch.path_sources = ctx.path_sources.clone();
             branch.comprehension_elements = ctx.comprehension_elements.clone();
-            plans.push(self.build_operator(&mut branch, input)?);
+            let plan = self.build_operator(&mut branch, input)?;
+            plans.push(self.drop_relationship_types(plan)?);
             ctx.relationship_instance_idx = branch.relationship_instance_idx;
         }
         let (Some(right), Some(left)) = (plans.pop(), plans.pop()) else {
@@ -266,7 +269,13 @@ impl DataFusionPlanner {
             return None; // a scalar (an alias from an earlier WITH, an UNWIND value)
         }
         let prefix = format!("{var}__");
-        let columns: Vec<_> = schema
+        let column = |qualifier: Option<&datafusion::common::TableReference>, name: &str| {
+            datafusion::logical_expr::Expr::Column(datafusion::common::Column::new(
+                qualifier.cloned(),
+                name,
+            ))
+        };
+        let mut columns: Vec<_> = schema
             .iter()
             .filter(|(_, f)| f.name().starts_with(&prefix))
             .map(|(qualifier, f)| {
@@ -274,14 +283,19 @@ impl DataFusionPlanner {
                     Some(a) => format!("{}__{}", a.to_lowercase(), &f.name()[prefix.len()..]),
                     None => f.name().clone(),
                 };
-                datafusion::logical_expr::Expr::Column(datafusion::common::Column::new(
-                    qualifier.cloned(),
-                    f.name(),
-                ))
-                .alias(name)
+                column(qualifier, f.name()).alias(name)
             })
             .collect();
-        (!columns.is_empty()).then_some(columns)
+        if columns.is_empty() {
+            return None;
+        }
+        // A relationship's type column travels with its properties, renamed with them.
+        let kind = crate::path_value::relationship_type_column(&var);
+        if let Some((qualifier, f)) = schema.iter().find(|(_, f)| f.name() == &kind) {
+            let name = crate::path_value::relationship_type_column(alias.unwrap_or(&var));
+            columns.push(column(qualifier, f.name()).alias(name));
+        }
+        Some(columns)
     }
 
     pub(crate) fn build_simple_project(
@@ -355,8 +369,15 @@ impl DataFusionPlanner {
         sort_items
             .iter()
             .map(|item| {
-                let bound =
+                let mut bound =
                     super::super::expression::bind_value(&item.expression, input_plan.schema());
+                if let LogicalPlan::Projection(projection) = input_plan {
+                    super::super::expression::bind_dropped_relationship_types(
+                        &mut bound,
+                        input_plan.schema(),
+                        projection.input.schema(),
+                    );
+                }
                 let asc = matches!(item.direction, crate::ast::SortDirection::Ascending);
                 // openCypher orders null after every value: last ascending, first descending.
                 SortExpr {

@@ -93,11 +93,37 @@ impl DataFusionPlanner {
 impl GraphPhysicalPlanner for DataFusionPlanner {
     fn plan(&self, logical_plan: &LogicalOperator) -> Result<LogicalPlan> {
         // Phase 1: Analyze query structure
-        let analysis = analysis::analyze(logical_plan)?;
+        let mut types = std::collections::HashSet::new();
+        let analysis = analysis::analyze_with_types(logical_plan, &mut types)?;
 
         // Phase 2: Build execution plan with context
         let mut ctx = PlanningContext::new(&analysis);
-        self.build_operator(&mut ctx, logical_plan)
+        ctx.requested_types = (!types.is_empty()).then_some(&types);
+        let plan = self.build_operator(&mut ctx, logical_plan)?;
+        self.drop_relationship_types(plan)
+    }
+}
+
+impl DataFusionPlanner {
+    /// `plan` without the relationship type columns (see `with_relationship_type`) that a
+    /// returned relationship carries along with its properties: they are not results.
+    pub(crate) fn drop_relationship_types(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        use datafusion::common::Column;
+        use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
+        let internal = |name: &str| name.starts_with(crate::path_value::RELATIONSHIP_TYPE_PREFIX);
+        if !plan.schema().fields().iter().any(|f| internal(f.name())) {
+            return Ok(plan);
+        }
+        let kept: Vec<Expr> = plan
+            .schema()
+            .iter()
+            .filter(|(_, f)| !internal(f.name()))
+            .map(|(qualifier, f)| Expr::Column(Column::new(qualifier.cloned(), f.name())))
+            .collect();
+        LogicalPlanBuilder::from(plan)
+            .project(kept)
+            .and_then(|b| b.build())
+            .map_err(|e| self.plan_error("Failed to drop relationship types", e))
     }
 }
 
