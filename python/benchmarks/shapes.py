@@ -388,6 +388,19 @@ def groups(meta: dict) -> list[dict]:
                 )
             )
 
+    # type(r) currently sends the untyped hop through PathMatch. Keep its plan open
+    # so the headline also measures a future move to the typed CSR route.
+    for form, rel, operator in [("typed", "r:T|S", expand), ("untyped", "r", None)]:
+        type_hop = untyped_shapes["hop"].format(rel)
+        untyped.append(
+            q(
+                f"hop_type_{form}",
+                f"{type_hop} RETURN a.id, b.id, type(r) AS kind",
+                operator=operator,
+                check="untyped_hop_type",
+            )
+        )
+
     result = [
         {
             "group": "phrasing",
@@ -566,6 +579,12 @@ def groups(meta: dict) -> list[dict]:
                     "one hop: slowest untyped / typed",
                     ["hop_untyped", "hop_anonymous"],
                     ["hop_typed"],
+                    "about 1",
+                ),
+                (
+                    "one hop returning type(r): untyped / typed",
+                    ["hop_type_untyped"],
+                    ["hop_type_typed"],
                     "about 1",
                 ),
                 (

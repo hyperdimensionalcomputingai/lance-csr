@@ -42,6 +42,19 @@ def test_every_query_runs_and_phrasings_agree(graph, mode):
     assert results["both_hubs_10"]["answer"] == shapes.RING_PATHS
     assert results["predicate_100"]["answer"] == shapes.TRIANGLES
 
+    # Both type(r) phrasings can agree on the same wrong label. Get the labels from
+    # the individual edge tables and compare the full rows, including duplicates.
+    reference = " UNION ALL ".join(
+        f"MATCH (a:Account)-[:{kind}]->(b:Account) WHERE a.rank < 200 "
+        f"RETURN a.id, b.id, '{kind}' AS kind"
+        for kind in ("T", "S")
+    )
+    expected = shapes.engine_for(graph, "account", mode, False).execute(reference)
+    assert set(expected.column("kind").to_pylist()) == {"T", "S"}
+    assert results["hop_type_untyped"]["answer"] == shapes.answer(
+        expected, {"count": False}
+    )
+
 
 def test_generation_is_deterministic(tmp_path):
     first = shapes.generate(tmp_path / "a", "tiny", seed=3)
