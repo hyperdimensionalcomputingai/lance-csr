@@ -80,6 +80,17 @@ flowchart LR
 The same edges, endpoints, labels and variables are matched, and the full `WHERE` clause still applies above the
 match. Only the order of work changes.
 
+The same rewrite chooses the order of the hops after the start, using each relationship's mean fan-out (edges
+divided by distinct source or target ids, collected when the engine is built). Of the hops that touch a bound node,
+it takes a closing edge first, one whose two ends are both bound, because that can only remove rows. Otherwise it
+takes the hop with the smallest mean fan-out from its bound end, so rows multiply as late as possible. A tie goes to
+the hop that continues the current path, then to the written order. In
+`MATCH (a:Account {name: $n})-[:T]->(b), (b)<-[:T]-(c), (c)<-[:S]-(a)`, with one `S` edge per account and about
+twelve `T` edges, the walk takes `a`'s `S` edge to `c` first, then `c`'s `T` edges to `b`, and checks the `T`
+edge from `a` to `b` last as a closing edge. Taking the hops as written would expand `b`'s incoming `T` edges
+before the cheap `S` hop could prune them. Mean fan-out says nothing about a single hub, so a pattern can still
+expand a hub's list early.
+
 A single named path (`p = ...`) whose name the query reads, or a path with a variable-length segment, is not split,
 so it can only be walked from one end or the other. The planner walks it from its written end when that end is bound,
 or when its conditions score higher than the start's. A named path walked backwards is marked `reversed` in `PathMatch`, which reverses each

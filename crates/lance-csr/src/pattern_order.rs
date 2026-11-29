@@ -23,6 +23,7 @@ use crate::ast::{
     RelationshipDirection, RelationshipPattern, ValueExpression,
 };
 use crate::config::GraphConfig;
+use crate::logical_plan::FanOut;
 
 /// How strongly the conditions on one node narrow it down. Ordered: higher is more selective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,15 +39,17 @@ enum Selectivity {
     IdEquality,
 }
 
-/// The patterns rewritten to start at their most selective node, or `None` to keep them.
+/// The patterns rewritten to start at their most selective node, with hops in the order
+/// [`PatternGraph::next_edge`] picks, or `None` to keep them.
 ///
-/// Returns `None` (plan as written) when no node beats the textual start, or when
-/// the patterns are outside what this rewrite handles: variable-length segments,
-/// more than one connected component, or bare node patterns.
+/// Returns `None` (plan as written) when neither the start nor the hop order differs from
+/// the text, or when the patterns are outside what this rewrite handles: variable-length
+/// segments, more than one connected component, or bare node patterns.
 pub(crate) fn reorder_patterns(
     patterns: &[GraphPattern],
     filter: Option<&BooleanExpression>,
     config: &GraphConfig,
+    fan_out: Option<&FanOut>,
 ) -> Option<Vec<GraphPattern>> {
     if patterns.iter().any(|p| matches!(p, GraphPattern::Path(path) if path.variable.is_some() || path.shortest.is_some())) { return None; }
     let graph = PatternGraph::from_patterns(patterns)?;
@@ -72,10 +75,38 @@ pub(crate) fn reorder_patterns(
                 best
             }
         });
-    if start == textual_start {
+    let (paths, order) = graph.traverse_from(start, fan_out);
+    // Without fan-out, the text's hop order is kept whenever its start is.
+    if start == textual_start && (fan_out.is_none() || order.is_sorted()) {
         return None;
     }
-    Some(graph.traverse_from(start))
+    Some(paths)
+}
+
+/// Mean fan-out of `relationship` walked from its left end (`forward`) or its right end,
+/// summed over its types; `None` when a type has no statistics.
+pub(crate) fn hop_fan_out(
+    fan_out: &FanOut,
+    relationship: &RelationshipPattern,
+    forward: bool,
+) -> Option<f64> {
+    let get = |rel_type: &String, outgoing: bool| {
+        fan_out.get(&(rel_type.to_lowercase(), outgoing)).copied()
+    };
+    let mut total = None;
+    for rel_type in &relationship.types {
+        let per_type = match (&relationship.direction, forward) {
+            (RelationshipDirection::Outgoing, true) | (RelationshipDirection::Incoming, false) => {
+                get(rel_type, true)?
+            }
+            (RelationshipDirection::Incoming, true) | (RelationshipDirection::Outgoing, false) => {
+                get(rel_type, false)?
+            }
+            (RelationshipDirection::Undirected, _) => get(rel_type, true)? + get(rel_type, false)?,
+        };
+        total = Some(total.unwrap_or(0.0) + per_type);
+    }
+    total
 }
 
 fn node_selectivity(
@@ -537,11 +568,17 @@ impl PatternGraph {
     }
 
     /// Re-emit every edge as paths that each start at an already-bound variable,
-    /// beginning at `start`. Each path keeps extending from its last node while an
-    /// unused edge touches it; edges are otherwise taken in their textual order.
-    fn traverse_from(&self, start: &str) -> Vec<GraphPattern> {
+    /// beginning at `start`, taking edges in the order [`Self::next_edge`] picks. A path
+    /// keeps extending while the next edge leaves its last node. Also returns the edges'
+    /// indices in the order taken.
+    fn traverse_from(
+        &self,
+        start: &str,
+        fan_out: Option<&FanOut>,
+    ) -> (Vec<GraphPattern>, Vec<usize>) {
         let mut bound: HashSet<String> = HashSet::from([start.to_string()]);
         let mut used = vec![false; self.edges.len()];
+        let mut order = Vec::new();
         let mut paths = Vec::new();
         // Inline properties are applied where a node is first bound, once.
         let first_mention = |variable: &str, bound: &HashSet<String>| -> NodePattern {
@@ -555,64 +592,87 @@ impl PatternGraph {
                 node.clone()
             }
         };
+        let finish = |start_node: NodePattern, segments: Vec<PathSegment>| {
+            GraphPattern::Path(PathPattern {
+                start_node,
+                segments,
+                shortest: None,
+                variable: None,
+            })
+        };
 
-        let mut path_start = start.to_string();
+        let mut current = start.to_string();
         let mut start_node = self.node(start).clone();
-        while used.iter().any(|u| !u) {
-            let mut segments = Vec::new();
-            let mut current = path_start.clone();
-            while let Some(i) = self.next_edge(&current, &used) {
-                used[i] = true;
-                let edge = &self.edges[i];
-                let (relationship, next) = if edge.from == current {
-                    (edge.relationship.clone(), edge.to.clone())
-                } else {
-                    (reversed(&edge.relationship), edge.from.clone())
-                };
-                let end_node = first_mention(&next, &bound);
-                bound.insert(next.clone());
-                segments.push(PathSegment {
-                    relationship,
-                    end_node,
-                });
-                current = next;
-            }
-            if !segments.is_empty() {
-                paths.push(GraphPattern::Path(PathPattern {
-                    start_node,
-                    segments,
-                    shortest: None,
-                    variable: None,
-                }));
-            }
-            // The next path starts at a bound node that still has an unused edge.
-            let Some(next_start) = self
-                .edges
-                .iter()
-                .zip(&used)
-                .filter(|(_, used)| !**used)
-                .find_map(|(e, _)| {
-                    [&e.from, &e.to]
-                        .into_iter()
-                        .find(|v| bound.contains(v.as_str()))
-                        .cloned()
-                })
-            else {
-                break;
+        let mut segments = Vec::new();
+        while let Some(i) = self.next_edge(&current, &bound, &used, fan_out) {
+            used[i] = true;
+            order.push(i);
+            let edge = &self.edges[i];
+            // Walk from the current node when the edge touches it, else from a bound end.
+            let forward =
+                edge.from == current || (edge.to != current && bound.contains(edge.from.as_str()));
+            let (from, relationship, next) = if forward {
+                (&edge.from, edge.relationship.clone(), &edge.to)
+            } else {
+                (&edge.to, reversed(&edge.relationship), &edge.from)
             };
-            start_node = first_mention(&next_start, &bound);
-            path_start = next_start;
+            if *from != current {
+                if !segments.is_empty() {
+                    paths.push(finish(start_node, std::mem::take(&mut segments)));
+                }
+                start_node = first_mention(from, &bound);
+            }
+            let end_node = first_mention(next, &bound);
+            bound.insert(next.clone());
+            segments.push(PathSegment {
+                relationship,
+                end_node,
+            });
+            current = next.clone();
         }
-        paths
+        if !segments.is_empty() {
+            paths.push(finish(start_node, segments));
+        }
+        (paths, order)
     }
 
-    /// The first unused edge touching `variable`, in textual order.
-    fn next_edge(&self, variable: &str, used: &[bool]) -> Option<usize> {
+    /// The next unused edge with a bound end.
+    ///
+    /// With fan-out statistics: a closing edge (both ends bound) first, since it only
+    /// removes rows, then the edge with the smallest mean fan-out from its bound end, so
+    /// rows multiply as late as possible. Without them, or on a tie: an edge leaving the
+    /// current node, then textual order.
+    fn next_edge(
+        &self,
+        current: &str,
+        bound: &HashSet<String>,
+        used: &[bool],
+        fan_out: Option<&FanOut>,
+    ) -> Option<usize> {
+        let rank = |e: &Edge| {
+            let (from, to) = (
+                bound.contains(e.from.as_str()),
+                bound.contains(e.to.as_str()),
+            );
+            let cost = match fan_out {
+                None => 0.0,
+                Some(_) if from && to => -1.0,
+                // An edge without statistics goes after every edge with them.
+                Some(f) => hop_fan_out(f, &e.relationship, from).unwrap_or(f64::INFINITY),
+            };
+            (cost, e.from != current && e.to != current)
+        };
         self.edges
             .iter()
             .enumerate()
-            .find(|(i, e)| !used[*i] && (e.from == variable || e.to == variable))
-            .map(|(i, _)| i)
+            .filter(|(i, e)| {
+                !used[*i] && (bound.contains(e.from.as_str()) || bound.contains(e.to.as_str()))
+            })
+            .map(|(i, e)| (rank(e), i))
+            .min_by(|((ca, ta), ia), ((cb, tb), ib)| {
+                ca.total_cmp(cb).then(ta.cmp(tb)).then(ia.cmp(ib))
+            })
+            .map(|(_, i)| i)
     }
 
     fn node(&self, variable: &str) -> &NodePattern {
@@ -660,7 +720,7 @@ mod tests {
             panic!("expected MATCH");
         };
         let filter = ast.where_clause.as_ref().map(|w| &w.expression);
-        reorder_patterns(&clause.patterns, filter, &config()).map(|ps| describe(&ps))
+        reorder_patterns(&clause.patterns, filter, &config(), None).map(|ps| describe(&ps))
     }
 
     /// `a>b,b<c` style summary: start variable then each hop's direction and end.
@@ -726,7 +786,7 @@ mod tests {
         let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
             panic!();
         };
-        let out = reorder_patterns(&clause.patterns, None, &config()).unwrap();
+        let out = reorder_patterns(&clause.patterns, None, &config(), None).unwrap();
         let GraphPattern::Path(path) = &out[0] else {
             panic!()
         };
@@ -750,6 +810,40 @@ mod tests {
             reorder("MATCH (a:Person)-[:hasMember]->(b:Forum), (c:Tag)-[:hasType]->(d:Tagclass) WHERE d.id = 1 RETURN a"),
             None
         );
+    }
+
+    #[test]
+    fn hops_follow_closing_edges_then_the_smallest_fan_out() {
+        // Mean fan-out per (type, outgoing): a forum has 50 members and 2 tags, a person
+        // belongs to 3 forums, a tag has one class.
+        let fan_out: FanOut = [
+            (("hasmember".to_string(), true), 50.0),
+            (("hasmember".to_string(), false), 3.0),
+            (("forumhastag".to_string(), true), 2.0),
+            (("forumhastag".to_string(), false), 40.0),
+            (("hastype".to_string(), true), 1.0),
+        ]
+        .into();
+        let reorder = |cypher: &str| {
+            let ast = parse_cypher_query(cypher).unwrap();
+            let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+                panic!("expected MATCH");
+            };
+            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out))
+                .map(|ps| describe(&ps))
+        };
+        // The start stays at the anchor; its tags (2) come before its members (50).
+        let star = "MATCH (f:Forum {id: 1})-[:hasMember]->(p:Person), (f)-[:forumHasTag]->(t:Tag) RETURN p, t";
+        assert_eq!(reorder(star).as_deref(), Some("f>t,f>p"));
+        // Once `t` is bound, the second edge between `f` and `t` closes before the
+        // cheaper hop to the tag class (1).
+        let cycle =
+            "MATCH (f:Forum {id: 1})-[:forumHasTag]->(t:Tag), (t)-[:hasType]->(c:Tagclass), \
+                     (f)-[:forumHasTag]->(t) RETURN c";
+        assert_eq!(reorder(cycle).as_deref(), Some("f>t<f,t>c"));
+        // Already cheapest first: the text is kept.
+        let kept = "MATCH (f:Forum {id: 1})-[:forumHasTag]->(t:Tag), (f)-[:hasMember]->(p:Person) RETURN p";
+        assert_eq!(reorder(kept), None);
     }
 
     fn implied(predicate: &str) -> Vec<BooleanExpression> {
