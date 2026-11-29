@@ -489,20 +489,9 @@ impl<'a> LogicalPlanner<'a> {
             return Some(Self::reversed_path(path));
         }
         let fan_out = self.fan_out?;
-        // Fan-out of a hop expanded from its left end (`forward`) or its right end.
-        let hop = |rel: &RelationshipPattern, forward: bool| -> Option<f64> {
-            let rel_type = rel.types.first()?.to_lowercase();
-            let get = |outgoing: bool| fan_out.get(&(rel_type.clone(), outgoing)).copied();
-            match (&rel.direction, forward) {
-                (RelationshipDirection::Outgoing, true)
-                | (RelationshipDirection::Incoming, false) => get(true),
-                (RelationshipDirection::Incoming, true)
-                | (RelationshipDirection::Outgoing, false) => get(false),
-                (RelationshipDirection::Undirected, _) => Some(get(true)? + get(false)?),
-            }
-        };
-        let from_start = hop(&first.relationship, true)?;
-        let from_end = hop(&last.relationship, false)?;
+        let hop = crate::pattern_order::hop_fan_out;
+        let from_start = hop(fan_out, &first.relationship, true)?;
+        let from_end = hop(fan_out, &last.relationship, false)?;
         (from_end < from_start).then(|| Self::reversed_path(path))
     }
 
@@ -987,7 +976,12 @@ impl<'a> LogicalPlanner<'a> {
         let reordered = base
             .is_none()
             .then(|| {
-                crate::pattern_order::reorder_patterns(&match_clause.patterns, filter, self.config)
+                crate::pattern_order::reorder_patterns(
+                    &match_clause.patterns,
+                    filter,
+                    self.config,
+                    self.fan_out,
+                )
             })
             .flatten();
         let oriented: Option<Vec<GraphPattern>> = base.is_some().then(|| {
