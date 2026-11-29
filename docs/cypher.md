@@ -184,7 +184,8 @@ RETURN length(p), nodes(p)
 - **Across segments of a path:** named paths track edge occurrences across all of their segments. Unnamed paths
   such as `(p)-[:KNOWS*1..2]-(f)-[:KNOWS]-(g)` do the same when the relationships are anonymous and typed, their
   boundary labels resolve, and a shared CSR walk or bounded join chain (at most 64 branches) applies; separate
-  comma-separated paths in the same `MATCH` do not share history.
+  comma-separated paths in the same `MATCH` do not share history. A path such as
+  `(a)-[r]->(b)<-[:T*1..2]-(c)` also keeps track of the edge bound to `r` when returning `type(r)` or `labels(r)`.
 - **Reusing a relationship variable:** writing a bound variable again (such as `(a)-[r:KNOWS]->(b), (c)-[r]->(d)`,
   in a later `MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type may be omitted; a
   conflicting type matches nothing. Undirected reuse matches both orientations; if the first binding was

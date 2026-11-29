@@ -553,11 +553,27 @@ impl<'a> LogicalPlanner<'a> {
         drop_unread_path_variables(&mut query);
         let query = &query;
         let mut relationships = Vec::new();
+        let mut named_trail = false;
+        let mut untyped_trail = false;
         query.for_each_query(&mut |scope| {
             for clause in scope.all_reading_clauses() {
                 if let ReadingClause::Match(m) = clause {
                     for pattern in &m.patterns {
                         if let GraphPattern::Path(path) = pattern {
+                            // The shared walk cannot bind a relationship variable.
+                            // Choose the inventory before splitting the path by type.
+                            if path.needs_trail_across_segments()
+                                && path
+                                    .segments
+                                    .iter()
+                                    .any(|s| s.relationship.variable.is_some())
+                            {
+                                named_trail = true;
+                                untyped_trail |= path
+                                    .segments
+                                    .iter()
+                                    .any(|s| s.relationship.types.is_empty());
+                            }
                             relationships
                                 .extend(path.segments.iter().map(|s| s.relationship.clone()));
                         }
@@ -579,9 +595,13 @@ impl<'a> LogicalPlanner<'a> {
             .collect();
         // An untyped relationship otherwise takes every configured type (`infer_labels`),
         // and branching pins each branch's labels, so it plans as typed alternation.
+        // For a fully typed residual trail elsewhere, preserve its existing route:
+        // an unrelated untyped hop only needs records if the query reads them.
+        let branch_kinds: &[_] = if named_trail { &[] } else { &untyped };
         self.wildcard_relationships = !untyped.is_empty()
-            && (untyped.iter().any(|r| r.length.is_some())
-                || reads_entity_whole(query, &untyped)
+            && (untyped_trail
+                || untyped.iter().any(|r| r.length.is_some())
+                || reads_entity_whole(query, branch_kinds)
                 || self
                     .config
                     .iter_relationship_mappings()
@@ -2031,7 +2051,24 @@ impl<'a> LogicalPlanner<'a> {
                     .variable
                     .clone()
                     .ok_or_else(|| GraphError::internal("bound start is named"))?;
-                (p, var)
+                let predicate = path
+                    .start_node
+                    .properties
+                    .iter()
+                    .map(|(key, value)| BooleanExpression::Comparison {
+                        left: ValueExpression::Property(PropertyRef {
+                            variable: var.clone(),
+                            property: key.clone(),
+                        }),
+                        operator: ComparisonOperator::Equal,
+                        right: ValueExpression::Literal(value.clone()),
+                    })
+                    .reduce(|a, b| BooleanExpression::And(Box::new(a), Box::new(b)));
+                let input = match predicate {
+                    Some(predicate) => self.filter(p, &predicate)?,
+                    None => p,
+                };
+                (input, var)
             }
             base => {
                 let scan = self.plan_node_scan(&path.start_node)?;
@@ -3986,7 +4023,27 @@ mod tests {
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN a.id, b.id", false),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN type(r)", false),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN labels(r)", false),
+            (
+                &labeled,
+                "MATCH (:A)-[r]->(:A)<-[:T*1..2]-(c:A) RETURN c.id, type(r)",
+                true,
+            ),
+            (
+                &labeled,
+                "MATCH (:A)-[r]->(b:A) MATCH (b)<-[:T*1..2]-(c:A) RETURN c.id, type(r)",
+                false,
+            ),
             (&labeled, "MATCH (a)-[]-(b:B) RETURN a.id", false),
+            (
+                &labeled,
+                "MATCH (:A)-[r:T]->(:A)<-[:T*1..2]-(c:A) MATCH (c)-[s]->(d:A) RETURN c.id, d.id",
+                false,
+            ),
+            (
+                &labeled,
+                "MATCH (:A)-[r:T]->(:A)<-[:T*1..2]-(c:A) MATCH (c)-[s]->(d:A) RETURN type(s)",
+                true,
+            ),
             (&labeled, "MATCH (a:A)-[]->(b) RETURN b", true),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN r", true),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN type(r), R", true),

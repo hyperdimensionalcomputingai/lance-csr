@@ -830,6 +830,71 @@ def test_untyped_relationship_kind_uses_typed_branches(use_csr, function):
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize(
+    ("projection", "expected"),
+    [
+        ("c.id, type(r)", [(1, "S"), (3, "S"), (3, "T")]),
+        ("c.id, labels(r)", [(1, ["S"]), (3, ["S"]), (3, ["T"])]),
+        ("c.id", [(1,), (3,), (3,)]),
+    ],
+    ids=["type", "labels", "endpoints"],
+)
+def test_relationship_kind_on_mixed_trail(use_csr, projection, expected):
+    cfg = (
+        GraphConfig.builder()
+        .node_table("A", "id")
+        .rel_table("T", "A", "A", "src", "dst")
+        .rel_table("S", "A", "A", "src", "dst")
+        .build()
+    )
+    # The incoming T may reuse the endpoints of the outgoing S, but not the
+    # outgoing T itself. The edge from node 3 is always available.
+    tables = {
+        "A": pa.table({"id": [1, 2, 3]}),
+        "T": pa.table({"src": [1, 3], "dst": [2, 2]}),
+        "S": pa.table({"src": [1], "dst": [2]}),
+    }
+    engine = CypherEngine(cfg, tables, use_csr=use_csr)
+    query = f"MATCH (:A {{id:1}})-[r]->(:A)<-[:T*1..2]-(c:A) RETURN {projection}"
+    assert rows(engine.execute(query)) == expected
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("optional", [False, True])
+def test_relationship_kind_filters_bound_start(use_csr, optional):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
+    clause = "OPTIONAL MATCH" if optional else "MATCH"
+    first = [(1, "S", ["S"]), (1, "T", ["T"]), (1, "T", ["T"])]
+    for properties, params, matches in [
+        ("{id:1}", None, first),
+        ("{name:$wanted}", {"wanted": "x"}, first),
+        ("{name:$wanted}", {"wanted": "y"}, [(2, "T", ["T"])]),
+    ]:
+        query = (
+            f"MATCH (a:A) {clause} (a {properties})-[r]->(:A) "
+            "RETURN a.id, type(r), labels(r)"
+        )
+        expected = matches.copy()
+        if optional:
+            matched_ids = {node for node, _, _ in matches}
+            expected.extend(
+                (node, None, None) for node in (1, 2, 3) if node not in matched_ids
+            )
+        assert rows(engine.execute(query, params)) == sorted(expected)
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("clause", ["MATCH", "OPTIONAL MATCH"])
+def test_bound_start_filter_on_typed_hop(use_csr, clause):
+    engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
+    query = f"MATCH (a:A) {clause} (a {{id:1}})-[:T]->(b:A) RETURN a.id, b.id"
+    expected = [(1, 2), (1, 2)]
+    if clause == "OPTIONAL MATCH":
+        expected += [(2, None), (3, None)]
+    assert rows(engine.execute(query)) == expected
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
 def test_untyped_optional_relationship_kind_preserves_unmatched_rows(use_csr):
     engine = CypherEngine(UNTYPED_CONFIG, UNTYPED_TABLES, use_csr=use_csr)
     query = (

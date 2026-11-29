@@ -154,8 +154,10 @@ wrong node table silently matches wrong rows whenever two labels share ids.
 
 An untyped relationship branches the same way: it takes every configured type, and branching keeps the types
 whose endpoint labels fit, labelling each unlabeled end per branch. For a fixed-length relationship,
-`type(r)` and `labels(r)` can read the type already known in each branch. A separate read of the whole
-relationship still needs its record. It falls back to `PathMatch` (with typed node
+`type(r)` and `labels(r)` can read the type already known in each branch. These calls keep the
+inventory route when an unnamed path binds a relationship variable and a variable-length
+segment could reuse another segment's edge. A separate read of the whole relationship still needs its record.
+It falls back to `PathMatch` (with typed node
 records, so rows from different node tables stay apart) for every pattern in the query when the query reads a node
 or relationship variable whole, since `PathMatch` returns those as records and the branches as columns; when an
 untyped relationship is variable-length; or when a configured type has no endpoint labels, which only the Rust API

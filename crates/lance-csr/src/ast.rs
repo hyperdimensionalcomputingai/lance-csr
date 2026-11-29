@@ -278,13 +278,15 @@ impl PathPattern {
                 segment.relationship.length.is_some()
                     && self.segments.iter().enumerate().any(|(j, other)| {
                         i != j
-                            && segment.relationship.types.iter().any(|kind| {
-                                other
-                                    .relationship
-                                    .types
-                                    .iter()
-                                    .any(|t| t.eq_ignore_ascii_case(kind))
-                            })
+                            && (segment.relationship.types.is_empty()
+                                || other.relationship.types.is_empty()
+                                || segment.relationship.types.iter().any(|kind| {
+                                    other
+                                        .relationship
+                                        .types
+                                        .iter()
+                                        .any(|t| t.eq_ignore_ascii_case(kind))
+                                }))
                     })
             })
     }
