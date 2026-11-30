@@ -77,10 +77,12 @@ class CypherEngine:
     ----------
     config : GraphConfig
         The graph mapping.
-    datasets : dict[str, Dataset]
+    datasets : dict[str, Dataset] or DirNamespace
         The tables, keyed by node label or relationship type (see
         [Datasets](#datasets)). Lance datasets are pinned to the version passed in and
-        not read here.
+        not read here. A [`DirNamespace`][lance_csr.DirNamespace] opens
+        `<base_uri>/<name>.lance` at its latest version for each label and relationship
+        type, spelled as in `config`.
     use_csr : bool
         Build the experimental [CSR index](csr.md) for relationship types with integer
         endpoints, and node indexes for labels with unique integer keys. With either
@@ -114,9 +116,11 @@ class CypherEngine:
         If `datasets` is empty, a configured key or endpoint column is missing, a Lance
         dataset was opened through a namespace client and can't be reopened by URI,
         `target_partitions` is outside 1 to 1024, `persist_csr` isn't `True`, `False`
-        or `"load"`, or it is set without `use_csr`.
+        or `"load"`, or it is set without `use_csr`, or a `DirNamespace` dataset
+        can't be opened (the message names the table and its URI).
     TypeError
-        If `config` isn't a `GraphConfig`, a dataset has an unsupported type, or
+        If `config` isn't a `GraphConfig`, `datasets` isn't a dict or a
+        `DirNamespace`, a dataset has an unsupported type, or
         `target_partitions` is a boolean or another non-integer other than `None`.
     RuntimeError
         If a dataset can't be opened.
@@ -147,7 +151,7 @@ class CypherEngine:
     def __init__[DatasetT: Dataset](
         self,
         config: GraphConfig,
-        datasets: dict[str, DatasetT],
+        datasets: dict[str, DatasetT] | DirNamespace,
         use_csr: bool = False,
         *,
         target_partitions: int | None = None,
@@ -155,7 +159,7 @@ class CypherEngine:
     ) -> None:
         self._inner = _graph.CypherEngine(
             inner(config, GraphConfig, "config"),
-            datasets,
+            datasets._inner if isinstance(datasets, DirNamespace) else datasets,
             use_csr,
             target_partitions=target_partitions,
             persist_csr=persist_csr,

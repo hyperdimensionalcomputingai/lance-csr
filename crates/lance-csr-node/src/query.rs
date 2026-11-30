@@ -6,15 +6,16 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use lance_csr::{
     ast::{GraphPattern, ReadingClause},
-    CypherQuery as RustCypherQuery, DirNamespace, ExecutionStrategy as RustExecutionStrategy,
+    CypherQuery as RustCypherQuery, ExecutionStrategy as RustExecutionStrategy,
     SqlDialect as RustSqlDialect, SqlQuery as RustSqlQuery,
 };
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 
 use crate::convert::{
-    batch_to_ipc, batches, datasets, graph_config, graph_error, invalid, ipc_to_batch, params,
-    vector_search, Dataset, DatasetInput, Deadline, GraphConfigSpec, VectorSearchSpec,
+    batch_to_ipc, batches, datasets, dir_namespace, graph_config, graph_error, invalid,
+    ipc_to_batch, params, vector_search, Dataset, DatasetInput, Deadline, GraphConfigSpec,
+    NamespaceSpec, VectorSearchSpec,
 };
 
 #[napi]
@@ -115,11 +116,11 @@ pub async fn cypher_query_execute(
 #[napi]
 pub async fn cypher_query_execute_with_namespace(
     spec: CypherQuerySpec,
-    base_uri: String,
+    namespace: NamespaceSpec,
     execution_strategy: Option<ExecutionStrategy>,
 ) -> napi::Result<Buffer> {
     let query = cypher_query(spec)?;
-    let namespace = Arc::new(DirNamespace::new(base_uri));
+    let namespace = Arc::new(dir_namespace(namespace));
     let result = query
         .execute_with_namespace_arc(namespace, strategy(execution_strategy))
         .await

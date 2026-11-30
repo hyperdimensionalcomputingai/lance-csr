@@ -8,6 +8,7 @@ import { Table, tableFromArrays } from "apache-arrow";
 import {
   CypherEngine,
   CypherQuery,
+  DirNamespace,
   GraphConfig,
   LanceCsrError,
   type LanceDataset,
@@ -50,6 +51,29 @@ describe("Lance datasets", () => {
       .execute({ Person: person, KNOWS: knows });
     assert.equal(out.numRows, N);
     assert.equal(sum(columns(out)["p.id"]!), (N * (N - 1)) / 2);
+  });
+
+  test("the engine opens a DirNamespace by the names in the config", async () => {
+    const dir = tempDir();
+    await writeLance(join(dir, "Person.lance"), people(0, 3), "create");
+    const src = BigInt64Array.from([0n, 1n]);
+    await writeLance(
+      join(dir, "KNOWS.lance"),
+      tableFromArrays({ src, dst: src.map((i) => i + 1n) }),
+      "create",
+    );
+    const engine = await CypherEngine.create(config, new DirNamespace(`${dir}/`), { useCsr: true });
+    const out = await engine.execute("MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN count(*) AS n");
+    assert.equal(rows(out)[0]!.n, 2);
+    assert.deepEqual(Object.keys(engine.csrStats()), ["KNOWS"]);
+
+    const namespace = new DirNamespace(dir, { region: "eu-west-1" });
+    assert.deepEqual([namespace.baseUri, namespace.storageOptions], [dir, { region: "eu-west-1" }]);
+    const missing = GraphConfig.builder().nodeTable("Company", "id").build();
+    await assert.rejects(CypherEngine.create(missing, new DirNamespace(dir)), {
+      code: "InvalidArgument",
+      message: /table 'Company' at .*Company\.lance/,
+    });
   });
 
   test("the engine reads every row, traverses and mixes Lance with Arrow", async () => {

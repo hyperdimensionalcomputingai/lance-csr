@@ -202,22 +202,26 @@ export class CypherEngine {
    * `useCsr` the indexes are built here, on a background thread.
    *
    * @param config - The graph mapping.
-   * @param datasets - The tables, keyed by node label or relationship type.
+   * @param datasets - The tables, keyed by node label or relationship type, or a
+   * {@link DirNamespace}, which opens `<baseUri>/<name>.lance` at its latest version for
+   * each label and relationship type, spelled as in `config`.
    * @param options - CSR and partitioning options.
    * @throws {@link LanceCsrError} with code `InvalidArgument` if `datasets` is empty, a
    * configured key or endpoint column is missing, `targetPartitions` is outside 1 to
-   * 1024, `persistCsr` isn't `true`, `false` or `"load"`, or it is set without `useCsr`;
-   * `Runtime` if a dataset can't be opened.
+   * 1024, `persistCsr` isn't `true`, `false` or `"load"`, or it is set without `useCsr`,
+   * or a `DirNamespace` dataset can't be opened (the message names the table and its
+   * URI); `Runtime` if a dataset can't be opened.
    * @throws `TypeError` if `config` isn't a `GraphConfig` or a dataset has an
    * unsupported type.
    */
   static async create(
     config: GraphConfig,
-    datasets: Record<string, Dataset>,
+    datasets: Record<string, Dataset> | DirNamespace,
     options: CypherEngineOptions = {},
   ): Promise<CypherEngine> {
     const spec = configSpec(config, "config");
-    const inputs = datasetInputs(datasets);
+    const namespace = datasets instanceof DirNamespace ? datasets : undefined;
+    const inputs = namespace ? {} : datasetInputs(datasets as Record<string, Dataset>);
     const { useCsr = false, targetPartitions, persistCsr = false } = options;
     if (targetPartitions !== undefined && typeof targetPartitions !== "number") {
       throw new TypeError("targetPartitions must be a number or undefined");
@@ -230,7 +234,7 @@ export class CypherEngine {
     // Anything else reaches the native check as an unknown mode.
     const mode = modes.get(persistCsr) ?? "invalid";
     const inner = await call(() =>
-      native.openCypherEngine(spec, inputs, useCsr, targetPartitions, mode),
+      native.openCypherEngine(spec, inputs, useCsr, targetPartitions, mode, namespace),
     );
     const engine = new CypherEngine(inner, config);
     engine.#warnCsr(undefined);
@@ -683,7 +687,7 @@ export class CypherQuery {
     }
     const spec = this.#spec();
     return toTable(
-      await call(() => native.cypherQueryExecuteWithNamespace(spec, namespace.baseUri, strategy)),
+      await call(() => native.cypherQueryExecuteWithNamespace(spec, namespace, strategy)),
     );
   }
 

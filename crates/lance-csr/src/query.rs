@@ -20,7 +20,6 @@ use datafusion_sql::unparser::dialect::{
     CustomDialect, DefaultDialect, MySqlDialect, PostgreSqlDialect, SqliteDialect,
 };
 use datafusion_sql::unparser::Unparser;
-use lance_namespace::models::DescribeTableRequest;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1060,47 +1059,8 @@ impl CypherQuery {
         let mut providers = HashMap::new();
 
         for table_name in required_tables {
-            let mut request = DescribeTableRequest::new();
-            request.id = Some(vec![table_name.clone()]);
-
-            let response =
-                namespace
-                    .describe_table(request)
-                    .await
-                    .map_err(|e| GraphError::ConfigError {
-                        message: format!(
-                            "Namespace failed to resolve table '{}': {}",
-                            table_name, e
-                        ),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    })?;
-
-            let location = response.location.ok_or_else(|| GraphError::ConfigError {
-                message: format!(
-                    "Namespace did not provide a location for table '{}'",
-                    table_name
-                ),
-                location: snafu::Location::new(file!(), line!(), column!()),
-            })?;
-
-            let version = response
-                .version
-                .map(u64::try_from)
-                .transpose()
-                .map_err(|_| GraphError::ConfigError {
-                    message: format!(
-                        "Namespace returned a negative version for table '{}'",
-                        table_name
-                    ),
-                    location: snafu::Location::new(file!(), line!(), column!()),
-                })?;
-            let storage_options = response.storage_options.unwrap_or_default();
-            let dataset = crate::engine::open_lance_dataset(&location, version, &storage_options)
-                .await
-                .map_err(|e| GraphError::ConfigError {
-                    message: format!("Failed to open dataset for table '{}': {}", table_name, e),
-                    location: snafu::Location::new(file!(), line!(), column!()),
-                })?;
+            let (_, _, dataset) =
+                crate::engine::open_namespace_table(namespace.as_ref(), &table_name).await?;
 
             let dataset = Arc::new(dataset);
             let provider: Arc<dyn TableProvider> =
@@ -3165,7 +3125,7 @@ mod tests {
 
         async fn describe_table(
             &self,
-            request: DescribeTableRequest,
+            request: lance_namespace::models::DescribeTableRequest,
         ) -> lance_namespace::Result<lance_namespace::models::DescribeTableResponse> {
             let mut response = self.0.describe_table(request).await?;
             response.version = Some(1);

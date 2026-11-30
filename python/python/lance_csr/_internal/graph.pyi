@@ -125,7 +125,7 @@ class CypherEngine:
     def __init__(
         self,
         config: GraphConfig,
-        datasets: dict[str, _DatasetT],
+        datasets: dict[str, _DatasetT] | DirNamespace,
         use_csr: bool = False,
         *,
         target_partitions: int | None = None,
@@ -268,6 +268,10 @@ class GraphExport:
 
 @final
 class DirNamespace:
-    def __init__(self, base_uri: str) -> None: ...
+    def __init__(
+        self, base_uri: str, storage_options: dict[str, str] | None = None
+    ) -> None: ...
     @property
     def base_uri(self) -> str: ...
+    @property
+    def storage_options(self) -> dict[str, str]: ...

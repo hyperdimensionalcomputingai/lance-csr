@@ -63,7 +63,7 @@ export interface CsrStats {
 
 export declare function cypherQueryExecute(spec: CypherQuerySpec, datasetsIn: Record<string, DatasetInput>, executionStrategy?: ExecutionStrategy | undefined | null, timeoutMs?: number | undefined | null): Promise<Buffer>
 
-export declare function cypherQueryExecuteWithNamespace(spec: CypherQuerySpec, baseUri: string, executionStrategy?: ExecutionStrategy | undefined | null): Promise<Buffer>
+export declare function cypherQueryExecuteWithNamespace(spec: CypherQuerySpec, namespace: NamespaceSpec, executionStrategy?: ExecutionStrategy | undefined | null): Promise<Buffer>
 
 export declare function cypherQueryExecuteWithVectorRerank(spec: CypherQuerySpec, datasetsIn: Record<string, DatasetInput>, search: VectorSearchSpec): Promise<Buffer>
 
@@ -131,6 +131,12 @@ export interface GraphExport {
   droppedEdges: number
 }
 
+/** A `DirNamespace`: tables at `<base_uri>/<name>.lance`, opened with `storage_options`. */
+export interface NamespaceSpec {
+  baseUri: string
+  storageOptions?: Record<string, string>
+}
+
 export interface NodeIndexStats {
   rows: number
   version?: number
@@ -142,7 +148,7 @@ export interface NodeTableSpec {
   primaryKey: string
 }
 
-export declare function openCypherEngine(config: GraphConfigSpec, datasetsIn: Record<string, DatasetInput>, useCsr: boolean, targetPartitions: number | undefined | null, persistCsr: string): Promise<CypherEngine>
+export declare function openCypherEngine(config: GraphConfigSpec, datasetsIn: Record<string, DatasetInput>, useCsr: boolean, targetPartitions: number | undefined | null, persistCsr: string, namespace?: NamespaceSpec | undefined | null): Promise<CypherEngine>
 
 export declare function openSqlEngine(datasetsIn: Record<string, DatasetInput>, config: GraphConfigSpec | undefined | null, useCsr: boolean): Promise<SqlEngine>
 
