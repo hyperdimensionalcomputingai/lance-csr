@@ -39,6 +39,9 @@ export interface CypherEngineOptions {
   /**
    * Build the experimental [CSR index](https://lance-csr.hdclabs.ai/csr/) for relationship
    * types with integer endpoints, and node indexes for labels with unique integer keys.
+   * A relationship type whose endpoints aren't integers gets no CSR and uses hash joins;
+   * the engine emits a process warning naming it and its endpoint types, at creation or
+   * at the `checkoutLatest` that drops its CSR.
    */
   useCsr?: boolean;
   /**
@@ -230,16 +233,22 @@ export class CypherEngine {
       native.openCypherEngine(spec, inputs, useCsr, targetPartitions, mode),
     );
     const engine = new CypherEngine(inner, config);
-    engine.#warnStoreErrors({});
+    engine.#warnCsr(undefined);
     return engine;
   }
 
-  // The engine only logs a failed CSR write; callers see it here once.
-  #warnStoreErrors(before: Record<string, native.CsrStats>): void {
+  // The engine doesn't throw for a failed CSR write or a relationship type left without a
+  // CSR; callers see each here once. `before` is undefined for a new engine.
+  #warnCsr(before: Record<string, native.CsrStats> | undefined): void {
     for (const [relType, stats] of Object.entries(this.#inner.csrStats())) {
       const error = stats.storeError;
-      if (error && error !== before[relType]?.storeError) {
+      if (error && error !== before?.[relType]?.storeError) {
         process.emitWarning(`Could not store the CSR of ${relType}: ${error}`, "LanceCsrWarning");
+      }
+    }
+    for (const [relType, message] of Object.entries(this.#inner.csrSkipped())) {
+      if (before === undefined || relType in before) {
+        process.emitWarning(message, "LanceCsrWarning");
       }
     }
   }
@@ -331,7 +340,7 @@ export class CypherEngine {
   async checkoutLatest(): Promise<void> {
     const before = this.#inner.csrStats();
     await call(() => this.#inner.checkoutLatest());
-    this.#warnStoreErrors(before);
+    this.#warnCsr(before);
   }
 
   /**
@@ -361,7 +370,7 @@ export class CypherEngine {
   ): Promise<Record<string, DatasetOptimizeStats>> {
     const before = this.#inner.csrStats();
     const result = await call(() => this.#inner.optimizeDatasets(options.cleanupOlderThanMs));
-    this.#warnStoreErrors(before);
+    this.#warnCsr(before);
     return result;
   }
 
@@ -378,7 +387,7 @@ export class CypherEngine {
   async optimizeCsr(): Promise<void> {
     const before = this.#inner.csrStats();
     await call(() => this.#inner.optimizeCsr());
-    this.#warnStoreErrors(before);
+    this.#warnCsr(before);
   }
 
   /**
@@ -408,7 +417,8 @@ export class CypherEngine {
 
   /**
    * Statistics for each CSR adjacency index (experimental; needs `useCsr`), keyed by
-   * relationship type; empty without `useCsr`. An identical result after
+   * relationship type; empty without `useCsr`. A type whose endpoints aren't integers is
+   * absent, and the engine warned about it when it was built. An identical result after
    * `checkoutLatest` means the snapshot itself didn't change. See
    * [Inspecting the CSR](https://lance-csr.hdclabs.ai/csr/#inspecting-the-csr).
    */

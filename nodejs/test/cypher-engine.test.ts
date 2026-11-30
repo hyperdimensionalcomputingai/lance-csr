@@ -125,6 +125,26 @@ describe("CypherEngine options", () => {
     assert.equal(rows(twoHop)[0]!.n, 2);
   });
 
+  test("useCsr warns about a relationship type without a CSR", async () => {
+    const strings = {
+      ...datasets,
+      FRIEND_OF: tableFromArrays({ person1_id: ["1"], person2_id: ["2"] }),
+    };
+    const warnings: string[] = [];
+    const listener = (warning: Error) => warnings.push(warning.message);
+    process.on("warning", listener);
+    try {
+      const engine = await CypherEngine.create(config, strings, { useCsr: true });
+      assert.deepEqual(Object.keys(engine.csrStats()), ["WORKS_FOR"]);
+      await CypherEngine.create(config, strings);
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("warning", listener);
+    }
+    assert.equal(warnings.length, 1, `${warnings}`);
+    assert.match(warnings[0]!, /^FRIEND_OF has no CSR index \(endpoints person1_id: Utf8/);
+  });
+
   test("targetPartitions keeps results", async () => {
     for (const targetPartitions of [1, 3, 1024]) {
       const engine = await CypherEngine.create(config, datasets, { targetPartitions });

@@ -262,6 +262,11 @@ impl CypherEngine {
     }
 
     #[napi]
+    pub fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
+    }
+
+    #[napi]
     pub fn csr_stats(&self) -> HashMap<String, CsrStats> {
         self.inner
             .csr_stats()

@@ -1277,6 +1277,12 @@ impl CypherEngine {
         Ok(stats.into_any().unbind())
     }
 
+    // Private: the facade turns it into warnings.
+    #[pyo3(name = "_csr_skipped")]
+    fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
+    }
+
     fn csr_stats(&self, py: Python) -> PyResult<Py<PyAny>> {
         let stats = PyDict::new(py);
         for (rel_type, entry) in self.inner.csr_stats() {

@@ -180,8 +180,20 @@ A hop runs on the CSR when **all three** conditions hold:
 | `(a)-[k:KNOWS {since: 2020}]->(b)` | :material-close: hash join |
 | `string`, `float` or `uint64` endpoints | :material-close: hash join |
 
-Hops the CSR cannot express fall back to DataFusion hash joins in the same plan, so one query can mix CSR hops
-and joins seamlessly. Everything around the hops (filters, aggregates, sorts) is still planned by DataFusion.
+Fixed single hops use the CSR as much as variable-length ones do: each shows up as a `CsrExpandExec` line in
+`explain()`, and a hop that uses a join shows a `HashJoinExec` instead. Hops the CSR cannot express fall back to
+DataFusion hash joins in the same plan, so one query can mix CSR hops and joins seamlessly.
+
+A relationship type whose endpoints aren't integers gets no CSR at all, so every hop over it uses a join. The
+engine emits a `RuntimeWarning` for each such type when it is built, naming the endpoint columns and their Arrow
+types, and again if a [`checkout_latest()`](#checkout-latest) drops a type's CSR:
+
+```text
+RuntimeWarning: KNOWS has no CSR index (endpoints src: Utf8, dst: Utf8; the CSR needs integer endpoints,
+int8 to int64 or uint8 to uint32), so its hops use hash joins
+```
+
+Store such IDs as integers, or map them to integers when writing the tables, to get the CSR for that type. Everything around the hops (filters, aggregates, sorts) is still planned by DataFusion.
 
 ### Variable-length traversal { #variable-length-traversal }
 
@@ -297,7 +309,8 @@ print(engine.csr_stats()["KNOWS"])
 | `base_version` | Lance version of the last full CSR build, or `None` for PyArrow input (trails `version` while deltas apply). |
 | `build_ms` | Wall time for that build or delta across both directions (stored files load in parallel, so their times overlap). |
 
-A relationship type absent from `csr_stats()` has no CSR (non-integer endpoints) and always uses joins.
+A relationship type absent from `csr_stats()` has no CSR (non-integer endpoints) and always uses joins; the engine
+warned about it when it was built (see [Which hops use it](#which-hops-use-it)).
 
 ### `node_index_stats()`
 

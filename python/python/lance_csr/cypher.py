@@ -86,6 +86,10 @@ class CypherEngine:
         endpoints, and node indexes for labels with unique integer keys. With either
         setting, each hop of a variable-length segment uses a different stored
         relationship. Parallel relationships between the same nodes count separately.
+        A relationship type whose endpoints aren't integers gets no CSR and uses hash
+        joins; the engine emits a `RuntimeWarning` naming it and its endpoint types,
+        here or at the [`checkout_latest`][lance_csr.CypherEngine.checkout_latest] that
+        drops its CSR.
     target_partitions : int or None
         Keyword-only. A target from 1 to 1024 for DataFusion query partitioning; `None`
         keeps DataFusion's default. `checkout_latest` preserves it. It is not a thread
@@ -156,18 +160,23 @@ class CypherEngine:
             target_partitions=target_partitions,
             persist_csr=persist_csr,
         )
-        self._warn_store_errors({})
+        self._warn_csr(None)
 
-    def _warn_store_errors(self, before: dict[str, CsrStats]) -> None:
-        # The engine only logs a failed CSR write; Python callers see it here once.
+    def _warn_csr(self, before: dict[str, CsrStats] | None) -> None:
+        # The engine doesn't raise for a failed CSR write or a relationship type left
+        # without a CSR; Python callers see each here once. `before` is None for a new
+        # engine.
         for rel_type, stats in self._inner.csr_stats().items():
             error = stats["store_error"]
-            if error and error != before.get(rel_type, {}).get("store_error"):
+            if error and error != (before or {}).get(rel_type, {}).get("store_error"):
                 warnings.warn(
                     f"Could not store the CSR of {rel_type}: {error}",
                     RuntimeWarning,
                     stacklevel=3,
                 )
+        for rel_type, message in self._inner._csr_skipped().items():
+            if before is None or rel_type in before:
+                warnings.warn(message, RuntimeWarning, stacklevel=3)
 
     def __repr__(self) -> str:
         return repr(self._inner)
@@ -315,7 +324,7 @@ class CypherEngine:
         """
         before = self._inner.csr_stats()
         self._inner.checkout_latest()
-        self._warn_store_errors(before)
+        self._warn_csr(before)
 
     def optimize_csr(self) -> None:
         """Rebuild each CSR that carries a delta (experimental; needs `use_csr=True`).
@@ -337,7 +346,7 @@ class CypherEngine:
         """
         before = self._inner.csr_stats()
         self._inner.optimize_csr()
-        self._warn_store_errors(before)
+        self._warn_csr(before)
 
     def delete_stored_csr(self) -> int:
         """Delete the CSR files stored with `persist_csr=True` (experimental).
@@ -387,7 +396,9 @@ class CypherEngine:
         Returns
         -------
         dict[str, CsrStats]
-            Per relationship type with a CSR, empty without `use_csr=True`:
+            Per relationship type with a CSR, empty without `use_csr=True`. A type
+            whose endpoints aren't integers is absent, and the engine warned about it
+            when it was built:
 
             - `edges`: live indexed edges (null endpoints are skipped).
             - `delta_edges`, `tombstones`: edges appended and removed since the last
@@ -463,7 +474,7 @@ class CypherEngine:
         """
         before = self._inner.csr_stats()
         result = self._inner.optimize_datasets(cleanup_older_than=cleanup_older_than)
-        self._warn_store_errors(before)
+        self._warn_csr(before)
         return result
 
     def export_graph(

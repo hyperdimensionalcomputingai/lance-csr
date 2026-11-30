@@ -389,10 +389,30 @@ def test_csr_tracks_edge_changes_but_not_node_changes(tmp_path):
     assert engine.execute(query).column(0).to_pylist() == [1]
 
 
+def test_no_warning_for_integer_endpoints_or_without_csr(recwarn):
+    CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS}, use_csr=True)
+    strings = pa.table({"src": ["x"], "dst": ["y"]})
+    CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": strings})
+    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+
+
+def test_checkout_latest_warns_when_a_csr_is_dropped(tmp_path):
+    knows = lance.write_dataset(KNOWS, tmp_path / "knows.lance")
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": knows}, use_csr=True)
+    strings = pa.table({"src": ["1"], "dst": ["2"]})
+    lance.write_dataset(strings, tmp_path / "knows.lance", mode="overwrite")
+    with pytest.warns(RuntimeWarning, match="KNOWS has no CSR index"):
+        engine.checkout_latest()
+    assert engine.csr_stats() == {}
+
+
 def test_non_integer_ids_fall_back_to_join():
     people = pa.table({"id": ["x", "y"], "name": ["a", "b"]})
     knows = pa.table({"src": ["x"], "dst": ["y"]})
-    csr = CypherEngine(CONFIG, {"Person": people, "KNOWS": knows}, use_csr=True)
+    with pytest.warns(
+        RuntimeWarning, match=r"KNOWS has no CSR index \(endpoints src: Utf8, dst: Utf8"
+    ):
+        csr = CypherEngine(CONFIG, {"Person": people, "KNOWS": knows}, use_csr=True)
     query = "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b.name"
     assert "CsrExpand" not in csr.explain(query)
     assert csr.execute(query).column(0).to_pylist() == ["b"]
