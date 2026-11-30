@@ -262,6 +262,11 @@ impl CypherEngine {
     }
 
     #[napi]
+    pub fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
+    }
+
+    #[napi]
     pub fn csr_stats(&self) -> HashMap<String, CsrStats> {
         self.inner
             .csr_stats()
@@ -567,5 +572,10 @@ impl SqlEngine {
     #[napi]
     pub async fn checkout_latest(&self) -> napi::Result<()> {
         self.inner.checkout_latest().await.map_err(graph_error)
+    }
+
+    #[napi]
+    pub fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
     }
 }

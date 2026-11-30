@@ -88,7 +88,8 @@ csrStats(): Record<string, CsrStats>;
 ```
 
 Statistics for each CSR adjacency index (experimental; needs `useCsr`), keyed by
-relationship type; empty without `useCsr`. An identical result after
+relationship type; empty without `useCsr`. A type whose endpoints aren't integers is
+absent, and the engine warned about it when it was built. An identical result after
 `checkoutLatest` means the snapshot itself didn't change. See
 [Inspecting the CSR](https://lance-csr.hdclabs.ai/csr/#inspecting-the-csr).
 
@@ -1620,7 +1621,7 @@ Options for [CypherEngine.create](#create).
 | ------ | ------ | ------ |
 | <a id="property-persistcsr"></a> `persistCsr?` | `boolean` \| `"load"` | Experimental, needs `useCsr` unless `false`. With `true`, store each relationship dataset's CSR inside the dataset's own directory, at `_lance_csr/<version>.arrow`, and load it instead of building when an engine starts. Changes since the stored version apply as a delta under the same 25% threshold as `checkoutLatest`; past it, the CSR is rebuilt and stored again. Arrow inputs aren't stored. A dataset that can't be written is built in memory, and the engine emits a process warning and reports the error as `storeError` in `csrStats()`. With `"load"`, load stored files the same way but never write to the datasets: a CSR that can't be loaded is built in memory, as with `false`. |
 | <a id="property-targetpartitions"></a> `targetPartitions?` | `number` | A target from 1 to 1024 for DataFusion query partitioning; left out, DataFusion's default. `checkoutLatest` preserves it. It is not a thread or memory limit. |
-| <a id="property-usecsr"></a> `useCsr?` | `boolean` | Build the experimental [CSR index](https://lance-csr.hdclabs.ai/csr/) for relationship types with integer endpoints, and node indexes for labels with unique integer keys. |
+| <a id="property-usecsr"></a> `useCsr?` | `boolean` | Build the experimental [CSR index](https://lance-csr.hdclabs.ai/csr/) for relationship types with integer endpoints, and node indexes for labels with unique integer keys. A relationship type whose endpoints aren't integers gets no CSR and uses hash joins; the engine emits a process warning naming it and its endpoint types, at creation or at the `checkoutLatest` that drops its CSR. |
 
 ***
 
@@ -1745,7 +1746,7 @@ Options for [SqlEngine.create](#create-1).
 | Property | Type | Description |
 | ------ | ------ | ------ |
 | <a id="property-config"></a> `config?` | [`GraphConfig`](#graphconfig) | The graph `GRAPH_TABLE` patterns match. Without one, `GRAPH_TABLE` fails with `InvalidArgument`. |
-| <a id="property-usecsr-1"></a> `useCsr?` | `boolean` | Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. |
+| <a id="property-usecsr-1"></a> `useCsr?` | `boolean` | Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. As there, a relationship type whose endpoints aren't integers gets no CSR, and the engine emits a process warning naming it. |
 
 ## Type Aliases
 

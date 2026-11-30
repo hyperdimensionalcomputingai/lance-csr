@@ -47,6 +47,23 @@ async function lanceTables(): Promise<Record<string, LanceDataset>> {
   return { Person: person, KNOWS: knows };
 }
 
+test("useCsr warns about a relationship type without a CSR", async () => {
+  const strings = { Person: PEOPLE, KNOWS: tableFromArrays({ src_id: ["1"], dst_id: ["2"] }) };
+  const warnings: string[] = [];
+  const listener = (warning: Error) => warnings.push(warning.message);
+  process.on("warning", listener);
+  try {
+    await SqlEngine.create(strings, { config: CONFIG, useCsr: true });
+    await SqlEngine.create(strings, { config: CONFIG });
+    await SqlEngine.create({ Person: PEOPLE, KNOWS }, { config: CONFIG, useCsr: true });
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.off("warning", listener);
+  }
+  assert.equal(warnings.length, 1, `${warnings}`);
+  assert.match(warnings[0]!, /^KNOWS has no CSR index \(endpoints src_id: Utf8/);
+});
+
 describe("SqlQuery", () => {
   test("runs against the tables passed in, by lower-cased name", async () => {
     const query = new SqlQuery("SELECT name FROM person WHERE age > 30 ORDER BY name");

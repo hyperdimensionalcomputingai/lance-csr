@@ -19,6 +19,7 @@ export declare class CypherEngine {
   optimizeDatasets(cleanupOlderThanMs?: number | undefined | null): Promise<Record<string, DatasetOptimizeStats>>
   deleteStoredCsr(): Promise<number>
   nodeIndexStats(): Record<string, NodeIndexStats>
+  csrSkipped(): Record<string, string>
   csrStats(): Record<string, CsrStats>
   exportGraph(relTypes: Array<string> | undefined | null, directed: boolean, weight?: string | Record<string, string> | undefined | null, combineEdges?: string | undefined | null, defaultWeight?: number | undefined | null): Promise<GraphExport>
   exportSubgraph(query: string, paramsJson: string | undefined | null, directed: boolean, weight?: string | undefined | null, combineEdges?: string | undefined | null, defaultWeight?: number | undefined | null): Promise<GraphExport>
@@ -42,6 +43,7 @@ export declare class SqlEngine {
   execute(sql: string, paramsJson?: string | undefined | null, timeoutMs?: number | undefined | null): Promise<Buffer>
   explain(sql: string, paramsJson: string | undefined | null, analyze: boolean): Promise<string>
   checkoutLatest(): Promise<void>
+  csrSkipped(): Record<string, string>
 }
 
 /** Validate a config, as `GraphConfigBuilder.build()` does in Python. */

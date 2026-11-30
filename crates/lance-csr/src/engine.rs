@@ -1663,6 +1663,43 @@ impl CypherEngine {
             .collect()
     }
 
+    /// Relationship types that `use_csr` left without a CSR, each with a message that names
+    /// its endpoint column types. Their hops use hash joins. Empty without `use_csr`.
+    pub fn csr_skipped(&self) -> HashMap<String, String> {
+        if !self.options.use_csr {
+            return HashMap::new();
+        }
+        let state = self.snapshot();
+        self.config
+            .iter_relationship_mappings()
+            .filter(|(_, mapping)| !state.csr.contains_key(&mapping.relationship_type))
+            .filter_map(|(_, mapping)| {
+                let rel_type = &mapping.relationship_type;
+                let (_, source) = state
+                    .sources
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(rel_type))?;
+                let schema = source.schema();
+                let endpoint = |column: &str| {
+                    schema
+                        .fields()
+                        .iter()
+                        .find(|f| f.name().eq_ignore_ascii_case(column))
+                        .map_or(format!("{column}: missing"), |f| {
+                            format!("{}: {}", f.name(), f.data_type())
+                        })
+                };
+                let message = format!(
+                    "{rel_type} has no CSR index (endpoints {}, {}; the CSR needs integer \
+                     endpoints, int8 to int64 or uint8 to uint32), so its hops use hash joins",
+                    endpoint(&mapping.source_id_field),
+                    endpoint(&mapping.target_id_field),
+                );
+                Some((rel_type.clone(), message))
+            })
+            .collect()
+    }
+
     /// Node id -> row index statistics per node label (experimental, `use_csr`).
     ///
     /// A label is missing when its ids are not unique integers; its targets then use
@@ -1962,6 +1999,11 @@ impl SqlEngine {
     pub async fn checkout_latest(&self) -> Result<()> {
         self.engine.checkout_latest().await
     }
+
+    /// Relationship types left without a CSR; see [`CypherEngine::csr_skipped`].
+    pub fn csr_skipped(&self) -> HashMap<String, String> {
+        self.engine.csr_skipped()
+    }
 }
 
 #[cfg(test)]
@@ -2022,6 +2064,36 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(GraphError::ConfigError { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn csr_skipped_names_non_integer_endpoints() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .rel_table("LIKES", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        let ints = Arc::new(Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef;
+        let strings = Arc::new(arrow_array::StringArray::from(vec!["1", "2"])) as _;
+        let edges = |column: &arrow_array::ArrayRef| {
+            RecordBatch::try_from_iter([("src", column.clone()), ("dst", column.clone())]).unwrap()
+        };
+        let mut sources = people_engine_sources();
+        sources.insert("KNOWS".into(), EngineSource::Arrow(edges(&ints)));
+        sources.insert("LIKES".into(), EngineSource::Arrow(edges(&strings)));
+        for use_csr in [true, false] {
+            let engine = CypherEngine::new(config.clone(), sources.clone(), use_csr)
+                .await
+                .unwrap();
+            let skipped = engine.csr_skipped();
+            if use_csr {
+                assert_eq!(skipped.keys().collect::<Vec<_>>(), ["LIKES"]);
+                assert!(skipped["LIKES"].contains("endpoints src: Utf8, dst: Utf8"));
+            } else {
+                assert!(skipped.is_empty());
+            }
         }
     }
 
