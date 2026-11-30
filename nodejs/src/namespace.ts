@@ -5,11 +5,15 @@
  */
 
 /**
- * Resolves each table name to the Lance dataset `<baseUri>/<name>.lance`.
+ * A Lance namespace for one directory: the table `name` is `<baseUri>/<name>.lance`.
  *
- * A LanceDB database directory has this layout, locally or on an object store. Pass it to
- * `CypherEngine.create` in place of the `datasets` object, or to
- * `CypherQuery.executeWithNamespace`.
+ * In Lance, a [namespace](https://lance.org/format/namespace/) is whatever organizes a set
+ * of tables and says, given a table's name, where its data lives and how to open it. This
+ * is the simplest kind, and the layout of a LanceDB database, locally or on an object
+ * store. Pass it to `CypherEngine.create` in place of the `datasets` object, or to
+ * `CypherQuery.executeWithNamespace`, and each node label and relationship type is opened
+ * as the table of that name. See
+ * [Directory namespaces](https://lance-csr.hdclabs.ai/lance/#directory-namespaces).
  */
 export class DirNamespace {
   /** The directory that holds the datasets. */

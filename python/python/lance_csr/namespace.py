@@ -9,12 +9,15 @@ from ._internal import graph as _graph
 
 @final
 class DirNamespace:
-    """Resolves each table name to the Lance dataset `<base_uri>/<name>.lance`.
+    """A Lance namespace for one directory: table `name` is `<base_uri>/<name>.lance`.
 
-    A LanceDB database directory has this layout, locally or on an object store. Pass it
-    to [`CypherEngine`][lance_csr.CypherEngine] in place of the `datasets` dict, or to
-    `CypherQuery.execute_with_namespace`. See [Tables created with
-    LanceDB](lance.md#tables-created-with-lancedb).
+    In Lance, a [namespace](https://lance.org/format/namespace/) is whatever organizes a
+    set of tables and says, given a table's name, where its data lives and how to open
+    it. This is the simplest kind, and the layout of a LanceDB database, locally or on
+    an object store. Pass it to [`CypherEngine`][lance_csr.CypherEngine] in place of the
+    `datasets` dict, or to `CypherQuery.execute_with_namespace`, and each node label and
+    relationship type is opened as the table of that name. See [Directory
+    namespaces](lance.md#directory-namespaces).
 
     Parameters
     ----------
