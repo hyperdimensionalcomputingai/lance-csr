@@ -43,6 +43,7 @@ export declare class SqlEngine {
   execute(sql: string, paramsJson?: string | undefined | null, timeoutMs?: number | undefined | null): Promise<Buffer>
   explain(sql: string, paramsJson: string | undefined | null, analyze: boolean): Promise<string>
   checkoutLatest(): Promise<void>
+  csrSkipped(): Record<string, string>
 }
 
 /** Validate a config, as `GraphConfigBuilder.build()` does in Python. */

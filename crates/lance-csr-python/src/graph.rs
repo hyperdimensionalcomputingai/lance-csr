@@ -1616,6 +1616,12 @@ impl SqlEngine {
             .map_err(graph_error_to_pyerr)
     }
 
+    // Private: the facade turns it into warnings.
+    #[pyo3(name = "_csr_skipped")]
+    fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
+    }
+
     fn __repr__(&self) -> String {
         "SqlEngine(...)".to_string()
     }

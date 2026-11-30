@@ -247,7 +247,7 @@ export class CypherEngine {
       }
     }
     for (const [relType, message] of Object.entries(this.#inner.csrSkipped())) {
-      if (before === undefined || relType in before) {
+      if (before === undefined || Object.hasOwn(before, relType)) {
         process.emitWarning(message, "LanceCsrWarning");
       }
     }

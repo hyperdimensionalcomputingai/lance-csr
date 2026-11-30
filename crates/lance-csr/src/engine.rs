@@ -1999,6 +1999,11 @@ impl SqlEngine {
     pub async fn checkout_latest(&self) -> Result<()> {
         self.engine.checkout_latest().await
     }
+
+    /// Relationship types left without a CSR; see [`CypherEngine::csr_skipped`].
+    pub fn csr_skipped(&self) -> HashMap<String, String> {
+        self.engine.csr_skipped()
+    }
 }
 
 #[cfg(test)]

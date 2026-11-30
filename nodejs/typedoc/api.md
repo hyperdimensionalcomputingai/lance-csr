@@ -1746,7 +1746,7 @@ Options for [SqlEngine.create](#create-1).
 | Property | Type | Description |
 | ------ | ------ | ------ |
 | <a id="property-config"></a> `config?` | [`GraphConfig`](#graphconfig) | The graph `GRAPH_TABLE` patterns match. Without one, `GRAPH_TABLE` fails with `InvalidArgument`. |
-| <a id="property-usecsr-1"></a> `useCsr?` | `boolean` | Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. |
+| <a id="property-usecsr-1"></a> `useCsr?` | `boolean` | Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. As there, a relationship type whose endpoints aren't integers gets no CSR, and the engine emits a process warning naming it. |
 
 ## Type Aliases
 

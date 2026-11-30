@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Self, final
 
 from ._internal import graph as _graph
@@ -120,7 +121,9 @@ class SqlEngine:
         The graph `GRAPH_TABLE` patterns match. Without one, `GRAPH_TABLE` raises
         `ValueError`.
     use_csr : bool
-        Build the experimental CSR index, as for `CypherEngine`. Needs a `config`.
+        Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. As
+        there, a relationship type whose endpoints aren't integers gets no CSR, and the
+        engine emits a `RuntimeWarning` naming it.
 
     Raises
     ------
@@ -158,6 +161,13 @@ class SqlEngine:
             None if config is None else inner(config, GraphConfig, "config"),
             use_csr,
         )
+        self._warn_csr({})
+
+    def _warn_csr(self, before: dict[str, str]) -> None:
+        # As CypherEngine._warn_csr: each relationship type left without a CSR, once.
+        for rel_type, message in self._inner._csr_skipped().items():
+            if rel_type not in before:
+                warnings.warn(message, RuntimeWarning, stacklevel=3)
 
     @classmethod
     def from_engine(cls, engine: CypherEngine) -> Self:
@@ -269,4 +279,6 @@ class SqlEngine:
         As [`CypherEngine.checkout_latest`][lance_csr.CypherEngine.checkout_latest]; it
         also clears the plan cache.
         """
+        before = self._inner._csr_skipped()
         self._inner.checkout_latest()
+        self._warn_csr(before)
