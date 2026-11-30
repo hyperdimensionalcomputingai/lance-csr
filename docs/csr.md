@@ -182,18 +182,21 @@ A hop runs on the CSR when **all three** conditions hold:
 
 Fixed single hops use the CSR as much as variable-length ones do: each shows up as a `CsrExpandExec` line in
 `explain()`, and a hop that uses a join shows a `HashJoinExec` instead. Hops the CSR cannot express fall back to
-DataFusion hash joins in the same plan, so one query can mix CSR hops and joins seamlessly.
+DataFusion hash joins in the same plan, so one query can mix CSR hops and joins seamlessly. Everything around the
+hops (filters, aggregates, sorts) is still planned by DataFusion.
 
-A relationship type whose endpoints aren't integers gets no CSR at all, so every hop over it uses a join. The
-engine emits a `RuntimeWarning` for each such type when it is built, naming the endpoint columns and their Arrow
-types, and again if a [`checkout_latest()`](#checkout-latest) drops a type's CSR:
+!!! warning "Relationship types without a CSR"
 
-```text
-RuntimeWarning: KNOWS has no CSR index (endpoints src: Utf8, dst: Utf8; the CSR needs integer endpoints,
-int8 to int64 or uint8 to uint32), so its hops use hash joins
-```
+    A relationship type whose endpoints aren't integers gets no CSR at all, so every hop over it uses a join. The
+    engine emits a `RuntimeWarning` for each such type when it is built, naming the endpoint columns and their
+    Arrow types, and again if a [`checkout_latest()`](#checkout-latest) drops a type's CSR:
 
-Store such IDs as integers, or map them to integers when writing the tables, to get the CSR for that type. Everything around the hops (filters, aggregates, sorts) is still planned by DataFusion.
+    ```text
+    RuntimeWarning: KNOWS has no CSR index (endpoints src: Utf8, dst: Utf8; the CSR needs integer endpoints,
+    int8 to int64 or uint8 to uint32), so its hops use hash joins
+    ```
+
+    Store such IDs as integers, or map them to integers when writing the tables, to get the CSR for that type.
 
 ### Variable-length traversal { #variable-length-traversal }
 
