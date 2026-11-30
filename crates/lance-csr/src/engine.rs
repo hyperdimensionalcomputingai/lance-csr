@@ -2423,13 +2423,24 @@ mod tests {
             .rel_table("KNOWS", "Person", "Person", "src", "dst")
             .build()
             .unwrap();
-        let namespace = crate::DirNamespace::new(&base);
+        // Kept with each source, so `checkout_latest()` reopens with the same credentials.
+        let options = HashMap::from([("timeout".to_string(), "30s".to_string())]);
+        let namespace = crate::DirNamespace::new(&base).with_storage_options(options.clone());
         let sources = EngineSource::open_namespace(&namespace, &config)
             .await
             .unwrap();
         let mut names: Vec<_> = sources.keys().cloned().collect();
         names.sort();
         assert_eq!(names, ["KNOWS", "Person"]);
+        for source in sources.values() {
+            let EngineSource::Lance {
+                storage_options, ..
+            } = source
+            else {
+                panic!("a namespace opens Lance datasets");
+            };
+            assert_eq!(storage_options, &options);
+        }
         let engine = CypherEngine::new(config, sources, true).await.unwrap();
         let rows = engine
             .execute(
@@ -2444,6 +2455,7 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(n.value(0), 2);
+        engine.checkout_latest().await.unwrap();
 
         let missing = GraphConfig::builder()
             .node_table("Company", "id")

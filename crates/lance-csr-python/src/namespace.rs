@@ -14,7 +14,8 @@ impl PyDirNamespace {
     #[new]
     #[pyo3(signature = (base_uri, storage_options = None))]
     fn new(base_uri: String, storage_options: Option<HashMap<String, String>>) -> Self {
-        let namespace = DirNamespace::new(base_uri).with_storage_options(storage_options.unwrap_or_default());
+        let namespace =
+            DirNamespace::new(base_uri).with_storage_options(storage_options.unwrap_or_default());
         Self {
             inner: Arc::new(namespace),
         }

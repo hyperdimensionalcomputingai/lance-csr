@@ -1170,7 +1170,7 @@ impl CypherEngine {
                     })
             })
             .transpose()?;
-        let sources = if let Ok(namespace) = datasets.downcast::<PyDirNamespace>() {
+        let sources = if let Ok(namespace) = datasets.cast::<PyDirNamespace>() {
             let namespace = namespace.borrow().inner.clone();
             RT.block_on(
                 Some(py),
@@ -1178,9 +1178,9 @@ impl CypherEngine {
             )?
             .map_err(graph_error_to_pyerr)?
         } else {
-            let datasets = datasets.downcast::<PyDict>().map_err(|_| {
-                PyTypeError::new_err("datasets must be a dict or a DirNamespace")
-            })?;
+            let datasets = datasets
+                .cast::<PyDict>()
+                .map_err(|_| PyTypeError::new_err("datasets must be a dict or a DirNamespace"))?;
             let mut sources = HashMap::new();
             for (key, value) in datasets.iter() {
                 let name: String = key.extract()?;
