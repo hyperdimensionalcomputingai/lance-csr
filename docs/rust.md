@@ -172,10 +172,11 @@ A relative `path` in a manifest is relative to wherever the application keeps it
 before calling `open`. To open one table at a pinned version without a mapping, use
 `lance_csr::open_lance_dataset(uri, Some(version), &storage_options)`.
 
-`CypherQuery::execute_with_namespace` accepts any Lance namespace, such as Lance's own `DirectoryNamespace`
-as well as `DirNamespace`. It opens each table at the version and with the storage options that the
-namespace's `describe_table` returns, and at the latest version when it returns none, which is always the
-case for `DirNamespace`.
+`CypherQuery::execute_with_namespace` and `EngineSource::open_namespace` (which builds the `sources` map for
+`CypherEngine`) accept any Lance namespace, such as Lance's own `DirectoryNamespace` as well as
+`DirNamespace`. They open each table at the version and with the storage options that the namespace's
+`describe_table` returns, and at the latest version when it returns none, which is always the case for
+`DirNamespace`. Give `DirNamespace` storage options with `with_storage_options`.
 
 ## Python and Rust side by side
 

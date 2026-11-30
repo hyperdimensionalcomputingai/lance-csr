@@ -1124,7 +1124,7 @@ impl CypherEngine {
     fn new(
         py: Python,
         config: &GraphConfig,
-        datasets: &Bound<'_, PyDict>,
+        datasets: &Bound<'_, PyAny>,
         use_csr: bool,
         target_partitions: Option<&Bound<'_, PyAny>>,
         persist_csr: Option<&Bound<'_, PyAny>>,
@@ -1167,12 +1167,25 @@ impl CypherEngine {
                     })
             })
             .transpose()?;
-        let mut sources = HashMap::new();
-        for (key, value) in datasets.iter() {
-            let name: String = key.extract()?;
-            let source = python_value_to_source(py, &name, &value)?;
-            sources.insert(name, source);
-        }
+        let sources = if let Ok(namespace) = datasets.cast::<PyDirNamespace>() {
+            let namespace = namespace.borrow().inner.clone();
+            RT.block_on(
+                Some(py),
+                EngineSource::open_namespace(namespace.as_ref(), &config.inner),
+            )?
+            .map_err(graph_error_to_pyerr)?
+        } else {
+            let datasets = datasets
+                .cast::<PyDict>()
+                .map_err(|_| PyTypeError::new_err("datasets must be a dict or a DirNamespace"))?;
+            let mut sources = HashMap::new();
+            for (key, value) in datasets.iter() {
+                let name: String = key.extract()?;
+                let source = python_value_to_source(py, &name, &value)?;
+                sources.insert(name, source);
+            }
+            sources
+        };
         let inner = RT
             .block_on(
                 Some(py),
@@ -1272,6 +1285,12 @@ impl CypherEngine {
             stats.set_item(label, item)?;
         }
         Ok(stats.into_any().unbind())
+    }
+
+    // Private: the facade turns it into warnings.
+    #[pyo3(name = "_csr_skipped")]
+    fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
     }
 
     fn csr_stats(&self, py: Python) -> PyResult<Py<PyAny>> {
@@ -1608,6 +1627,12 @@ impl SqlEngine {
     fn checkout_latest(&self, py: Python) -> PyResult<()> {
         RT.block_on(Some(py), self.inner.checkout_latest())?
             .map_err(graph_error_to_pyerr)
+    }
+
+    // Private: the facade turns it into warnings.
+    #[pyo3(name = "_csr_skipped")]
+    fn csr_skipped(&self) -> HashMap<String, String> {
+        self.inner.csr_skipped()
     }
 
     fn __repr__(&self) -> String {

@@ -74,7 +74,11 @@ export class SqlQuery {
 export interface SqlEngineOptions {
   /** The graph `GRAPH_TABLE` patterns match. Without one, `GRAPH_TABLE` fails with `InvalidArgument`. */
   config?: GraphConfig;
-  /** Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. */
+  /**
+   * Build the experimental CSR index, as for `CypherEngine`. Needs a `config`. As there,
+   * a relationship type whose endpoints aren't integers gets no CSR, and the engine emits a
+   * process warning naming it.
+   */
   useCsr?: boolean;
 }
 
@@ -125,7 +129,20 @@ export class SqlEngine {
       throw new TypeError("config must be a GraphConfig or undefined");
     }
     const inputs = datasetInputs(datasets);
-    return new SqlEngine(await call(() => native.openSqlEngine(inputs, config?._spec(), useCsr)));
+    const engine = new SqlEngine(
+      await call(() => native.openSqlEngine(inputs, config?._spec(), useCsr)),
+    );
+    engine.#warnCsr({});
+    return engine;
+  }
+
+  // As `CypherEngine`: each relationship type left without a CSR, once.
+  #warnCsr(before: Record<string, string>): void {
+    for (const [relType, message] of Object.entries(this.#inner.csrSkipped())) {
+      if (!Object.hasOwn(before, relType)) {
+        process.emitWarning(message, "LanceCsrWarning");
+      }
+    }
   }
 
   /**
@@ -178,6 +195,8 @@ export class SqlEngine {
 
   /** Move every Lance dataset to its latest version, as `CypherEngine.checkoutLatest` does. */
   async checkoutLatest(): Promise<void> {
+    const before = this.#inner.csrSkipped();
     await call(() => this.#inner.checkoutLatest());
+    this.#warnCsr(before);
   }
 }

@@ -4,8 +4,10 @@
 //! `s3://bucket/graph` is `s3://bucket/graph/person.lance`.
 //!
 //! [`crate::CypherQuery::execute_with_namespace`] accepts any `LanceNamespace`, so Lance's own
-//! `DirectoryNamespace` and REST namespaces work as well. Those can also pin a table version and
-//! supply storage options, which this one never does.
+//! `DirectoryNamespace` and REST namespaces work as well. Those can also pin a table version,
+//! which this one never does.
+
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use lance_namespace::models::{DescribeTableRequest, DescribeTableResponse};
@@ -15,6 +17,7 @@ use lance_namespace::{Error as NamespaceError, LanceNamespace, Result};
 #[derive(Debug, Clone)]
 pub struct DirNamespace {
     base_uri: String,
+    storage_options: HashMap<String, String>,
 }
 
 impl DirNamespace {
@@ -26,12 +29,25 @@ impl DirNamespace {
         let clean_uri = uri.trim_end_matches('/').to_string();
         Self {
             base_uri: clean_uri,
+            storage_options: HashMap::new(),
         }
+    }
+
+    /// Open every table with these object-store options (credentials, region, endpoint),
+    /// as Lance's `storage_options`. Without them, the environment's defaults apply.
+    pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
+        self.storage_options = storage_options;
+        self
     }
 
     /// Return the normalized base URI.
     pub fn base_uri(&self) -> &str {
         &self.base_uri
+    }
+
+    /// The object-store options every table opens with.
+    pub fn storage_options(&self) -> &HashMap<String, String> {
+        &self.storage_options
     }
 }
 
@@ -60,7 +76,8 @@ impl LanceNamespace for DirNamespace {
 
         let mut response = DescribeTableResponse::new();
         response.location = Some(location);
-        response.storage_options = None;
+        response.storage_options =
+            (!self.storage_options.is_empty()).then(|| self.storage_options.clone());
         Ok(response)
     }
 }
@@ -80,6 +97,19 @@ mod tests {
             response.location.as_deref(),
             Some("s3://bucket/path/users.lance")
         );
+    }
+
+    #[tokio::test]
+    async fn describe_table_returns_storage_options() {
+        let options = HashMap::from([("region".to_string(), "eu-west-1".to_string())]);
+        let mut request = DescribeTableRequest::new();
+        request.id = Some(vec!["users".to_string()]);
+        let plain = DirNamespace::new("s3://bucket/path");
+        let response = plain.describe_table(request.clone()).await.unwrap();
+        assert_eq!(response.storage_options, None);
+        let namespace = plain.with_storage_options(options.clone());
+        let response = namespace.describe_table(request).await.unwrap();
+        assert_eq!(response.storage_options, Some(options));
     }
 
     #[tokio::test]

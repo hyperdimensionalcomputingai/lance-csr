@@ -81,6 +81,23 @@ def test_graph_table_with_parameters(datasets, use_csr):
     assert ("CsrExpandExec" in plan) == use_csr
 
 
+def test_use_csr_warns_about_a_relationship_type_without_a_csr(tmp_path, recwarn):
+    knows = lance.write_dataset(KNOWS, tmp_path / "KNOWS.lance")
+    engine = SqlEngine({"Person": PEOPLE, "KNOWS": knows}, CONFIG, use_csr=True)
+    SqlEngine(
+        {"Person": PEOPLE, "KNOWS": pa.table({"src_id": ["1"], "dst_id": ["2"]})},
+        CONFIG,
+    )
+    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+
+    strings = pa.table({"src_id": ["1"], "dst_id": ["2"]})
+    lance.write_dataset(strings, tmp_path / "KNOWS.lance", mode="overwrite")
+    with pytest.warns(RuntimeWarning, match="KNOWS has no CSR index"):
+        engine.checkout_latest()
+    with pytest.warns(RuntimeWarning, match=r"endpoints src_id: Utf8, dst_id: Utf8"):
+        SqlEngine({"Person": PEOPLE, "KNOWS": strings}, CONFIG, use_csr=True)
+
+
 def test_from_engine_shares_the_snapshot(datasets):
     cypher = CypherEngine(CONFIG, datasets, use_csr=True)
     engine = SqlEngine.from_engine(cypher)

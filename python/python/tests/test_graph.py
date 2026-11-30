@@ -3,7 +3,7 @@
 
 import pyarrow as pa
 import pytest
-from lance_csr import CypherQuery, DirNamespace, GraphConfig
+from lance_csr import CypherEngine, CypherQuery, DirNamespace, GraphConfig
 
 
 @pytest.fixture
@@ -219,6 +219,53 @@ def test_execute_with_directory_namespace(graph_env, tmp_path):
     data = result.to_pydict()
 
     assert set(data["p.name"]) == {"Bob", "David"}
+
+
+@pytest.mark.requires_lance
+def test_engine_opens_directory_namespace(graph_env, tmp_path):
+    config, datasets, _ = graph_env
+
+    from lance import write_dataset
+
+    for name, table in datasets.items():
+        write_dataset(table, tmp_path / f"{name}.lance")
+
+    namespace = DirNamespace(str(tmp_path))
+    engine = CypherEngine(config, namespace, use_csr=True)
+    query = "MATCH (p:Person)-[:WORKS_FOR]->(c:Company) RETURN p.name, c.company_name"
+    expected = CypherEngine(config, datasets).execute(query)
+    assert sorted(engine.execute(query).to_pylist(), key=str) == sorted(
+        expected.to_pylist(), key=str
+    )
+
+    # Opened as Lance datasets: later writes appear after checkout_latest.
+    write_dataset(
+        pa.table({"person_id": [5], "name": ["Eve"], "age": [51], "city": ["Paris"]}),
+        tmp_path / "Person.lance",
+        mode="append",
+    )
+    count = "MATCH (p:Person) RETURN count(*) AS n"
+    assert engine.execute(count).to_pylist() == [{"n": 4}]
+    engine.checkout_latest()
+    assert engine.execute(count).to_pylist() == [{"n": 5}]
+
+
+def test_engine_namespace_names_a_missing_table(graph_env, tmp_path):
+    config, _, _ = graph_env
+    with pytest.raises(ValueError, match=r"table '(\w+)' at .*/\1\.lance"):
+        CypherEngine(config, DirNamespace(str(tmp_path)))
+    with pytest.raises(TypeError, match="dict or a DirNamespace"):
+        CypherEngine(config, [])  # pyright: ignore[reportArgumentType]
+
+
+def test_dir_namespace_storage_options():
+    assert DirNamespace("s3://bucket/db").storage_options == {}
+    options = {"region": "eu-west-1"}
+    namespace = DirNamespace("s3://bucket/db/", storage_options=options)
+    assert (namespace.base_uri, namespace.storage_options) == (
+        "s3://bucket/db",
+        options,
+    )
 
 
 def test_cypher_parameter_syntax(graph_env):

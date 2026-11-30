@@ -19,6 +19,7 @@ export declare class CypherEngine {
   optimizeDatasets(cleanupOlderThanMs?: number | undefined | null): Promise<Record<string, DatasetOptimizeStats>>
   deleteStoredCsr(): Promise<number>
   nodeIndexStats(): Record<string, NodeIndexStats>
+  csrSkipped(): Record<string, string>
   csrStats(): Record<string, CsrStats>
   exportGraph(relTypes: Array<string> | undefined | null, directed: boolean, weight?: string | Record<string, string> | undefined | null, combineEdges?: string | undefined | null, defaultWeight?: number | undefined | null): Promise<GraphExport>
   exportSubgraph(query: string, paramsJson: string | undefined | null, directed: boolean, weight?: string | undefined | null, combineEdges?: string | undefined | null, defaultWeight?: number | undefined | null): Promise<GraphExport>
@@ -42,6 +43,7 @@ export declare class SqlEngine {
   execute(sql: string, paramsJson?: string | undefined | null, timeoutMs?: number | undefined | null): Promise<Buffer>
   explain(sql: string, paramsJson: string | undefined | null, analyze: boolean): Promise<string>
   checkoutLatest(): Promise<void>
+  csrSkipped(): Record<string, string>
 }
 
 /** Validate a config, as `GraphConfigBuilder.build()` does in Python. */
@@ -61,7 +63,7 @@ export interface CsrStats {
 
 export declare function cypherQueryExecute(spec: CypherQuerySpec, datasetsIn: Record<string, DatasetInput>, executionStrategy?: ExecutionStrategy | undefined | null, timeoutMs?: number | undefined | null): Promise<Buffer>
 
-export declare function cypherQueryExecuteWithNamespace(spec: CypherQuerySpec, baseUri: string, executionStrategy?: ExecutionStrategy | undefined | null): Promise<Buffer>
+export declare function cypherQueryExecuteWithNamespace(spec: CypherQuerySpec, namespace: NamespaceSpec, executionStrategy?: ExecutionStrategy | undefined | null): Promise<Buffer>
 
 export declare function cypherQueryExecuteWithVectorRerank(spec: CypherQuerySpec, datasetsIn: Record<string, DatasetInput>, search: VectorSearchSpec): Promise<Buffer>
 
@@ -129,6 +131,12 @@ export interface GraphExport {
   droppedEdges: number
 }
 
+/** A `DirNamespace`: tables at `<base_uri>/<name>.lance`, opened with `storage_options`. */
+export interface NamespaceSpec {
+  baseUri: string
+  storageOptions?: Record<string, string>
+}
+
 export interface NodeIndexStats {
   rows: number
   version?: number
@@ -140,7 +148,7 @@ export interface NodeTableSpec {
   primaryKey: string
 }
 
-export declare function openCypherEngine(config: GraphConfigSpec, datasetsIn: Record<string, DatasetInput>, useCsr: boolean, targetPartitions: number | undefined | null, persistCsr: string): Promise<CypherEngine>
+export declare function openCypherEngine(config: GraphConfigSpec, datasetsIn: Record<string, DatasetInput>, useCsr: boolean, targetPartitions: number | undefined | null, persistCsr: string, namespace?: NamespaceSpec | undefined | null): Promise<CypherEngine>
 
 export declare function openSqlEngine(datasetsIn: Record<string, DatasetInput>, config: GraphConfigSpec | undefined | null, useCsr: boolean): Promise<SqlEngine>
 
