@@ -439,7 +439,7 @@ Open the datasets and build the engine. Lance datasets are pinned, not read; wit
 | Parameter | Type | Description |
 | ------ | ------ | ------ |
 | `config` | [`GraphConfig`](#graphconfig) | The graph mapping. |
-| `datasets` | `Record`\<`string`, [`Dataset`](#dataset)\> | The tables, keyed by node label or relationship type. |
+| `datasets` | \| `Record`\<`string`, [`Dataset`](#dataset)\> \| [`DirNamespace`](#dirnamespace) | The tables, keyed by node label or relationship type, or a [DirNamespace](#dirnamespace), which opens `<baseUri>/<name>.lance` at its latest version for each label and relationship type, spelled as in `config`. |
 | `options?` | [`CypherEngineOptions`](#cypherengineoptions) | CSR and partitioning options. |
 
 ###### Returns
@@ -450,8 +450,9 @@ Open the datasets and build the engine. Lance datasets are pinned, not read; wit
 
 [LanceCsrError](#lancecsrerror) with code `InvalidArgument` if `datasets` is empty, a
 configured key or endpoint column is missing, `targetPartitions` is outside 1 to
-1024, `persistCsr` isn't `true`, `false` or `"load"`, or it is set without `useCsr`;
-`Runtime` if a dataset can't be opened.
+1024, `persistCsr` isn't `true`, `false` or `"load"`, or it is set without `useCsr`,
+or a `DirNamespace` dataset can't be opened (the message names the table and its
+URI); `Runtime` if a dataset can't be opened.
 
 ###### Throws
 
@@ -767,7 +768,9 @@ A new query with the parameter bound.
 
 Resolves each table name to the Lance dataset `<baseUri>/<name>.lance`.
 
-Use it with `CypherQuery.executeWithNamespace`.
+A LanceDB database directory has this layout, locally or on an object store. Pass it to
+`CypherEngine.create` in place of the `datasets` object, or to
+`CypherQuery.executeWithNamespace`.
 
 #### Constructors
 
@@ -776,14 +779,15 @@ Use it with `CypherQuery.executeWithNamespace`.
 ##### Constructor
 
 ```ts
-new DirNamespace(baseUri): DirNamespace;
+new DirNamespace(baseUri, storageOptions?): DirNamespace;
 ```
 
 ###### Parameters
 
 | Parameter | Type | Description |
 | ------ | ------ | ------ |
-| `baseUri` | `string` | The directory that holds the datasets. |
+| `baseUri` | `string` | The directory that holds the datasets: a local path or an object-store URI such as `s3://bucket/mydb`. |
+| `storageOptions?` | `Record`\<`string`, `string`\> | Lance storage options (credentials, region, endpoint) for every dataset it opens. Left out, the environment's defaults apply, such as the `AWS_*` variables. |
 
 ###### Returns
 
@@ -800,6 +804,16 @@ readonly baseUri: string;
 ```
 
 The directory that holds the datasets.
+
+<a id="storageoptions"></a>
+
+##### storageOptions
+
+```ts
+readonly storageOptions: Record<string, string>;
+```
+
+Lance storage options every dataset opens with.
 
 ***
 

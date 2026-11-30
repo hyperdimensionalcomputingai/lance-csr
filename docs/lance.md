@@ -126,7 +126,9 @@ the edge table to traverse it.
 
 ## Tables created with LanceDB
 
-A LanceDB table is a Lance dataset on disk. Pass the dataset behind it with `table.to_lance()`:
+A LanceDB table is a Lance dataset on disk. When the table names match your labels and relationship types,
+pass the database directory as a [`DirNamespace`](#directory-namespaces). Otherwise, pass the dataset behind
+each table with `table.to_lance()`:
 
 <!-- skip-check -->
 ```python
@@ -224,24 +226,44 @@ made with lance-csr's built-in Lance, so with LanceDB tables, mind the
 
 ## Directory namespaces
 
-`DirNamespace` resolves table names to Lance datasets in one directory, at `<base_uri>/<name>.lance`. Use it
-with `CypherQuery` instead of building a `datasets` dict:
+When every table lives in one directory as `<name>.lance`, named after its node label or relationship type, a
+`DirNamespace` saves listing each dataset by hand. A LanceDB database has exactly this layout. Pass the
+namespace to `CypherEngine` in place of the `datasets` dict, and the engine opens one Lance dataset per label
+and relationship type in the config, spelled as written there (`Person.lance`, not `person.lance`), at its
+latest version:
 
 ```python
-from lance_csr import CypherQuery, DirNamespace
+from lance_csr import CypherEngine, CypherQuery, DirNamespace
 
 namespace = DirNamespace("graph")
 lance.write_dataset(pa.table({"id": [1, 2], "name": ["Ann", "Ben"]}), "graph/Person.lance")
 lance.write_dataset(pa.table({"src": [1], "dst": [2]}), "graph/KNOWS.lance")
 
-result = (
-    CypherQuery("MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name AS a, b.name AS b")
-    .with_config(config)
-    .execute_with_namespace(namespace)
-)
+engine = CypherEngine(config, namespace, use_csr=True)
+query = "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name AS a, b.name AS b"
+print(engine.execute(query).to_pylist())  # [{'a': 'Ann', 'b': 'Ben'}]
+
+result = CypherQuery(query).with_config(config).execute_with_namespace(namespace)
 print(result.to_pylist())  # [{'a': 'Ann', 'b': 'Ben'}]
-print(namespace.base_uri)  # graph
 ```
 
-`CypherQuery` (with a namespace or a dict) reads the data for each `execute()`; use `CypherEngine` for lazy
-reads, `checkout_latest()` and the CSR.
+The datasets behave exactly as if you had opened them with `lance.dataset(...)`: reads are lazy, versions are
+pinned until `checkout_latest()`, and the CSR is built as usual. `CypherQuery`, with a namespace or a dict,
+reads the data again for each `execute()` instead.
+
+The base URI can be an object store as well as a local path. `DirNamespace("s3://bucket/mydb")` opens
+`s3://bucket/mydb/Person.lance` and so on, with credentials from the environment (such as the `AWS_*`
+variables). To give them explicitly, or to reach another endpoint or region, pass Lance's storage options,
+which apply to every dataset the namespace opens:
+
+<!-- skip-check -->
+```python
+namespace = DirNamespace(
+    "s3://bucket/mydb",
+    storage_options={"region": "eu-west-1", "aws_access_key_id": "...", "aws_secret_access_key": "..."},
+)
+engine = CypherEngine(config, namespace, use_csr=True)
+```
+
+Tables whose names don't match the config still need the `datasets` dict, and so do LanceDB Cloud databases
+(`db://...`), whose tables sit behind LanceDB's service rather than at an object-store path.

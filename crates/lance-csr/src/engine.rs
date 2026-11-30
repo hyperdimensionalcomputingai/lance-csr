@@ -96,6 +96,40 @@ impl EngineSource {
         })
     }
 
+    /// Open every node label and relationship type of `config` through `namespace`, keyed by
+    /// the name as written in the config, at the version and with the storage options
+    /// `describe_table` returns (the latest version when it returns none).
+    ///
+    /// # Errors
+    /// [`GraphError::ConfigError`] if the namespace can't resolve a table or its dataset
+    /// can't be opened.
+    pub async fn open_namespace(
+        namespace: &dyn lance_namespace::LanceNamespace,
+        config: &GraphConfig,
+    ) -> Result<HashMap<String, Self>> {
+        let names: HashSet<&String> = config
+            .iter_node_mappings()
+            .map(|(_, mapping)| &mapping.label)
+            .chain(
+                config
+                    .iter_relationship_mappings()
+                    .map(|(_, mapping)| &mapping.relationship_type),
+            )
+            .collect();
+        // Opened concurrently: each open is a few object-store round trips.
+        futures::future::try_join_all(names.into_iter().map(|name| async move {
+            let (uri, storage_options, dataset) = open_namespace_table(namespace, name).await?;
+            let source = Self::Lance {
+                uri,
+                storage_options,
+                dataset: Arc::new(dataset),
+            };
+            Ok((name.clone(), source))
+        }))
+        .await
+        .map(|sources| sources.into_iter().collect())
+    }
+
     /// A DataFusion table over this source. Lance is scanned lazily, with projection and
     /// filter pushdown; Arrow is sliced into one partition per core.
     pub fn table_provider(&self, name: &str) -> Result<Arc<dyn TableProvider>> {
@@ -697,6 +731,44 @@ fn validate_sources(config: &GraphConfig, schemas: &HashMap<String, SchemaRef>) 
         check(&mapping.relationship_type, &mapping.target_id_field)?;
     }
     Ok(())
+}
+
+/// Resolve `table_name` through `namespace` and open its dataset; returns the location, the
+/// storage options and the dataset.
+pub(crate) async fn open_namespace_table(
+    namespace: &dyn lance_namespace::LanceNamespace,
+    table_name: &str,
+) -> Result<(String, HashMap<String, String>, Dataset)> {
+    let mut request = lance_namespace::models::DescribeTableRequest::new();
+    request.id = Some(vec![table_name.to_string()]);
+    let response = namespace.describe_table(request).await.map_err(|e| {
+        config_error(format!(
+            "Namespace failed to resolve table '{table_name}': {e}"
+        ))
+    })?;
+    let location = response.location.ok_or_else(|| {
+        config_error(format!(
+            "Namespace did not provide a location for table '{table_name}'"
+        ))
+    })?;
+    let version = response
+        .version
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| {
+            config_error(format!(
+                "Namespace returned a negative version for table '{table_name}'"
+            ))
+        })?;
+    let storage_options = response.storage_options.unwrap_or_default();
+    let dataset = open_lance_dataset(&location, version, &storage_options)
+        .await
+        .map_err(|e| {
+            config_error(format!(
+                "Failed to open dataset for table '{table_name}' at {location}: {e}"
+            ))
+        })?;
+    Ok((location, storage_options, dataset))
 }
 
 /// Validate sources and register them in a fresh catalog and session context.
@@ -2323,6 +2395,70 @@ mod tests {
     }
 
     /// Every `(a, b)` reachable in two hops, sorted, from an engine over `uri`.
+    #[tokio::test]
+    async fn open_namespace_reads_each_configured_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        write_knows(
+            &format!("{base}/KNOWS.lance"),
+            &[(1, 2), (2, 3)],
+            WriteMode::Create,
+        )
+        .await;
+        let people = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let schema = people.schema();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(people)], schema),
+            &format!("{base}/Person.lance"),
+            None,
+        )
+        .await
+        .unwrap();
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        let namespace = crate::DirNamespace::new(&base);
+        let sources = EngineSource::open_namespace(&namespace, &config)
+            .await
+            .unwrap();
+        let mut names: Vec<_> = sources.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["KNOWS", "Person"]);
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        let rows = engine
+            .execute(
+                "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN count(*) AS n",
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let n = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(n.value(0), 2);
+
+        let missing = GraphConfig::builder()
+            .node_table("Company", "id")
+            .build()
+            .unwrap();
+        let Err(error) = EngineSource::open_namespace(&namespace, &missing).await else {
+            panic!("a missing table must fail");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("table 'Company'") && error.contains("Company.lance"),
+            "{error}"
+        );
+    }
+
     async fn two_hops(uri: &str, persist_csr: PersistCsr) -> (Vec<(i64, i64)>, CsrStats) {
         let config = GraphConfig::builder()
             .node_table("Person", "id")

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::StreamExt;
 use lance_csr::engine::{
-    CypherEngine as RustCypherEngine, EngineOptions, PersistCsr, MAX_TARGET_PARTITIONS,
+    CypherEngine as RustCypherEngine, EngineOptions, EngineSource, PersistCsr,
+    MAX_TARGET_PARTITIONS,
 };
 use lance_csr::SqlEngine as RustSqlEngine;
 use napi::bindgen_prelude::{BigInt64Array, BigUint64Array, Buffer, Either, Float64Array};
@@ -15,9 +16,9 @@ use napi_derive::napi;
 use tokio::sync::Mutex;
 
 use crate::convert::{
-    batch_to_ipc, datasets, graph_config, graph_error, invalid, params, runtime,
+    batch_to_ipc, datasets, dir_namespace, graph_config, graph_error, invalid, params, runtime,
     schema_and_batches_to_ipc, sources, timed_out, DatasetInput, Deadline, GraphConfigSpec,
-    VectorSearchSpec,
+    NamespaceSpec, VectorSearchSpec,
 };
 
 /// Index builds are CPU-bound inside async functions, so they run on a blocking thread
@@ -122,6 +123,8 @@ pub async fn open_cypher_engine(
     target_partitions: Option<f64>,
     // "off", "load" or "store"; the TypeScript facade maps `persistCsr` to these.
     persist_csr: String,
+    // Set in place of `datasets_in` when the caller passed a `DirNamespace`.
+    namespace: Option<NamespaceSpec>,
 ) -> napi::Result<CypherEngine> {
     let persist_csr = match persist_csr.as_str() {
         "off" => PersistCsr::Off,
@@ -144,7 +147,12 @@ pub async fn open_cypher_engine(
         })
         .transpose()?;
     let config = graph_config(&config)?;
-    let sources = sources(datasets(datasets_in)?).await?;
+    let sources = match namespace {
+        Some(namespace) => EngineSource::open_namespace(&dir_namespace(namespace), &config)
+            .await
+            .map_err(graph_error)?,
+        None => sources(datasets(datasets_in)?).await?,
+    };
     let options = EngineOptions {
         use_csr,
         target_partitions,

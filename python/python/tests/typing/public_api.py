@@ -83,8 +83,10 @@ def public_api(
     assert_type(one.execute(datasets, ExecutionStrategy.DataFusion), Table)
     assert_type(one.explain(datasets), str)
     assert_type(one.to_sql(datasets, SqlDialect.PostgreSql), str)
-    namespace = DirNamespace("/tmp/graph")
+    namespace = DirNamespace("/tmp/graph", storage_options={"region": "eu-west-1"})
     assert_type(namespace.base_uri, str)
+    assert_type(namespace.storage_options, dict[str, str])
+    assert_type(CypherEngine(config, namespace), CypherEngine)
     assert_type(one.execute_with_namespace(namespace), Table)
 
     vector = (

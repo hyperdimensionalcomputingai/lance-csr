@@ -88,6 +88,18 @@ pub(crate) fn graph_config(spec: &GraphConfigSpec) -> napi::Result<RustGraphConf
     builder.build().map_err(graph_error)
 }
 
+/// A `DirNamespace`: tables at `<base_uri>/<name>.lance`, opened with `storage_options`.
+#[napi(object)]
+pub struct NamespaceSpec {
+    pub base_uri: String,
+    pub storage_options: Option<HashMap<String, String>>,
+}
+
+pub(crate) fn dir_namespace(spec: NamespaceSpec) -> lance_csr::DirNamespace {
+    lance_csr::DirNamespace::new(spec.base_uri)
+        .with_storage_options(spec.storage_options.unwrap_or_default())
+}
+
 /// One input table: Arrow IPC stream bytes, or a Lance dataset to open by URI.
 #[napi(object)]
 pub struct DatasetInput {
