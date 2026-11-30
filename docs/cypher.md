@@ -161,7 +161,8 @@ RETURN length(p), nodes(p)
   (with nulls where a label lacks a field); conflicting Arrow types for the same property name fail at planning
   time.
 - **How an untyped relationship runs** depends on what the query reads. If it reads nodes and relationships only
-  through their properties (`a.id`, `r.since`), a fixed-length untyped relationship runs exactly like the list of
+  through their properties (`a.id`, `r.since`) or asks for the type of a fixed-length relationship
+  (`type(r)`, `labels(r)`), an untyped hop can run like the list of
   every configured type: `(a:Account)-[r]->(b)` is planned as `[r:T|S|...]`, one branch per type that fits the
   labels you wrote, each of which can use the CSR. If the query returns a whole node or relationship (`RETURN a`, `collect(r)`),
   or the untyped relationship is variable-length, it runs on a slower route that builds a record for each node and
@@ -183,7 +184,8 @@ RETURN length(p), nodes(p)
 - **Across segments of a path:** named paths track edge occurrences across all of their segments. Unnamed paths
   such as `(p)-[:KNOWS*1..2]-(f)-[:KNOWS]-(g)` do the same when the relationships are anonymous and typed, their
   boundary labels resolve, and a shared CSR walk or bounded join chain (at most 64 branches) applies; separate
-  comma-separated paths in the same `MATCH` do not share history.
+  comma-separated paths in the same `MATCH` do not share history. A path such as
+  `(a)-[r]->(b)<-[:T*1..2]-(c)` also keeps track of the edge bound to `r` when returning `type(r)` or `labels(r)`.
 - **Reusing a relationship variable:** writing a bound variable again (such as `(a)-[r:KNOWS]->(b), (c)-[r]->(d)`,
   in a later `MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type may be omitted; a
   conflicting type matches nothing. Undirected reuse matches both orientations; if the first binding was
