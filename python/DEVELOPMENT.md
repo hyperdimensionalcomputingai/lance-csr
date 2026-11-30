@@ -52,24 +52,19 @@ The Rust tests run from the repository root:
 cargo test --workspace
 ```
 
-The PyO3 crate is excluded from that workspace. Its private Rust tests cover engine snapshot and cache
-lifecycles. On macOS, `extension-module` leaves Python symbols for the interpreter to provide, so a standalone
-test executable needs an explicit link to the active Python library. From `python/`, after dependency setup:
+The PyO3 crate is excluded from that workspace, so it has its own commands. Its private Rust tests cover
+the timed stream reader and vector-search label resolution. The crate's default `extension-module` feature
+leaves Python's symbols for the interpreter that imports the module to provide, which a standalone test
+executable can't link. Turn the feature off for the tests, so they link the Python library instead. From
+`python/`, after `make install`:
 
 ```shell
-lance_python_library=$(uv run --no-sync python -c 'import pathlib, sysconfig; print(pathlib.Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY"))')
-lance_python_home=$(uv run --no-sync python -c 'import sys; print(sys.base_prefix)')
-lance_test_artifacts=$(mktemp)
-cargo rustc --manifest-path ../crates/lance-csr-python/Cargo.toml --tests --message-format=json -- -C "link-arg=$lance_python_library" > "$lance_test_artifacts"
-lance_test_binary=$(uv run --no-sync python -c 'import json, sys; artifacts = [json.loads(line) for line in open(sys.argv[1])]; print(next(a["executable"] for a in artifacts if a.get("reason") == "compiler-artifact" and a.get("profile", {}).get("test") and a.get("executable")))' "$lance_test_artifacts")
-PYTHONHOME="$lance_python_home" "$lance_test_binary"
-rm "$lance_test_artifacts"
+PYO3_PYTHON=$(uv run --no-sync python -c 'import sys; print(sys.executable)') \
+  cargo test --no-default-features --manifest-path ../crates/lance-csr-python/Cargo.toml
 ```
 
-`PYTHONHOME` lets tests that initialize the interpreter find its standard library, including with a
-relocatable Python installation. This uses Cargo's emitted executable path rather than selecting an older binary from `target/`. It does not
-change extension packaging or replace the Python tests. Use a separate `CARGO_TARGET_DIR` for each worktree
-when validating multiple revisions, so each test binary is built from that worktree's sources.
+On Linux, a uv-managed Python also needs its library directory on `LD_LIBRARY_PATH` at run time, as the CI
+job sets it. maturin builds with the default features, so the extension and the wheels are unaffected.
 
 ## Formatting and linting
 
@@ -103,6 +98,14 @@ For Rust, from the repository root (CI runs the same checks):
 ```shell
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The PyO3 crate needs its own run, from `python/`, so that `python/.cargo/config.toml` and its extra lints
+apply, as they do to maturin's builds:
+
+```shell
+cargo fmt --manifest-path ../crates/lance-csr-python/Cargo.toml --check
+cargo clippy --locked --manifest-path ../crates/lance-csr-python/Cargo.toml --all-targets -- -D warnings
 ```
 
 ## Benchmarks
