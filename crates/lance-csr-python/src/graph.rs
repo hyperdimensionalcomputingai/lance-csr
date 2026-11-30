@@ -56,8 +56,8 @@ pub enum ExecutionStrategy {
 impl From<ExecutionStrategy> for RustExecutionStrategy {
     fn from(strategy: ExecutionStrategy) -> Self {
         match strategy {
-            ExecutionStrategy::DataFusion => RustExecutionStrategy::DataFusion,
-            ExecutionStrategy::LanceNative => RustExecutionStrategy::LanceNative,
+            ExecutionStrategy::DataFusion => Self::DataFusion,
+            ExecutionStrategy::LanceNative => Self::LanceNative,
         }
     }
 }
@@ -80,11 +80,11 @@ pub enum SqlDialect {
 impl From<SqlDialect> for RustSqlDialect {
     fn from(dialect: SqlDialect) -> Self {
         match dialect {
-            SqlDialect::Default => RustSqlDialect::Default,
-            SqlDialect::Spark => RustSqlDialect::Spark,
-            SqlDialect::PostgreSql => RustSqlDialect::PostgreSql,
-            SqlDialect::MySql => RustSqlDialect::MySql,
-            SqlDialect::Sqlite => RustSqlDialect::Sqlite,
+            SqlDialect::Default => Self::Default,
+            SqlDialect::Spark => Self::Spark,
+            SqlDialect::PostgreSql => Self::PostgreSql,
+            SqlDialect::MySql => Self::MySql,
+            SqlDialect::Sqlite => Self::Sqlite,
         }
     }
 }
@@ -103,9 +103,9 @@ pub enum DistanceMetric {
 impl From<DistanceMetric> for RustDistanceMetric {
     fn from(metric: DistanceMetric) -> Self {
         match metric {
-            DistanceMetric::L2 => RustDistanceMetric::L2,
-            DistanceMetric::Cosine => RustDistanceMetric::Cosine,
-            DistanceMetric::Dot => RustDistanceMetric::Dot,
+            DistanceMetric::L2 => Self::L2,
+            DistanceMetric::Cosine => Self::Cosine,
+            DistanceMetric::Dot => Self::Dot,
         }
     }
 }
@@ -280,7 +280,6 @@ impl GraphConfigBuilder {
                 .rel_table(rel_type, from_table, to_table, src, dst),
         }
     }
-
 
     fn build(&self) -> PyResult<GraphConfig> {
         let config = self.inner.clone().build().map_err(graph_error_to_pyerr)?;
@@ -636,14 +635,12 @@ fn try_execute_with_lance_index(
 
     let (alias, column) = split_vector_column(vector_search.inner.column());
     let label = resolve_vector_label(query, alias.as_deref())?;
-    let label = match label {
-        Some(label) => label,
-        None => return Ok(None),
+    let Some(label) = label else {
+        return Ok(None);
     };
 
-    let dataset_value = match datasets.get_item(&label)? {
-        Some(value) => value,
-        None => return Ok(None),
+    let Some(dataset_value) = datasets.get_item(&label)? else {
+        return Ok(None);
     };
 
     if !is_lance_dataset(&dataset_value)? {
@@ -1330,9 +1327,8 @@ impl CypherEngine {
                     ));
                 }
                 let seconds: f64 = value.call_method0("total_seconds")?.extract()?;
-                std::time::Duration::try_from_secs_f64(seconds).map_err(|_| {
-                    PyValueError::new_err("cleanup_older_than must not be negative")
-                })?
+                std::time::Duration::try_from_secs_f64(seconds)
+                    .map_err(|_| PyValueError::new_err("cleanup_older_than must not be negative"))?
             }
         };
         let result = RT
@@ -1375,7 +1371,7 @@ impl CypherEngine {
             Some(w) => {
                 let (column, per_type) = if let Ok(name) = w.extract::<String>() {
                     (Some(name), Vec::new())
-                } else if let Ok(dict) = w.downcast::<PyDict>() {
+                } else if let Ok(dict) = w.cast::<PyDict>() {
                     let pairs = dict
                         .iter()
                         .map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?)))
@@ -1424,12 +1420,13 @@ impl CypherEngine {
         let combine = combine_edges
             .parse::<lance_csr::CombineEdges>()
             .map_err(graph_error_to_pyerr)?;
-        let weights = (weight.is_some() || default_weight.is_some()).then(|| lance_csr::EdgeWeights {
-            column: weight,
-            default: default_weight,
-            combine,
-            ..Default::default()
-        });
+        let weights =
+            (weight.is_some() || default_weight.is_some()).then(|| lance_csr::EdgeWeights {
+                column: weight,
+                default: default_weight,
+                combine,
+                ..Default::default()
+            });
         let params = python_params(params)?;
         let inner = RT
             .block_on(
@@ -1578,7 +1575,10 @@ impl SqlEngine {
             ..Default::default()
         };
         let inner = RT
-            .block_on(Some(py), RustSqlEngine::with_graph(config, sources, options))?
+            .block_on(
+                Some(py),
+                RustSqlEngine::with_graph(config, sources, options),
+            )?
             .map_err(graph_error_to_pyerr)?;
         Ok(Self { inner })
     }
@@ -1664,6 +1664,8 @@ pub fn register_graph_module(py: Python, parent_module: &Bound<'_, PyModule>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::context::SessionContext;
 
     fn retained_stream() -> (
         datafusion::physical_plan::SendableRecordBatchStream,

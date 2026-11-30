@@ -20,5 +20,12 @@ lance = "14.0.3"
 lance-csr = { path = "../lance-csr" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-pyo3 = { version = "0.28", features = ["extension-module", "abi3-py312", "py-clone"] }
+pyo3 = { version = "0.28", features = ["abi3-py312", "py-clone"] }
 tokio = { version = "1.37", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[features]
+# On by default, so maturin's builds are unchanged. `cargo test --no-default-features` turns it
+# off, which links libpython into the test binary instead of leaving Python's symbols to the
+# interpreter that imports the module.
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
