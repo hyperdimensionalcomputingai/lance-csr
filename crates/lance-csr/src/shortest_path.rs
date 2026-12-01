@@ -856,11 +856,12 @@ async fn search_batch(
         }
         let count = if let Some(nodes) = &mut nodes {
             let paths = paths_to(t, parents, spec.all).await;
-            for path in &paths {
-                nodes.values().append_slice(path);
+            let count = paths.len();
+            for path in paths {
+                nodes.values().append_slice(&path);
                 nodes.append(true);
             }
-            paths.len()
+            count
         } else if spec.all {
             // Equal-length alternatives, including parallel edges, each emit a row.
             path_count(t, parents).await

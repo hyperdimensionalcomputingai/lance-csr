@@ -7,6 +7,8 @@ Uses the graph from ``test_engine_csr.py``: people 1-6 named a-f, with valid edg
 (twice), 1->3, 2->3, 3->3 and 5->1; 4->99 points at a missing person.
 """
 
+from itertools import pairwise, product
+
 import pyarrow as pa
 import pytest
 from lance_csr import CypherEngine, GraphConfig
@@ -128,6 +130,30 @@ def test_all_shortest_paths_keeps_every_meeting_node(use_csr, direction):
     )
     assert engine.execute(length_only).to_pylist() == [{"l": 3}] * len(paths)
     assert "length only" in engine.explain(length_only)
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_all_shortest_paths_returns_every_tied_node_list(use_csr):
+    # Each of the ten interior layers offers two choices, giving 1,024 paths.
+    choices = [(i, i + 1) for i in range(1, 21, 2)]
+    layers = [(0,), *choices, (21,)]
+    edges = [edge for left, right in pairwise(layers) for edge in product(left, right)]
+    src, dst = zip(*edges)
+    engine = CypherEngine(
+        CONFIG,
+        {
+            "Person": pa.table({"id": range(22)}),
+            "KNOWS": pa.table({"src": src, "dst": dst}),
+        },
+        use_csr=use_csr,
+    )
+    result = engine.execute(
+        "MATCH (a:Person {id: 0}), (b:Person {id: 21}) "
+        "MATCH p = allShortestPaths((a)-[:KNOWS*]->(b)) RETURN nodes(p) AS ids"
+    )
+    assert sorted(result.column("ids").to_pylist()) == [
+        [0, *path, 21] for path in product(*choices)
+    ]
 
 
 @pytest.mark.parametrize("use_csr", [False, True])

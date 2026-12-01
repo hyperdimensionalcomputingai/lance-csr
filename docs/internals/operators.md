@@ -267,8 +267,11 @@ et al., VLDB 2015), which [DuckPGQ](https://vldb.org/cidrdb/papers/2023/p66-wold
 between sets of bound endpoints. Both index dense arrays of bitsets by vertex number. lance-csr's CSR stores raw
 neighbour keys, so it keeps the masks in a hash map, and it shares predecessor records across searches because it
 returns every shortest path, not one.
-- The operator appends `<path>__length` and `<path>__nodes` to each input row, once per path. Rows with no path are
-  dropped for MATCH, and kept with nulls through a left join for OPTIONAL MATCH.
+
+The operator emits one row per path with its length in `<path>__length`. When the query reads `nodes(p)`,
+the operator reconstructs the matching node lists for each endpoint pair and releases each temporary list
+after copying it into the Arrow `<path>__nodes` column. Rows with no path are dropped for MATCH, and kept
+with nulls through a left join for OPTIONAL MATCH.
 
 ```text
 MATCH (a:Person {id: 1}), (b:Person {id: 4}) MATCH p = shortestPath((a)-[:KNOWS*]-(b)) RETURN length(p)
