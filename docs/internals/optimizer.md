@@ -26,19 +26,14 @@ expansion was already small, which re-rooting usually ensures.
 
 ### `PruneCsrTargetColumns`
 
-DataFusion's projection pushdown prunes an extension node's inputs but not its outputs, so without this rule a fused
-lookup would fetch every target column for every row. The rule collects the columns used anywhere in the plan and
-narrows each `CsrExpand`'s target and relationship columns, and each `NodeLookup`, to that set. A `NodeLookup` whose
-columns are all unused is removed. The columns fetched by a `NodeLookup` shadow any columns of the same name below
-it, so the rule prunes the plan under each lookup again, against only what that plan outputs: a hop under
-`NodeLookup: take=b[b__name]` doesn't fetch `b__name` for every edge just because the lookup's `b__name` is used above.
-A `NodeLookup` directly under a projection is also narrowed to the columns that projection references, whatever else
-in the plan uses the same names. When a query groups by the same node twice, the lookup after the first grouping
-would otherwise keep fetching `b__name`, used only after the second, even where the plan above it, such as one side of
-an `OPTIONAL MATCH` join on `b`'s id, keeps nothing but the id.
+The rule starts with the query's output columns and follows their dependencies down the plan. A CSR hop
+keeps the relationship endpoints, edge properties and target properties its parent reads. It still reads
+the keys needed for traversal and the properties needed to evaluate a filter inside the hop.
 
-"Used" is conservative: expression references, the plan's output columns, each CSR node's key and closing column, and
-all inputs of nodes whose column use is implicit, such as `DISTINCT` and `UNION`.
+A `NodeLookup` fetches only the properties needed above that lookup. For example, when a lookup fetches
+`b__name` after grouping by `b__id`, the hop below the grouping can carry just the id. A lookup with no
+requested properties disappears. A shortest path whose caller reads only its length emits one length per
+matching path, including ties, and skips building the list of node ids.
 
 ### Why the order matters
 

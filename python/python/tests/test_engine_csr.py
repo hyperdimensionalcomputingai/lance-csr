@@ -23,6 +23,20 @@ CONFIG = (
 )
 
 
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [("src", [1, 1, 1]), ("dst", [2, 2, 3])],
+)
+def test_hop_keeps_only_requested_relationship_endpoint(field, expected):
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS}, use_csr=True)
+    query = (
+        "MATCH (:Person {id: 1})-[r:KNOWS]->(b:Person) "
+        f"RETURN r.{field} AS endpoint ORDER BY endpoint"
+    )
+    assert "CsrExpandExec" in engine.explain(query)
+    assert engine.execute(query).column("endpoint").to_pylist() == expected
+
+
 @pytest.mark.parametrize("lazy", [False, True])
 def test_grouped_two_hop_counts(tmp_path, lazy):
     config = (

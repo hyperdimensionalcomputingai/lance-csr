@@ -122,6 +122,13 @@ def test_all_shortest_paths_keeps_every_meeting_node(use_csr, direction):
         paths = [p[::-1] for p in paths]
     assert sorted((r["l"], r["ns"]) for r in got) == sorted((3, p) for p in paths)
 
+    length_only = (
+        "MATCH (a:Person {id: 1}), (b:Person {id: 5}) "
+        f"MATCH p = allShortestPaths({pattern}) RETURN length(p) AS l"
+    )
+    assert engine.execute(length_only).to_pylist() == [{"l": 3}] * len(paths)
+    assert "length only" in engine.explain(length_only)
+
 
 @pytest.mark.parametrize("use_csr", [False, True])
 def test_shortest_paths_shares_a_source_across_targets(use_csr):

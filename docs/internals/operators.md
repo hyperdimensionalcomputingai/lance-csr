@@ -19,7 +19,7 @@ partitioning, not in their operators.
 
 Without it, `(a:Person)-[:KNOWS]->(b:Person)` is a hash join of `a` against the whole `KNOWS` table and a second hash
 join against the whole `Person` table to fetch `b`. With it, each input row looks up `a`'s neighbours in the CSR and
-fetches `b`'s rows by position.
+fetches `b`'s rows by position. It returns relationship endpoint columns when a later operator needs them.
 
 Here is the same two-hop query planned both ways:
 
@@ -246,7 +246,8 @@ not the product of the degrees along every path. A last hop to a bound node read
 
 `shortestPath` and `allShortestPaths` run as a breadth-first search over the CSR adjacency. Without a CSR, the node
 gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from it once per
-query, shared by all partitions.
+query, shared by all partitions. When the query reads only the length, the operator skips constructing the
+list of node ids. With `allShortestPaths`, it still emits a row for each shortest path.
 
 - A source with one target searches from both ends using the outgoing and incoming adjacency. It expands the smaller
   frontier and finishes each layer before joining paths, so it keeps every shortest alternative.

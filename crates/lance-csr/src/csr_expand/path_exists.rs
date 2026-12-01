@@ -74,11 +74,6 @@ impl PathExistsNode {
         })
     }
 
-    /// The start and end columns, which the node reads without an expression.
-    pub(super) fn endpoints(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.start.as_str()).chain(self.end.as_deref())
-    }
-
     fn describe(&self) -> String {
         let end = self.end.as_ref().map(|e| format!(", match={e}"));
         format!(
