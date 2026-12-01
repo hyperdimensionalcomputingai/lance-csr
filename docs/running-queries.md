@@ -203,7 +203,7 @@ Reading the `physical_plan_with_metrics` section from bottom to top shows how ro
 (timings vary by run):
 
 ```text
-ProjectionExec: expr=[b__name@3 as b.name], metrics=[output_rows=2, elapsed_compute=1.2µs, ...]
+ProjectionExec: expr=[b__name@1 as b.name], metrics=[output_rows=2, elapsed_compute=1.2µs, ...]
   CsrExpandExec: key=a__id, edges=4, take=b[b__name], metrics=[output_rows=2, elapsed_compute=1.5ms, ...]
     RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, metrics=[output_rows=1, ...]
       ProjectionExec: expr=[id@0 as a__id], metrics=[output_rows=1, ...]

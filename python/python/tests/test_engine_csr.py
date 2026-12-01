@@ -24,15 +24,17 @@ CONFIG = (
 
 
 @pytest.mark.parametrize(
-    ("field", "expected"),
-    [("src", [1, 1, 1]), ("dst", [2, 2, 3])],
+    ("pattern", "field", "expected"),
+    [
+        ("(:Person {id: 1})-[r:KNOWS]->(:Person)", "src", [1, 1, 1]),
+        ("(:Person {id: 1})-[r:KNOWS]->(:Person)", "dst", [2, 2, 3]),
+        ("(:Person {id: 3})<-[r:KNOWS]-(:Person)", "src", [1, 2, 3]),
+        ("(:Person {id: 3})<-[r:KNOWS]-(:Person)", "dst", [3, 3, 3]),
+    ],
 )
-def test_hop_keeps_only_requested_relationship_endpoint(field, expected):
+def test_hop_returns_requested_relationship_endpoint(pattern, field, expected):
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS}, use_csr=True)
-    query = (
-        "MATCH (:Person {id: 1})-[r:KNOWS]->(b:Person) "
-        f"RETURN r.{field} AS endpoint ORDER BY endpoint"
-    )
+    query = f"MATCH {pattern} RETURN r.{field} AS endpoint ORDER BY endpoint"
     assert "CsrExpandExec" in engine.explain(query)
     assert engine.execute(query).column("endpoint").to_pylist() == expected
 
