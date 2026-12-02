@@ -13,6 +13,8 @@ use arrow::compute::take;
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use datafusion::common::Result;
 
+use crate::case_insensitive::EqIgnoreCase;
+
 pub(crate) const PROPERTIES: &str = "__lance_csr_properties";
 pub(crate) const IDENTITY: &str = "__lance_csr_identity";
 pub(crate) const START: &str = "__lance_csr_start";
@@ -211,7 +213,7 @@ pub(crate) fn needs_values(
                                             .as_deref()
                                             .zip(mapping.target_label.as_deref())
                                             .is_some_and(|(source, target)| {
-                                                !source.eq_ignore_ascii_case(target)
+                                                !source.eq_ignore_case(target)
                                             })
                                     })
                             })
@@ -221,7 +223,7 @@ pub(crate) fn needs_values(
                             .labels
                             .first()
                             .zip(path.segments.last().and_then(|s| s.end_node.labels.first()))
-                            .is_some_and(|(source, target)| !source.eq_ignore_ascii_case(target));
+                            .is_some_and(|(source, target)| !source.eq_ignore_case(target));
                         if crosses_labels || different_ends {
                             return true;
                         }

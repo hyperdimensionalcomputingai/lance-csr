@@ -198,16 +198,7 @@ impl PathMatchNode {
             if !input.has_column_with_unqualified_name(&name)
                 && !fields.iter().any(|f: &Field| f.name() == &name)
             {
-                let ty = if unmatchable {
-                    entity_type(
-                        record_fields(&node_tables, &[binding.label], true)?,
-                        "node",
-                        None,
-                    )
-                } else {
-                    node_type.clone()
-                };
-                fields.push(Field::new(name, ty, true));
+                fields.push(Field::new(name, node_type.clone(), true));
                 outputs.push(Output::NodeValue { boundary });
             }
         }

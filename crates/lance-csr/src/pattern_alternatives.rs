@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use crate::ast::{
     GraphPattern, NodePattern, PathPattern, PathSegment, RelationshipDirection, RelationshipPattern,
 };
+use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
 use crate::error::{GraphError, Result};
 
@@ -38,13 +39,22 @@ fn zero_hop(rel: &RelationshipPattern) -> bool {
         .is_some_and(|r| r.min == Some(0) && r.max == Some(0))
 }
 
-/// The configured endpoint labels of a relationship type, when it has both.
+/// `label` as its node table spells it.
+fn registered<'a>(config: &'a GraphConfig, label: &'a str) -> &'a str {
+    config
+        .get_node_mapping(label)
+        .map_or(label, |mapping| mapping.label.as_str())
+}
+
+/// The configured endpoint labels of a relationship type, when it has both, spelled as
+/// their node tables are.
 fn endpoints<'a>(config: &'a GraphConfig, kind: &str) -> Option<(&'a str, &'a str)> {
     let mapping = config.get_relationship_mapping(kind)?;
-    mapping
+    let (source, target) = mapping
         .source_label
         .as_deref()
-        .zip(mapping.target_label.as_deref())
+        .zip(mapping.target_label.as_deref())?;
+    Some((registered(config, source), registered(config, target)))
 }
 
 /// Hop range of one segment; a shortest path without an upper bound has none.
@@ -70,18 +80,7 @@ pub(crate) fn can_connect<T: AsRef<str>>(
     if types.is_empty() || min > max || min > crate::MAX_VARIABLE_LENGTH_HOPS {
         return true;
     }
-    let contains =
-        |labels: &[&str], label: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(label));
-    // A fixed hop only compares its two endpoints. No graph search or frontier is needed.
-    if [min, max] == [1, 1] {
-        let fits = |from: &str, to: &str| contains(starts, from) && contains(ends, to);
-        return types.iter().any(|kind| {
-            endpoints(config, kind.as_ref()).is_none_or(|(src, dst)| {
-                (*direction != RelationshipDirection::Incoming && fits(src, dst))
-                    || (*direction != RelationshipDirection::Outgoing && fits(dst, src))
-            })
-        });
-    }
+    let contains = |labels: &[&str], label: &str| labels.iter().any(|l| l.eq_ignore_case(label));
     let mut steps: Vec<(&str, &str)> = Vec::new();
     for kind in types {
         let Some((source, target)) = endpoints(config, kind.as_ref()) else {
@@ -126,8 +125,7 @@ pub(crate) fn possible_labels<'a>(
 ) -> Option<Vec<&'a str>> {
     let mapped = |label: &str| config.get_node_mapping(label).is_some();
     if let Some(label) = node.variable.as_ref().and_then(|v| bound.get(v)) {
-        let agrees =
-            node.labels.is_empty() || node.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
+        let agrees = node.labels.is_empty() || node.labels.iter().any(|l| l.eq_ignore_case(label));
         return (agrees && mapped(label)).then(|| vec![label.as_str()]);
     }
     if node.labels.is_empty() {
@@ -238,8 +236,8 @@ fn fixed_neighbor_label(
             } else {
                 (right, left)
             };
-            if from.eq_ignore_ascii_case(known) {
-                if neighbor.is_some_and(|label| !label.eq_ignore_ascii_case(to)) {
+            if from.eq_ignore_case(known) {
+                if neighbor.is_some_and(|label| !label.eq_ignore_case(to)) {
                     return None;
                 }
                 neighbor = Some(to);
@@ -312,11 +310,14 @@ pub fn infer_labels(
     let end_label = |rel: &RelationshipPattern, source: bool| -> Option<String> {
         let mut labels = rel.types.iter().map(|t| {
             let m = config.get_relationship_mapping(t)?;
-            if source {
-                m.source_label.clone()
+            let label = if source {
+                &m.source_label
             } else {
-                m.target_label.clone()
-            }
+                &m.target_label
+            };
+            label
+                .as_deref()
+                .map(|label| registered(config, label).to_string())
         });
         let first = labels.next()??;
         labels.all(|l| l.as_ref() == Some(&first)).then_some(first)
@@ -573,7 +574,7 @@ pub fn expand(
                 None => node.labels.clone(),
                 Some(prev) => prev
                     .into_iter()
-                    .filter(|l| node.labels.iter().any(|n| n.eq_ignore_ascii_case(l)))
+                    .filter(|l| node.labels.iter().any(|n| n.eq_ignore_case(l)))
                     .collect(),
             });
         }
@@ -619,11 +620,7 @@ pub fn expand(
                 for rel in rels.iter().filter(|r| r.left == id || r.right == id) {
                     for (src, dst) in rel.types.iter().filter_map(|t| endpoints(t)) {
                         for label in end_labels(rel, id, src, dst) {
-                            if !labels
-                                .iter()
-                                .flatten()
-                                .any(|l| l.eq_ignore_ascii_case(&label))
-                            {
+                            if !labels.iter().flatten().any(|l| l.eq_ignore_case(&label)) {
                                 labels.push(Some(label));
                             }
                         }
@@ -794,14 +791,11 @@ pub(crate) fn trail_label_branches(
                 continue;
             }
             let fits = |labels: &[String], name: &str| {
-                labels.is_empty() || labels.iter().any(|l| l.eq_ignore_ascii_case(name))
+                labels.is_empty() || labels.iter().any(|l| l.eq_ignore_case(name))
             };
             let mut steps = Vec::new();
             for kind in &rel.types {
-                let map = config.get_relationship_mapping(kind);
-                let Some((a, b)) =
-                    map.and_then(|m| m.source_label.as_deref().zip(m.target_label.as_deref()))
-                else {
+                let Some((a, b)) = endpoints(config, kind) else {
                     return Ok(None); // Let the unroller report the missing mapping.
                 };
                 steps.push(if rel.direction == RelationshipDirection::Incoming {
@@ -827,7 +821,7 @@ pub(crate) fn trail_label_branches(
             for depth in 0..=max {
                 if depth >= range.min.unwrap_or(1) {
                     pairs.extend(frontier.iter().copied().filter(|(from, to)| {
-                        fits(&ends, to) && (!same_node || from.eq_ignore_ascii_case(to))
+                        fits(&ends, to) && (!same_node || from.eq_ignore_case(to))
                     }));
                 }
                 if depth < max {
@@ -836,7 +830,7 @@ pub(crate) fn trail_label_branches(
                         .flat_map(|&(start, at)| {
                             steps
                                 .iter()
-                                .filter(move |(from, _)| at.eq_ignore_ascii_case(from))
+                                .filter(move |(from, _)| at.eq_ignore_case(from))
                                 .map(move |&(_, to)| (start, to))
                         })
                         .collect();
@@ -1009,7 +1003,7 @@ pub(crate) fn segment_sequences(
 ) -> Result<Enumerated> {
     use RelationshipDirection::{Incoming, Outgoing, Undirected};
     let fits = |names: &[&str], label: &str| {
-        names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(label))
+        names.is_empty() || names.iter().any(|n| n.eq_ignore_case(label))
     };
     let mut steps = Vec::new();
     for kind in types {
@@ -1027,7 +1021,7 @@ pub(crate) fn segment_sequences(
             // Without configured endpoints, intermediate nodes use the starting table.
             let mut sequences = Vec::new();
             for depth in min..=max {
-                if depth == 0 && !start.eq_ignore_ascii_case(end) {
+                if depth == 0 && !start.eq_ignore_case(end) {
                     continue;
                 }
                 let step = TrailStep {
@@ -1046,7 +1040,7 @@ pub(crate) fn segment_sequences(
         match direction {
             Outgoing => steps.push((src, dst, kind, Outgoing)),
             Incoming => steps.push((dst, src, kind, Incoming)),
-            Undirected if src.eq_ignore_ascii_case(dst) => steps.push((src, dst, kind, Undirected)),
+            Undirected if src.eq_ignore_case(dst) => steps.push((src, dst, kind, Undirected)),
             Undirected => {
                 steps.push((src, dst, kind, Outgoing));
                 steps.push((dst, src, kind, Incoming));
@@ -1060,7 +1054,7 @@ pub(crate) fn segment_sequences(
             if (accepts(to, depth as u32 + 1)
                 || viable[depth + 1]
                     .iter()
-                    .any(|label| label.eq_ignore_ascii_case(to)))
+                    .any(|label| label.eq_ignore_case(to)))
                 && !viable[depth].contains(&from)
             {
                 viable[depth].push(from);
@@ -1086,17 +1080,16 @@ pub(crate) fn segment_sequences(
             continue;
         }
         for (from, to, kind, walk) in &steps {
-            let starts_here = prefix.last().map_or_else(
-                || fits(starts, from),
-                |last| last.to.eq_ignore_ascii_case(from),
-            );
+            let starts_here = prefix
+                .last()
+                .map_or_else(|| fits(starts, from), |last| last.to.eq_ignore_case(from));
             // Mapping labels are case-insensitive even when two tables were configured
             // using different spellings of the same endpoint.
             if starts_here
                 && (accepts(to, depth + 1)
                     || viable[depth as usize + 1]
                         .iter()
-                        .any(|label| label.eq_ignore_ascii_case(to)))
+                        .any(|label| label.eq_ignore_case(to)))
             {
                 let mut next = prefix.clone();
                 next.push(TrailStep {

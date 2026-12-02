@@ -72,6 +72,8 @@ An explicit label restricts which relationships can match. If `WORKS_AT` goes fr
 `MATCH (:City)-[:WORKS_AT]->(:Company)` returns no rows, even when a city and a person share the same key.
 An `OPTIONAL MATCH` with that pattern keeps the outer row with nulls for new variables, and an
 `EXISTS` check returns false.
+Endpoint labels use the same case-insensitive lookup as the table registry. For example, a pattern
+can refer to a registered `Ä` table as `ä`, including when it uses a variable from an earlier `MATCH`.
 
 ### `UNION` and `UNION ALL`
 

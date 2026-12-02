@@ -34,6 +34,7 @@ def engine(request):
         "(x:Person)-[:WORKS_AT]->(c:City)",
         "(x:Company)-[:WORKS_AT]->(c:Person)",
         "(x:City)-[:WORKS_AT|BASED_IN]->(c:Person)",
+        "(x:City)-[:WORKS_AT|BASED_IN*1..2]->(c:Person)",
         "(x:City)-[:WORKS_AT*1..2]->(c:Company)",
         "p = (x:City)-[:WORKS_AT]->(c:Company)",
         "p = shortestPath((x:City)-[:WORKS_AT*1..3]->(c:Company))",
@@ -83,6 +84,11 @@ def test_wrong_endpoint_returns_no_rows(engine, pattern):
             [{"a": "Alice", "b": "Acme"}],
         ),
         (
+            "MATCH (a:Person) MATCH (a:person)-[:WORKS_AT]->(c) "
+            "RETURN a.name AS employee, c.name AS employer",
+            [{"employee": "Alice", "employer": "Acme"}],
+        ),
+        (
             "MATCH (a:company)-[:works_at]-(b:person) RETURN a.name AS a, b.name AS b",
             [{"a": "Acme", "b": "Alice"}],
         ),
@@ -111,9 +117,87 @@ def test_endpoint_labels_preserve_clause_semantics(engine, query, expected):
     assert engine.execute(query).to_pylist() == expected
 
 
-def test_unknown_node_table_still_needs_a_label(engine):
-    with pytest.raises(ValueError, match="no label"):
-        engine.execute("MATCH (n) RETURN n")
+@pytest.mark.parametrize(
+    ("projection", "key"),
+    [("RETURN b", "b.id"), ("WITH b AS middle RETURN middle", "middle.id")],
+)
+def test_impossible_cycle_returns_no_whole_nodes(engine, projection, key):
+    cycle = "(a)-[:WORKS_AT|BASED_IN]->(b)-[:WORKS_AT|BASED_IN]->(a)"
+    result = engine.execute(f"MATCH {cycle} {projection}")
+    assert result.schema.field(key).type == pa.int64()
+    assert result.to_pylist() == []
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_whole_node_projection_uses_the_actual_branch_tables(use_csr):
+    config = GraphConfig.builder()
+    tables = {}
+    # A pipe is legal in a table name. A fourth, unrelated table even has
+    # the same spelling as the two destination labels joined with a pipe.
+    for label, key in [
+        ("Person", "pid"),
+        ("Com|pany", "cid"),
+        ("City", "tid"),
+        ("Com|pany|City", "unrelated"),
+    ]:
+        config = config.node_table(label, key)
+        tables[label] = pa.table({key: [1]})
+    for kind, source, target in [
+        ("R", "Person", "Com|pany"),
+        ("S", "Com|pany", "City"),
+    ]:
+        config = config.rel_table(kind, source, target, "src", "dst")
+        tables[kind] = pa.table({"src": [1], "dst": [1]})
+    engine = CypherEngine(config.build(), tables, use_csr=use_csr)
+
+    path = "(a)-[:R|S]->(b)"
+    matched = engine.execute(f"MATCH {path} RETURN b")
+    assert set(matched.column_names) == {"b.cid", "b.tid"}
+    assert matched.num_rows == 2
+    assert {(row["b.cid"], row["b.tid"]) for row in matched.to_pylist()} == {
+        (1, None),
+        (None, 1),
+    }
+    empty = engine.execute(f"MATCH {path}-[:R|S]->(a) RETURN b")
+    assert set(empty.column_names) == {"b.pid", "b.cid", "b.tid"}
+    assert empty.to_pylist() == []
+    literal = engine.execute("MATCH (b:`Com|pany`) RETURN labels(b) AS labels")
+    assert literal.to_pylist() == [{"labels": ["Com|pany"]}]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "MATCH (a:ä)-[:R]->(b:B)",
+        "MATCH (b:B)<-[:R]-(a:ä)",
+        "MATCH (b:B)-[:R]-(a:ä)",
+        "MATCH (a:ä)-[:R*1..2]->(b:B)",
+        "MATCH (a:Ä) MATCH (a:ä)-[:R]->(b:B)",
+        "MATCH p=shortestPath((a:ä)-[:R*1..2]->(b:B)) WHERE length(p) = 1",
+        "MATCH p=(a:ä)-[:R]->(b:B) WHERE length(p) = 1",
+    ],
+)
+def test_endpoint_labels_use_registry_unicode_casing(use_csr, pattern):
+    config = (
+        GraphConfig.builder()
+        .node_table("Ä", "id")
+        .node_table("B", "id")
+        .rel_table("R", "Ä", "B", "src", "dst")
+        .build()
+    )
+    engine = CypherEngine(
+        config,
+        {
+            "Ä": pa.table({"id": [1]}),
+            "B": pa.table({"id": [2]}),
+            "R": pa.table({"src": [1], "dst": [2]}),
+        },
+        use_csr=use_csr,
+    )
+    assert engine.execute(f"{pattern} RETURN a.id AS src, b.id AS dst").to_pylist() == [
+        {"src": 1, "dst": 2}
+    ]
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
@@ -182,6 +266,44 @@ def test_optional_match_keeps_the_target_property_type(engine):
     )
     assert result.schema.field("revenue").type == pa.int64()
     assert result.to_pylist() == [{"revenue": None}]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_impossible_untyped_hop_can_return_a_node_with_conflicting_properties(use_csr):
+    config = GraphConfig.builder()
+    tables = {}
+    for label, code in [("Person", "P"), ("City", 77), ("Company", "CO")]:
+        config = config.node_table(label, "id")
+        tables[label] = pa.table({"id": [1], "code": [code]})
+    for kind, source in [("A", "City"), ("B", "Company")]:
+        config = config.rel_table(kind, source, "Person", "src", "dst")
+        tables[kind] = pa.table({"src": [1], "dst": [1]})
+    engine = CypherEngine(config.build(), tables, use_csr=use_csr)
+    assert engine.execute("MATCH (x:Person)-[r]->(:Person) RETURN x").to_pylist() == []
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_impossible_named_path_keeps_each_relationship_property_type(use_csr):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .node_table("Company", "id")
+        .node_table("City", "id")
+        .rel_table("WORKS_AT", "Person", "Company", "src", "dst")
+        .rel_table("BASED_IN", "Company", "City", "src", "dst")
+        .build()
+    )
+    tables = {label: pa.table({"id": [1]}) for label in ["Person", "Company", "City"]}
+    for kind, since in [("WORKS_AT", "2020"), ("BASED_IN", 2020)]:
+        tables[kind] = pa.table({"src": [1], "dst": [1], "since": [since]})
+    engine = CypherEngine(config, tables, use_csr=use_csr)
+    result = engine.execute(
+        "MATCH p=(:City)-[w:WORKS_AT]->(:Company)-[b:BASED_IN]->(:City) "
+        "RETURN length(p), w.since AS employment, b.since AS location"
+    )
+    assert result.schema.field("employment").type == pa.string()
+    assert result.schema.field("location").type == pa.int64()
+    assert result.to_pylist() == []
 
 
 @pytest.mark.parametrize(

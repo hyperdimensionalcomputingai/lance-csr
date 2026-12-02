@@ -8,7 +8,7 @@
 //!
 //! Logical plans describe WHAT operations to perform, not HOW to perform them.
 
-use crate::case_insensitive::qualify_column;
+use crate::case_insensitive::{qualify_column, EqIgnoreCase};
 use crate::error::{GraphError, Result};
 use crate::{ast::*, GraphConfig};
 use serde::{Deserialize, Serialize};
@@ -282,6 +282,8 @@ pub struct LogicalPlanner<'a> {
     /// lacks is a missing column in that branch's scan, so their conditions stay above
     /// the union, where it is null.
     mixed_labels: HashSet<String>,
+    /// The labels behind each combined name that [`Self::combined_label`] made.
+    combined_labels: HashMap<String, Vec<String>>,
     /// Planning a clause already known to match nothing, for its columns only.
     unmatchable: bool,
 }
@@ -302,6 +304,7 @@ impl<'a> LogicalPlanner<'a> {
             wildcard_relationships: false,
             seed_source: None,
             mixed_labels: HashSet::new(),
+            combined_labels: HashMap::new(),
             unmatchable: false,
         }
     }
@@ -1287,7 +1290,7 @@ impl<'a> LogicalPlanner<'a> {
         // Endpoints of different labels are never the same node.
         let eq = |a: &String, b: &String| {
             let (la, lb) = (labels.get(a)?, labels.get(b)?);
-            la.eq_ignore_ascii_case(lb)
+            la.eq_ignore_case(lb)
                 .then(|| BooleanExpression::Comparison {
                     left: ValueExpression::Variable(a.clone()),
                     operator: ComparisonOperator::Equal,
@@ -1460,12 +1463,12 @@ impl<'a> LogicalPlanner<'a> {
         let bound_label = |variable: &str| {
             self.variables
                 .get(variable)
-                .filter(|label| !label.contains('|'))
+                .filter(|label| !self.combined_labels.contains_key(*label))
         };
         let fits = |node: &NodePattern, label: &str| {
             node.properties.is_empty()
                 && node.labels.len() <= 1
-                && node.labels.iter().all(|l| l.eq_ignore_ascii_case(label))
+                && node.labels.iter().all(|l| l.eq_ignore_case(label))
         };
         let start = path.start_node.variable.clone()?;
         let mut label = bound_label(&start)?.clone();
@@ -1496,12 +1499,12 @@ impl<'a> LogicalPlanner<'a> {
             let (from, to) = match rel.direction {
                 RelationshipDirection::Outgoing => (source, target),
                 RelationshipDirection::Incoming => (target, source),
-                RelationshipDirection::Undirected if source.eq_ignore_ascii_case(target) => {
+                RelationshipDirection::Undirected if source.eq_ignore_case(target) => {
                     (source, target)
                 }
                 RelationshipDirection::Undirected => return None,
             };
-            if !from.eq_ignore_ascii_case(&label) || !fits(&segment.end_node, to) {
+            if !from.eq_ignore_case(&label) || !fits(&segment.end_node, to) {
                 return None;
             }
             label = to.to_string();
@@ -1509,7 +1512,7 @@ impl<'a> LogicalPlanner<'a> {
             if let Some(variable) = &segment.end_node.variable {
                 // Only the last node may be bound, and an unbound one would be new.
                 let last = i + 1 == path.segments.len();
-                if !last || !bound_label(variable)?.eq_ignore_ascii_case(to) {
+                if !last || !bound_label(variable)?.eq_ignore_case(to) {
                     return None;
                 }
                 end = Some(variable.clone());
@@ -1527,7 +1530,7 @@ impl<'a> LogicalPlanner<'a> {
         match expr {
             ValueExpression::ScalarFunction { name, args }
                 if name.eq_ignore_ascii_case("labels")
-                    && matches!(args.as_slice(), [ValueExpression::Variable(var)] if self.variables.get(var).is_some_and(|label| label.contains('|'))) =>
+                    && matches!(args.as_slice(), [ValueExpression::Variable(var)] if self.variables.get(var).is_some_and(|label| self.combined_labels.contains_key(label))) =>
             {
                 Err(GraphError::UnsupportedFeature {
                     feature: "labels() on a mixed-label binding is not supported".to_string(),
@@ -2064,12 +2067,46 @@ impl<'a> LogicalPlanner<'a> {
         // node mapping, so a later clause expanding from it fails instead of guessing.
         self.variables = labels
             .into_iter()
-            .map(|(var, labels)| (var, labels.join("|")))
+            .map(|(var, labels)| (var, self.combined_label(labels)))
             .collect();
         Ok(match <[_; 1]>::try_from(inputs) {
             Ok([only]) => only,
             Err(inputs) => LogicalOperator::Union { inputs },
         })
+    }
+
+    /// The one label, or a name for several that is neither a node label nor the name of
+    /// other labels. Labels that are combined names themselves count as their members.
+    fn combined_label(&mut self, mut labels: Vec<String>) -> String {
+        if labels.len() == 1 {
+            return labels.remove(0);
+        }
+        let mut members: Vec<String> = Vec::new();
+        for label in &labels {
+            for member in self.member_labels(label) {
+                if !members.contains(member) {
+                    members.push(member.clone());
+                }
+            }
+        }
+        let mut name = members.join("|");
+        while self.config.get_node_mapping(&name).is_some()
+            || self
+                .combined_labels
+                .get(&name)
+                .is_some_and(|other| *other != members)
+        {
+            name.push('|');
+        }
+        self.combined_labels.insert(name.clone(), members);
+        name
+    }
+
+    /// The labels of a combined name, or the label itself.
+    fn member_labels<'l>(&'l self, label: &'l String) -> &'l [String] {
+        self.combined_labels
+            .get(label)
+            .map_or(std::slice::from_ref(label), Vec::as_slice)
     }
 
     /// Plan a node scan (ScanByLabel)
@@ -2106,7 +2143,7 @@ impl<'a> LogicalPlanner<'a> {
     fn validate_variable_label(&self, variable: &str, ast_labels: &[String]) -> Result<()> {
         if let Some(existing_label) = self.variables.get(variable) {
             if let Some(ast_label) = ast_labels.first() {
-                if !ast_label.eq_ignore_ascii_case(existing_label) {
+                if !ast_label.eq_ignore_case(existing_label) {
                     return Err(GraphError::PlanError {
                         message: format!(
                             "Variable '{}' already has label '{}', cannot redefine as '{}'",
@@ -2412,31 +2449,36 @@ impl<'a> LogicalPlanner<'a> {
                         }
                         // if it is a node variable, expand to all properties
                         Some(label) if label != "Unwound" && label != "Path" => {
-                            let mapping = self.config.get_node_mapping(label).ok_or_else(|| {
-                                GraphError::PlanError {
-                                    message: crate::error::unknown_node_label_message(label),
-                                    location: Location::new(file!(), line!(), column!()),
+                            let members = self.member_labels(label);
+                            // Labels share the column of a property they both have; the
+                            // union of their branches makes it null where one lacks it.
+                            let mut seen = HashSet::new();
+                            for member in members {
+                                let mapping =
+                                    self.config.get_node_mapping(member).ok_or_else(|| {
+                                        GraphError::PlanError {
+                                            message: crate::error::unknown_node_label_message(
+                                                label,
+                                            ),
+                                            location: Location::new(file!(), line!(), column!()),
+                                        }
+                                    })?;
+                                for prop in std::iter::once(&mapping.id_field)
+                                    .chain(&mapping.property_fields)
+                                {
+                                    if members.len() > 1 && !seen.insert(prop.to_lowercase()) {
+                                        continue;
+                                    }
+                                    projections.push(ProjectionItem {
+                                        expression: ValueExpression::Property(PropertyRef {
+                                            variable: var.clone(),
+                                            property: prop.clone(),
+                                        }),
+                                        alias: alias
+                                            .clone()
+                                            .map(|name| format!("{}.{}", name, prop)),
+                                    });
                                 }
-                            })?;
-
-                            projections.push(ProjectionItem {
-                                expression: ValueExpression::Property(PropertyRef {
-                                    variable: var.clone(),
-                                    property: mapping.id_field.clone(),
-                                }),
-                                alias: alias
-                                    .clone()
-                                    .map(|name| format!("{}.{}", name, mapping.id_field)),
-                            });
-
-                            for prop in &mapping.property_fields {
-                                projections.push(ProjectionItem {
-                                    expression: ValueExpression::Property(PropertyRef {
-                                        variable: var.clone(),
-                                        property: prop.clone(),
-                                    }),
-                                    alias: alias.clone().map(|name| format!("{}.{}", name, prop)),
-                                });
                             }
                         }
                         _ => {
