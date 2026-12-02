@@ -142,7 +142,8 @@ def test_variable_length_alternation_rejects_ambiguous_bound_label(
     engine = CypherEngine(config.build(), tables, use_csr=use_csr)
     query = (
         f"MATCH (:Person)<-[:{creators}]-(m) "
-        f"MATCH (m)-[:replyToPost|replyToComment*{min_hops}..2]->(q:Post) RETURN m.id, q.id"
+        f"MATCH (m)-[:replyToPost|replyToComment*{min_hops}..2]->(q:Post) "
+        "RETURN m.id, q.id"
     )
     with pytest.raises(
         ValueError, match="no (combination|sequence) of relationship types"
