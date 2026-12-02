@@ -116,6 +116,58 @@ def test_unknown_node_table_still_needs_a_label(engine):
         engine.execute("MATCH (n) RETURN n")
 
 
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize(
+    "creators", ["authorOfPost|authorOfComment", "authorOfComment|authorOfPost"]
+)
+def test_variable_length_alternation_rejects_ambiguous_bound_label(use_csr, creators):
+    config = GraphConfig.builder()
+    tables = {}
+    for label in ["Person", "Post", "Comment"]:
+        config = config.node_table(label, "id")
+        tables[label] = pa.table({"id": [1]})
+    for kind, source, target in [
+        ("authorOfPost", "Post", "Person"),
+        ("authorOfComment", "Comment", "Person"),
+        ("replyToPost", "Comment", "Post"),
+        ("replyToComment", "Comment", "Comment"),
+    ]:
+        config = config.rel_table(kind, source, target, "src", "dst")
+        tables[kind] = pa.table({"src": [1], "dst": [1]})
+    engine = CypherEngine(config.build(), tables, use_csr=use_csr)
+    query = (
+        f"MATCH (:Person)<-[:{creators}]-(m) "
+        "MATCH (m)-[:replyToPost|replyToComment*1..2]->(q:Post) RETURN m.id, q.id"
+    )
+    with pytest.raises(ValueError, match="no combination"):
+        engine.execute(query)
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_shortest_path_on_an_unrelated_table_keeps_only_identity(use_csr):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .node_table("City", "id")
+        .rel_table("KNOWS", "Person", "Person", "src", "dst")
+        .build()
+    )
+    table = pa.table({"id": [1, 2]})
+    engine = CypherEngine(
+        config,
+        {"Person": table, "City": table, "KNOWS": pa.table({"src": [1], "dst": [2]})},
+        use_csr=use_csr,
+    )
+    query = (
+        "MATCH (a:City), (b:City) MATCH p = shortestPath((a)-[:KNOWS*0..3]->(b)) "
+        "RETURN a.id AS a, b.id AS b, length(p) AS hops ORDER BY a, b"
+    )
+    assert engine.execute(query).to_pylist() == [
+        {"a": 1, "b": 1, "hops": 0},
+        {"a": 2, "b": 2, "hops": 0},
+    ]
+
+
 def test_optional_match_keeps_the_target_property_type(engine):
     result = engine.execute(
         "MATCH (x:City) OPTIONAL MATCH (x)-[:WORKS_AT]->(c) RETURN c.revenue AS revenue"

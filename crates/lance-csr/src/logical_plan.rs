@@ -437,6 +437,13 @@ impl<'a> LogicalPlanner<'a> {
                 let (Some(first), Some(last)) = (starts.first(), ends.first()) else {
                     return false;
                 };
+                // A previous UNION can bind a variable to several tables. The trail operator
+                // requires a concrete table at each end; expansion reports unresolved labels.
+                if self.config.get_node_mapping(first).is_none()
+                    || self.config.get_node_mapping(last).is_none()
+                {
+                    return false;
+                }
                 let [min, max] = rel.hop_range();
                 let csr = max <= crate::MAX_VARIABLE_LENGTH_HOPS
                     && rel.properties.is_empty()
