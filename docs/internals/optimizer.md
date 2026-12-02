@@ -35,6 +35,11 @@ A `NodeLookup` fetches only the properties needed above that lookup. For example
 requested properties disappears. A shortest path whose caller reads only its length emits one length per
 matching path, including ties, and skips building the list of node ids.
 
+Pruning stops at an operator that doesn't report which input columns it reads (through
+`necessary_children_exprs`): everything below it keeps all its columns. `ShortestPath` and `PathMatch` don't
+report them yet, so a hop under a shortest path still fetches every property of its target, even when the
+query returns only the path's length.
+
 ### Why the order matters
 
 `PushCsrTargetFilters` runs first, and `CountCsrDegrees` after it, since counting in place needs the hop's filter
