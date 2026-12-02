@@ -717,11 +717,7 @@ pub fn expand(
             .flatten()
             .any(|label| config.get_node_mapping(label).is_none())
     {
-        return Err(plan_error(
-            "no combination of relationship types and labels in this pattern is consistent \
-             with the configured endpoint labels"
-                .into(),
-        ));
+        return Err(inconsistent_endpoints());
     }
     // Enough branches to show every candidate type and label once.
     let count = rels
@@ -916,14 +912,19 @@ fn unroll_variable_length_alternation(
         .as_ref()
         .ok_or_else(|| GraphError::internal("a variable-length segment"))?;
     let min = range.min.unwrap_or(1);
-    let mut sequences = alternation_sequences(
-        &rel.types,
-        &rel.direction,
-        range,
-        &node_labels(left),
-        &node_labels(&path.segments[i].end_node),
-        config,
-    )?;
+    let starts = node_labels(left);
+    let ends = node_labels(&path.segments[i].end_node);
+    let mut sequences =
+        alternation_sequences(&rel.types, &rel.direction, range, &starts, &ends, config)?;
+    // An ambiguous binding can hide real hops. Do not replace it with just an identity.
+    if sequences.is_empty()
+        && starts
+            .iter()
+            .chain(&ends)
+            .any(|label| config.get_node_mapping(label).is_none())
+    {
+        return Err(inconsistent_endpoints());
+    }
     let matchable = min == 0 || !sequences.is_empty();
     if !matchable {
         // The label is that of an intermediate node, which a single hop does not have.
@@ -1160,6 +1161,14 @@ pub(crate) fn alternation_sequences(
              from_table and to_table) for alternation in a variable-length pattern"
         ))),
     }
+}
+
+fn inconsistent_endpoints() -> GraphError {
+    plan_error(
+        "no combination of relationship types and labels in this pattern is consistent \
+         with the configured endpoint labels"
+            .into(),
+    )
 }
 
 pub(crate) fn too_many() -> GraphError {

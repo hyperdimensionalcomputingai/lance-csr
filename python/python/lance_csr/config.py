@@ -99,6 +99,8 @@ class GraphConfigBuilder:
         The edges of type `rel_type` are the rows of the dataset named `rel_type`, from
         `from_table` nodes to `to_table` nodes. Both node tables must be added by the
         time [`build`][lance_csr.GraphConfigBuilder.build] runs.
+        A Cypher pattern matches these edges only at their registered node tables,
+        even when another table contains the same primary key.
 
         Parameters
         ----------

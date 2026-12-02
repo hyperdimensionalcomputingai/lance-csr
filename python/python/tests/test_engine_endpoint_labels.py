@@ -120,26 +120,33 @@ def test_unknown_node_table_still_needs_a_label(engine):
 @pytest.mark.parametrize(
     "creators", ["authorOfPost|authorOfComment", "authorOfComment|authorOfPost"]
 )
-def test_variable_length_alternation_rejects_ambiguous_bound_label(use_csr, creators):
+@pytest.mark.parametrize("min_hops", [0, 1])
+def test_variable_length_alternation_rejects_ambiguous_bound_label(
+    use_csr, creators, min_hops
+):
     config = GraphConfig.builder()
     tables = {}
-    for label in ["Person", "Post", "Comment"]:
+    for label, node_id in [("Person", 1), ("Post", 1), ("Comment", 10)]:
         config = config.node_table(label, "id")
-        tables[label] = pa.table({"id": [1]})
-    for kind, source, target in [
-        ("authorOfPost", "Post", "Person"),
-        ("authorOfComment", "Comment", "Person"),
-        ("replyToPost", "Comment", "Post"),
-        ("replyToComment", "Comment", "Comment"),
+        tables[label] = pa.table({"id": [node_id]})
+    for kind, source, target, src, dst in [
+        ("authorOfPost", "Post", "Person", [1], [1]),
+        ("authorOfComment", "Comment", "Person", [10], [1]),
+        ("replyToPost", "Comment", "Post", [10], [1]),
+        ("replyToComment", "Comment", "Comment", [], []),
     ]:
         config = config.rel_table(kind, source, target, "src", "dst")
-        tables[kind] = pa.table({"src": [1], "dst": [1]})
+        tables[kind] = pa.table(
+            {"src": pa.array(src, pa.int64()), "dst": pa.array(dst, pa.int64())}
+        )
     engine = CypherEngine(config.build(), tables, use_csr=use_csr)
     query = (
         f"MATCH (:Person)<-[:{creators}]-(m) "
-        "MATCH (m)-[:replyToPost|replyToComment*1..2]->(q:Post) RETURN m.id, q.id"
+        f"MATCH (m)-[:replyToPost|replyToComment*{min_hops}..2]->(q:Post) RETURN m.id, q.id"
     )
-    with pytest.raises(ValueError, match="no combination"):
+    with pytest.raises(
+        ValueError, match="no (combination|sequence) of relationship types"
+    ):
         engine.execute(query)
 
 
