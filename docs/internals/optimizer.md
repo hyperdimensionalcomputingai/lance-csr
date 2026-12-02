@@ -136,6 +136,8 @@ The planner also checks endpoint labels on a single relationship type. For an un
 between different node tables, the registered labels determine which way to read the edge.
 When the labels rule out every match, the planner keeps the pattern's output schema and gives DataFusion
 an empty relation. A surrounding left join can then supply correctly typed nulls without scanning edges.
+For a whole-node projection from that empty relation, the planner uses the actual tables from
+the branches to build its columns. This also works for registered labels that contain a literal `|`.
 
 When a query reads `labels(r)` or `type(r)` from a fixed-length relationship, each flat branch
 projects its configured type beside the matched edge. The planner reserves the prefix `__lance_csr_type__`

@@ -119,13 +119,44 @@ def test_endpoint_labels_preserve_clause_semantics(engine, query, expected):
 
 @pytest.mark.parametrize(
     ("projection", "key"),
-    [("RETURN b", "b.id"), ("WITH b AS middle RETURN middle", "middle.id")],
+    [
+        ("RETURN b", "b.id"),
+        ("RETURN DISTINCT b", "b.id"),
+        ("WITH b AS middle RETURN middle", "middle.id"),
+    ],
 )
 def test_impossible_cycle_returns_no_whole_nodes(engine, projection, key):
     cycle = "(a)-[:WORKS_AT|BASED_IN]->(b)-[:WORKS_AT|BASED_IN]->(a)"
     result = engine.execute(f"MATCH {cycle} {projection}")
     assert result.schema.field(key).type == pa.int64()
     assert result.to_pylist() == []
+
+
+def test_optional_impossible_cycle_keeps_the_outer_row(engine):
+    result = engine.execute(
+        "MATCH (x:City) OPTIONAL MATCH (x), "
+        "(a)-[:WORKS_AT|BASED_IN]->(b)-[:WORKS_AT|BASED_IN]->(a) "
+        "RETURN x.name AS city, b"
+    )
+    assert result.to_pylist() == [{"city": "Paris", "b.id": None}]
+
+
+@pytest.mark.parametrize("distinct", [True, False], ids=["distinct", "union"])
+def test_deduplication_cannot_merge_nodes_from_different_tables(engine, distinct):
+    match = "MATCH (a)-[:WORKS_AT|BASED_IN]->(b)"
+    assert engine.execute(f"{match} RETURN b.id AS id").to_pylist() == [
+        {"id": 1},
+        {"id": 1},
+    ]
+    query = (
+        f"{match} RETURN DISTINCT b"
+        if distinct
+        else f"{match} RETURN b UNION {match} RETURN b"
+    )
+    with pytest.raises(
+        (ValueError, NotImplementedError), match="(?i)mixed|multiple|ambiguous"
+    ):
+        engine.execute(query)
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
@@ -151,13 +182,8 @@ def test_whole_node_projection_uses_the_actual_branch_tables(use_csr):
     engine = CypherEngine(config.build(), tables, use_csr=use_csr)
 
     path = "(a)-[:R|S]->(b)"
-    matched = engine.execute(f"MATCH {path} RETURN b")
-    assert set(matched.column_names) == {"b.cid", "b.tid"}
-    assert matched.num_rows == 2
-    assert {(row["b.cid"], row["b.tid"]) for row in matched.to_pylist()} == {
-        (1, None),
-        (None, 1),
-    }
+    matched = engine.execute("MATCH (a:Person)-[:R|S]->(b)-[:R|S]->(c) RETURN b")
+    assert matched.to_pylist() == [{"b.cid": 1}]
     empty = engine.execute(f"MATCH {path}-[:R|S]->(a) RETURN b")
     assert set(empty.column_names) == {"b.pid", "b.cid", "b.tid"}
     assert empty.to_pylist() == []
@@ -165,7 +191,28 @@ def test_whole_node_projection_uses_the_actual_branch_tables(use_csr):
     assert literal.to_pylist() == [{"labels": ["Com|pany"]}]
 
 
-@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.fixture(params=[False, True], ids=["joins", "csr"])
+def unicode_engine(request):
+    config = (
+        GraphConfig.builder()
+        .node_table("Ä", "id")
+        .node_table("B", "id")
+        .rel_table("R", "Ä", "B", "src", "dst")
+        .rel_table("S", "ä", "B", "src", "dst")
+        .build()
+    )
+    return CypherEngine(
+        config,
+        {
+            "Ä": pa.table({"id": [1, 3]}),
+            "B": pa.table({"id": [2]}),
+            "R": pa.table({"src": [1], "dst": [2]}),
+            "S": pa.table({"src": [3], "dst": [2]}),
+        },
+        use_csr=request.param,
+    )
+
+
 @pytest.mark.parametrize(
     "pattern",
     [
@@ -174,30 +221,20 @@ def test_whole_node_projection_uses_the_actual_branch_tables(use_csr):
         "MATCH (b:B)-[:R]-(a:ä)",
         "MATCH (a:ä)-[:R*1..2]->(b:B)",
         "MATCH (a:Ä) MATCH (a:ä)-[:R]->(b:B)",
+        "MATCH (a:Ä) MATCH (a:ä)-[:R]->(b:B) WHERE labels(a) = ['Ä']",
         "MATCH p=shortestPath((a:ä)-[:R*1..2]->(b:B)) WHERE length(p) = 1",
         "MATCH p=(a:ä)-[:R]->(b:B) WHERE length(p) = 1",
     ],
 )
-def test_endpoint_labels_use_registry_unicode_casing(use_csr, pattern):
-    config = (
-        GraphConfig.builder()
-        .node_table("Ä", "id")
-        .node_table("B", "id")
-        .rel_table("R", "Ä", "B", "src", "dst")
-        .build()
-    )
-    engine = CypherEngine(
-        config,
-        {
-            "Ä": pa.table({"id": [1]}),
-            "B": pa.table({"id": [2]}),
-            "R": pa.table({"src": [1], "dst": [2]}),
-        },
-        use_csr=use_csr,
-    )
-    assert engine.execute(f"{pattern} RETURN a.id AS src, b.id AS dst").to_pylist() == [
-        {"src": 1, "dst": 2}
-    ]
+def test_endpoint_labels_use_registry_unicode_casing(unicode_engine, pattern):
+    result = unicode_engine.execute(f"{pattern} RETURN a.id AS src, b.id AS dst")
+    assert result.to_pylist() == [{"src": 1, "dst": 2}]
+
+
+@pytest.mark.parametrize("edge", ["-[:R|S*1..2]->", "-[:R|S]-"])
+def test_equivalent_endpoint_spellings_preserve_both_edges(unicode_engine, edge):
+    query = f"MATCH (a:ä){edge}(b:B) RETURN a.id AS id ORDER BY id"
+    assert unicode_engine.execute(query).to_pylist() == [{"id": 1}, {"id": 3}]
 
 
 @pytest.mark.parametrize("use_csr", [False, True])

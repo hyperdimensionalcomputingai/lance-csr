@@ -74,6 +74,10 @@ An `OPTIONAL MATCH` with that pattern keeps the outer row with nulls for new var
 `EXISTS` check returns false.
 Endpoint labels use the same case-insensitive lookup as the table registry. For example, a pattern
 can refer to a registered `Ä` table as `ä`, including when it uses a variable from an earlier `MATCH`.
+If no combination of relationship types can complete a pattern, returning a whole node from it
+produces zero rows with columns for the possible tables' primary keys and configured properties.
+For a pattern that can match several node tables, project the properties you need (for example,
+`RETURN b.id`). A whole-node projection needs to identify the table each result belongs to.
 
 ### `UNION` and `UNION ALL`
 

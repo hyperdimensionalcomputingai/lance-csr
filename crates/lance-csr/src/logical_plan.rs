@@ -282,8 +282,9 @@ pub struct LogicalPlanner<'a> {
     /// lacks is a missing column in that branch's scan, so their conditions stay above
     /// the union, where it is null.
     mixed_labels: HashSet<String>,
-    /// The labels behind each combined name that [`Self::combined_label`] made.
-    combined_labels: HashMap<String, Vec<String>>,
+    /// The labels behind each combined name that [`Self::combined_label`] made, and whether
+    /// it only gives the columns of a pattern that matches nothing.
+    combined_labels: HashMap<String, (Vec<String>, bool)>,
     /// Planning a clause already known to match nothing, for its columns only.
     unmatchable: bool,
 }
@@ -2065,9 +2066,13 @@ impl<'a> LogicalPlanner<'a> {
         self.mixed_labels = outer;
         // A variable with different labels per branch gets a combined name that matches no
         // node mapping, so a later clause expanding from it fails instead of guessing.
+        let schema_only = self.unmatchable
+            || inputs
+                .iter()
+                .all(|input| matches!(input, LogicalOperator::Empty { .. }));
         self.variables = labels
             .into_iter()
-            .map(|(var, labels)| (var, self.combined_label(labels)))
+            .map(|(var, labels)| (var, self.combined_label(labels, schema_only)))
             .collect();
         Ok(match <[_; 1]>::try_from(inputs) {
             Ok([only]) => only,
@@ -2077,7 +2082,8 @@ impl<'a> LogicalPlanner<'a> {
 
     /// The one label, or a name for several that is neither a node label nor the name of
     /// other labels. Labels that are combined names themselves count as their members.
-    fn combined_label(&mut self, mut labels: Vec<String>) -> String {
+    /// Schema-only and live bindings never share a name.
+    fn combined_label(&mut self, mut labels: Vec<String>, schema_only: bool) -> String {
         if labels.len() == 1 {
             return labels.remove(0);
         }
@@ -2090,15 +2096,16 @@ impl<'a> LogicalPlanner<'a> {
             }
         }
         let mut name = members.join("|");
+        let entry = (members, schema_only);
         while self.config.get_node_mapping(&name).is_some()
             || self
                 .combined_labels
                 .get(&name)
-                .is_some_and(|other| *other != members)
+                .is_some_and(|other| *other != entry)
         {
             name.push('|');
         }
-        self.combined_labels.insert(name.clone(), members);
+        self.combined_labels.insert(name.clone(), entry);
         name
     }
 
@@ -2106,7 +2113,9 @@ impl<'a> LogicalPlanner<'a> {
     fn member_labels<'l>(&'l self, label: &'l String) -> &'l [String] {
         self.combined_labels
             .get(label)
-            .map_or(std::slice::from_ref(label), Vec::as_slice)
+            .map_or(std::slice::from_ref(label), |(members, _)| {
+                members.as_slice()
+            })
     }
 
     /// Plan a node scan (ScanByLabel)
@@ -2449,9 +2458,19 @@ impl<'a> LogicalPlanner<'a> {
                         }
                         // if it is a node variable, expand to all properties
                         Some(label) if label != "Unwound" && label != "Path" => {
+                            // Flat columns would lose which table each row's node is from.
+                            if let Some((_, false)) = self.combined_labels.get(label) {
+                                return Err(GraphError::UnsupportedFeature {
+                                    feature: format!(
+                                        "RETURN of whole node '{var}', whose label is ambiguous; \
+                                         return its properties instead"
+                                    ),
+                                    location: Location::new(file!(), line!(), column!()),
+                                });
+                            }
                             let members = self.member_labels(label);
-                            // Labels share the column of a property they both have; the
-                            // union of their branches makes it null where one lacks it.
+                            // Several labels only give columns, and share those they have
+                            // in common.
                             let mut seen = HashSet::new();
                             for member in members {
                                 let mapping =

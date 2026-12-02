@@ -9,7 +9,7 @@
 //! Semantic analysis validates the query and enriches the AST with type information.
 
 use crate::ast::*;
-use crate::case_insensitive::CaseInsensitiveLookup;
+use crate::case_insensitive::{CaseInsensitiveLookup, EqIgnoreCase};
 use crate::config::GraphConfig;
 use crate::error::{GraphError, Result};
 use std::collections::{HashMap, HashSet};
@@ -634,7 +634,7 @@ impl SemanticAnalyzer {
                         if function_name == "labels"
                             && labels
                                 .windows(2)
-                                .any(|pair| !pair[0].eq_ignore_ascii_case(&pair[1]))
+                                .any(|pair| !pair[0].eq_ignore_case(&pair[1]))
                         {
                             return Err(GraphError::UnsupportedFeature {
                                 feature: "labels() on a mixed-label binding is not supported"
