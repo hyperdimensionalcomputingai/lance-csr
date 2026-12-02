@@ -138,6 +138,17 @@ def test_adjacent_hop_resolves_zero_hop_label_in_either_order(engine, pattern):
     ]
 
 
+@pytest.mark.parametrize("first", ["-[:BASED_IN]-", "<-[:BASED_IN|WORKS_AT]-"])
+def test_known_endpoint_disambiguates_a_neighbor_before_zero_hop(engine, first):
+    query = (
+        f"MATCH (a:City){first}(b)-[:WORKS_AT*0..1]->(c) "
+        "RETURN a.name AS a, b.name AS b, c.name AS c"
+    )
+    assert engine.execute(query).to_pylist() == [
+        {"a": "Paris", "b": "Acme", "c": "Acme"}
+    ]
+
+
 @pytest.mark.parametrize("use_csr", [False, True])
 @pytest.mark.parametrize("city_key", [1, "paris"])
 def test_impossible_paths_allow_unrelated_key_and_property_types(use_csr, city_key):
@@ -194,3 +205,10 @@ def test_undirected_cross_table_edge_uses_only_its_registered_orientation(use_cs
         assert engine.execute(query).to_pylist() == [
             {"person": "Alice", "company": "Beta"}
         ]
+    reused = (
+        "MATCH (c:Company)-[r:WORKS_AT]-(p:Person) "
+        "MATCH (x)-[r]->(y) RETURN x.name AS person, y.name AS company"
+    )
+    assert engine.execute(reused).to_pylist() == [
+        {"person": "Alice", "company": "Beta"}
+    ]

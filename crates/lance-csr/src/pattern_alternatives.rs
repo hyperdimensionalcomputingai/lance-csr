@@ -217,6 +217,38 @@ pub(crate) fn orient_undirected(
     }
 }
 
+/// With one endpoint known, infer the other only if every allowed fixed-hop orientation agrees.
+fn fixed_neighbor_label(
+    config: &GraphConfig,
+    rel: &RelationshipPattern,
+    from_left: bool,
+    known: &str,
+) -> Option<String> {
+    let mut neighbor: Option<&str> = None;
+    for kind in &rel.types {
+        let (source, target) = endpoints(config, kind)?;
+        for (forward, left, right) in [(true, source, target), (false, target, source)] {
+            if (forward && rel.direction == RelationshipDirection::Incoming)
+                || (!forward && rel.direction == RelationshipDirection::Outgoing)
+            {
+                continue;
+            }
+            let (from, to) = if from_left {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if from.eq_ignore_ascii_case(known) {
+                if neighbor.is_some_and(|label| !label.eq_ignore_ascii_case(to)) {
+                    return None;
+                }
+                neighbor = Some(to);
+            }
+        }
+    }
+    neighbor.map(str::to_owned)
+}
+
 /// Every node occurrence of a pattern, in written order.
 fn nodes_mut(pattern: &mut GraphPattern) -> Vec<&mut NodePattern> {
     match pattern {
@@ -380,6 +412,17 @@ pub fn infer_labels(
                         }
                     }
                 };
+                let constrained = |label: Option<String>, from: usize, from_left: bool| {
+                    label.or_else(|| {
+                        if rel.length.is_some() {
+                            return None;
+                        }
+                        let known = label_of(nodes[from], &known)?;
+                        fixed_neighbor_label(config, rel, from_left, &known)
+                    })
+                };
+                let left = constrained(left, i + 1, false);
+                let right = constrained(right, i, true);
                 for (slot, label) in [(i, left), (i + 1, right)] {
                     let Some(label) = label else { continue };
                     let node = &mut nodes[slot];
