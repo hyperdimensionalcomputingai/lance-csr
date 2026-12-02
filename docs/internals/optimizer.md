@@ -26,19 +26,19 @@ expansion was already small, which re-rooting usually ensures.
 
 ### `PruneCsrTargetColumns`
 
-DataFusion's projection pushdown prunes an extension node's inputs but not its outputs, so without this rule a fused
-lookup would fetch every target column for every row. The rule collects the columns used anywhere in the plan and
-narrows each `CsrExpand`'s target and relationship columns, and each `NodeLookup`, to that set. A `NodeLookup` whose
-columns are all unused is removed. The columns fetched by a `NodeLookup` shadow any columns of the same name below
-it, so the rule prunes the plan under each lookup again, against only what that plan outputs: a hop under
-`NodeLookup: take=b[b__name]` doesn't fetch `b__name` for every edge just because the lookup's `b__name` is used above.
-A `NodeLookup` directly under a projection is also narrowed to the columns that projection references, whatever else
-in the plan uses the same names. When a query groups by the same node twice, the lookup after the first grouping
-would otherwise keep fetching `b__name`, used only after the second, even where the plan above it, such as one side of
-an `OPTIONAL MATCH` join on `b`'s id, keeps nothing but the id.
+The rule starts with the query's output columns and follows their dependencies down the plan. A CSR hop
+keeps the relationship endpoints, edge properties and target properties its parent reads. It still reads
+the keys needed for traversal and the properties needed to evaluate a filter inside the hop.
 
-"Used" is conservative: expression references, the plan's output columns, each CSR node's key and closing column, and
-all inputs of nodes whose column use is implicit, such as `DISTINCT` and `UNION`.
+A `NodeLookup` fetches only the properties needed above that lookup. For example, when a lookup fetches
+`b__name` after grouping by `b__id`, the hop below the grouping can carry just the id. A lookup with no
+requested properties disappears. A shortest path whose caller reads only its length emits one length per
+matching path, including ties, and skips building the list of node ids.
+
+Pruning stops at an operator that doesn't report which input columns it reads (through
+`necessary_children_exprs`): everything below it keeps all its columns. `ShortestPath` and `PathMatch` don't
+report them yet, so a hop under a shortest path still fetches every property of its target, even when the
+query returns only the path's length.
 
 ### Why the order matters
 
@@ -314,11 +314,10 @@ SortPreservingMergeExec: [numfollowers@1 DESC], fetch=1
           AggregateExec: mode=Partial, gby=[person__name@0 as person__name, city__city@1 as city__city, city__state@2 as city__state, city__country@3 as city__country], aggr=[sum(__n0) as __agg_0]
             HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(person__id@0, __m0@0)], projection=[person__name@1, city__city@2, city__state@3, city__country@4, __n0@6]
               CoalescePartitionsExec
-                ProjectionExec: expr=[person__id@0 as person__id, person__name@1 as person__name, city__city@4 as city__city, city__state@5 as city__state, city__country@6 as city__country]
-                  CsrExpandExec: key=person__id, edges=100000, take=city[city__city, city__state, city__country]
-                    ProjectionExec: expr=[id@0 as person__id, name@1 as person__name]
-                      KeyStatisticsExec: distinct=[id=100000]
-                        DataSourceExec: partitions=10, partition_sizes=[2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
+                CsrExpandExec: key=person__id, edges=100000, take=city[city__city, city__state, city__country]
+                  ProjectionExec: expr=[id@0 as person__id, name@1 as person__name]
+                    KeyStatisticsExec: distinct=[id=100000]
+                      DataSourceExec: partitions=10, partition_sizes=[2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
               ProjectionExec: expr=[person__id@0 as __m0, __n0@1 as __n0]
                 CsrExpandExec: key=person__id, edges=2417738, take=follower[], degrees=[__n0, __s0]
                   ProjectionExec: expr=[id@0 as person__id]

@@ -19,7 +19,7 @@ partitioning, not in their operators.
 
 Without it, `(a:Person)-[:KNOWS]->(b:Person)` is a hash join of `a` against the whole `KNOWS` table and a second hash
 join against the whole `Person` table to fetch `b`. With it, each input row looks up `a`'s neighbours in the CSR and
-fetches `b`'s rows by position.
+fetches `b`'s rows by position. It returns relationship endpoint columns when a later operator needs them.
 
 Here is the same two-hop query planned both ways:
 
@@ -32,14 +32,13 @@ MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person {name: 'Dan'}) RETURN 
     ```text
     ProjectionExec: expr=[a__name@0 as a.name]
       FilterExec: b__id@1 != a__id@2 OR c__id@0 != b__id@1, projection=[a__name@3]
-        ProjectionExec: expr=[c__id@0 as c__id, b__id@3 as b__id, a__id@6 as a__id, a__name@7 as a__name]
-          CsrExpandExec: key=b__id, edges=4, take=a[a__id*, a__name]
-            CsrExpandExec: key=c__id, edges=4, take=b[b__id*]
-              RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
-                ProjectionExec: expr=[id@0 as c__id]
-                  FilterExec: name@1 = Dan, projection=[id@0]
-                    KeyStatisticsExec: distinct=[id=4]
-                      DataSourceExec: partitions=1, partition_sizes=[1]
+        CsrExpandExec: key=b__id, edges=4, take=a[a__id*, a__name]
+          CsrExpandExec: key=c__id, edges=4, take=b[b__id*]
+            RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+              ProjectionExec: expr=[id@0 as c__id]
+                FilterExec: name@1 = Dan, projection=[id@0]
+                  KeyStatisticsExec: distinct=[id=4]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
     ```
 
 === "use_csr=False"
@@ -91,7 +90,7 @@ A hop that uses several of these at once:
 ```text
 MATCH (a:Person {id: 1})-[k:KNOWS]->(b:Person) WHERE k.since > 2020 AND b.age > 35 RETURN b.name
 
-ProjectionExec: expr=[b__name@3 as b.name]
+ProjectionExec: expr=[b__name@1 as b.name]
   CsrExpandExec: key=a__id, edges=4, take=b[b__name], edge=k[], filter=age@0 > 35, edge_filter=since@0 > 2020
     RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
       ProjectionExec: expr=[id@0 as a__id]
@@ -108,7 +107,7 @@ A variable-length path is one operator instead of a branch per length:
 ```text
 MATCH (a:Person {id: 1})-[:KNOWS*1..3]->(b:Person) RETURN b.name
 
-ProjectionExec: expr=[b__name@3 as b.name]
+ProjectionExec: expr=[b__name@1 as b.name]
   CsrExpandExec: key=a__id, edges=4, take=b[b__name], iterative hops=1..3
     ...
 ```
@@ -164,7 +163,7 @@ ProjectionExec: expr=[b__name@2 as b.name, __agg_0@1 as n]
       RepartitionExec: partitioning=Hash([b__id@0], 10), input_partitions=10
         AggregateExec: mode=Partial, gby=[b__id@0 as b__id], aggr=[count(1) as __agg_0]
           RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
-            ProjectionExec: expr=[b__id@3 as b__id]
+            ProjectionExec: expr=[b__id@1 as b__id]
               CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
                 ...
 ```
@@ -199,7 +198,7 @@ MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE NOT (b)-[:KNOWS]->(a) RETURN a.name,
     ```text
     ProjectionExec: expr=[a__name@0 as a.name, b__name@1 as b.name]
       FilterExec: __exists_1@2 IS NULL, projection=[a__name@0, b__name@1]
-        ProjectionExec: expr=[a__name@1 as a__name, b__name@5 as b__name, __exists_1@6 as __exists_1]
+        ProjectionExec: expr=[a__name@1 as a__name, b__name@3 as b__name, __exists_1@4 as __exists_1]
           PathExistsExec: start=b__id, hops=1, match=a__id
             RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
               CsrExpandExec: key=a__id, edges=4, take=b[b__id*, b__name]
@@ -246,7 +245,8 @@ not the product of the degrees along every path. A last hop to a bound node read
 
 `shortestPath` and `allShortestPaths` run as a breadth-first search over the CSR adjacency. Without a CSR, the node
 gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from it once per
-query, shared by all partitions.
+query, shared by all partitions. When the query reads only the length, the operator skips constructing the
+list of node ids. With `allShortestPaths`, it still emits a row for each shortest path.
 
 - A source with one target searches from both ends using the outgoing and incoming adjacency. It expands the smaller
   frontier and finishes each layer before joining paths, so it keeps every shortest alternative.
@@ -267,14 +267,17 @@ et al., VLDB 2015), which [DuckPGQ](https://vldb.org/cidrdb/papers/2023/p66-wold
 between sets of bound endpoints. Both index dense arrays of bitsets by vertex number. lance-csr's CSR stores raw
 neighbour keys, so it keeps the masks in a hash map, and it shares predecessor records across searches because it
 returns every shortest path, not one.
-- The operator appends `<path>__length` and `<path>__nodes` to each input row, once per path. Rows with no path are
-  dropped for MATCH, and kept with nulls through a left join for OPTIONAL MATCH.
+
+The operator emits one row per path with its length in `<path>__length`. When the query reads `nodes(p)`,
+the operator reconstructs the matching node lists for each endpoint pair and releases each temporary list
+after copying it into the Arrow `<path>__nodes` column. Rows with no path are dropped for MATCH, and kept
+with nulls through a left join for OPTIONAL MATCH.
 
 ```text
 MATCH (a:Person {id: 1}), (b:Person {id: 4}) MATCH p = shortestPath((a)-[:KNOWS*]-(b)) RETURN length(p)
 
 ProjectionExec: expr=[p__length@6 as length(p)]
-  ShortestPathExec: a__id -> b__id, Undirected, hops 1..4294967295, one
+  ShortestPathExec: a__id -> b__id, Undirected, hops 1..4294967295, one, length only
     CrossJoinExec
       ...
 ```

@@ -84,6 +84,7 @@ pub struct ShortestPathNode {
     adjacency: Option<Neighbors>,
     reverse_adjacency: Option<Neighbors>,
     spec: ShortestPathSpec,
+    emit_nodes: bool,
     schema: DFSchemaRef,
 }
 
@@ -94,20 +95,31 @@ impl ShortestPathNode {
         adjacency: Option<Neighbors>,
         spec: ShortestPathSpec,
     ) -> Result<Self> {
+        Self::with_node_output(input, edges, adjacency, spec, true)
+    }
+
+    fn with_node_output(
+        input: LogicalPlan,
+        edges: Option<LogicalPlan>,
+        adjacency: Option<Neighbors>,
+        spec: ShortestPathSpec,
+        emit_nodes: bool,
+    ) -> Result<Self> {
         if edges.is_none() == adjacency.is_none() {
             return Err(plan_error(
                 "shortestPath needs exactly one of a CSR or an edge scan",
             ));
         }
-        let added = DFSchema::try_from(Schema::new(vec![
-            Field::new(&spec.length_column, DataType::Int64, true),
-            Field::new(
+        let mut fields = vec![Field::new(&spec.length_column, DataType::Int64, true)];
+        if emit_nodes {
+            fields.push(Field::new(
                 &spec.nodes_column,
                 DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
                 true,
-            ),
-        ]))
-        .map_err(|e| plan_error(&format!("shortestPath schema: {e}")))?;
+            ));
+        }
+        let added = DFSchema::try_from(Schema::new(fields))
+            .map_err(|e| plan_error(&format!("shortestPath schema: {e}")))?;
         let schema = input
             .schema()
             .join(&added)
@@ -118,8 +130,24 @@ impl ShortestPathNode {
             adjacency,
             reverse_adjacency: None,
             spec,
+            emit_nodes,
             schema: Arc::new(schema),
         })
+    }
+
+    pub(crate) fn without_unused_nodes(&self, used: &HashSet<String>) -> Option<Self> {
+        if !self.emit_nodes || used.contains(&self.spec.nodes_column) {
+            return None;
+        }
+        Self::with_node_output(
+            self.input.clone(),
+            self.edges.clone(),
+            self.adjacency.clone(),
+            self.spec.clone(),
+            false,
+        )
+        .ok()
+        .map(|node| node.with_reverse_adjacency(self.reverse_adjacency.clone()))
     }
 
     pub(crate) fn with_reverse_adjacency(mut self, adjacency: Option<Neighbors>) -> Self {
@@ -132,6 +160,7 @@ impl PartialEq for ShortestPathNode {
     fn eq(&self, other: &Self) -> bool {
         self.input == other.input
             && self.edges == other.edges
+            && self.emit_nodes == other.emit_nodes
             && self.spec == other.spec
             && match (&self.reverse_adjacency, &other.reverse_adjacency) {
                 (Some(a), Some(b)) => a.ptr_eq(b),
@@ -149,12 +178,13 @@ impl Eq for ShortestPathNode {}
 impl Hash for ShortestPathNode {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.input.hash(state);
+        self.emit_nodes.hash(state);
         self.spec.hash(state);
     }
 }
 impl PartialOrd for ShortestPathNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.spec.partial_cmp(&other.spec)
+        (&self.spec, self.emit_nodes).partial_cmp(&(&other.spec, other.emit_nodes))
     }
 }
 
@@ -213,9 +243,15 @@ impl UserDefinedLogicalNodeCore for ShortestPathNode {
         let input = inputs.pop().ok_or_else(|| {
             datafusion::common::internal_datafusion_err!("ShortestPath has an input")
         })?;
-        Self::try_new(input, edges, self.adjacency.clone(), self.spec.clone())
-            .map(|node| node.with_reverse_adjacency(self.reverse_adjacency.clone()))
-            .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))
+        Self::with_node_output(
+            input,
+            edges,
+            self.adjacency.clone(),
+            self.spec.clone(),
+            self.emit_nodes,
+        )
+        .map(|node| node.with_reverse_adjacency(self.reverse_adjacency.clone()))
+        .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))
     }
 }
 
@@ -275,7 +311,11 @@ impl DisplayAs for ShortestPathExec {
             s.min_hops,
             s.max_hops,
             if s.all { "all" } else { "one" }
-        )
+        )?;
+        if self.schema.index_of(&s.nodes_column).is_err() {
+            write!(f, ", length only")?;
+        }
+        Ok(())
     }
 }
 
@@ -737,6 +777,25 @@ async fn paths_to(target: i64, parents: &FastMap<i64, Vec<i64>>, all: bool) -> V
     out
 }
 
+/// Count paths through the predecessor DAG without constructing their node lists.
+async fn path_count(target: i64, parents: &FastMap<i64, Vec<i64>>) -> usize {
+    let mut pending = vec![target];
+    let mut count = 0;
+    let mut work = 0_usize;
+    while let Some(node) = pending.pop() {
+        if let Some(previous) = parents.get(&node) {
+            pending.extend_from_slice(previous);
+        } else {
+            count += 1;
+        }
+        work += 1;
+        if work.is_multiple_of(1024) {
+            crate::csr_expand::cooperative_yield().await;
+        }
+    }
+    count
+}
+
 async fn search_batch(
     batch: &RecordBatch,
     source_index: usize,
@@ -779,7 +838,10 @@ async fn search_batch(
     }
     let mut rows = Vec::new();
     let mut lengths = Vec::new();
-    let mut nodes = ListBuilder::new(Int64Builder::new());
+    let mut nodes = schema
+        .index_of(&spec.nodes_column)
+        .ok()
+        .map(|_| ListBuilder::new(Int64Builder::new()));
     for i in 0..batch.num_rows() {
         if !(sources.is_valid(i) && targets.is_valid(i)) {
             continue;
@@ -792,12 +854,22 @@ async fn search_batch(
         if d < spec.min_hops || d > spec.max_hops {
             continue;
         }
-        for path in paths_to(t, parents, spec.all).await {
-            rows.push(i as u32);
-            lengths.push(d as i64);
-            nodes.values().append_slice(&path);
-            nodes.append(true);
-        }
+        let count = if let Some(nodes) = &mut nodes {
+            let paths = paths_to(t, parents, spec.all).await;
+            let count = paths.len();
+            for path in paths {
+                nodes.values().append_slice(&path);
+                nodes.append(true);
+            }
+            count
+        } else if spec.all {
+            // Equal-length alternatives, including parallel edges, each emit a row.
+            path_count(t, parents).await
+        } else {
+            1
+        };
+        rows.extend(std::iter::repeat_n(i as u32, count));
+        lengths.extend(std::iter::repeat_n(i64::from(d), count));
     }
     let rows = UInt32Array::from(rows);
     let mut columns: Vec<ArrayRef> = batch
@@ -806,7 +878,9 @@ async fn search_batch(
         .map(|c| take(c.as_ref(), &rows, None))
         .collect::<std::result::Result<_, _>>()?;
     columns.push(Arc::new(Int64Array::from(lengths)));
-    columns.push(Arc::new(nodes.finish()));
+    if let Some(mut nodes) = nodes {
+        columns.push(Arc::new(nodes.finish()));
+    }
     Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 

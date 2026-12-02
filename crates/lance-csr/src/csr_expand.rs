@@ -40,7 +40,7 @@ use arrow::buffer::ScalarBuffer;
 use arrow::compute::{cast, filter as filter_array, take};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::Column;
 use datafusion::common::{DFSchema, DFSchemaRef};
 use datafusion::execution::context::{QueryPlanner, SessionState};
@@ -64,10 +64,12 @@ use lance::dataset::{Dataset, ProjectionRequest};
 
 mod node_lookup;
 mod path_exists;
+mod prune_columns;
 mod trail_walk;
 use lance_table::format::Fragment;
 pub use node_lookup::NodeLookupNode;
 pub use path_exists::{Hop, PathExistsNode};
+pub use prune_columns::PruneCsrTargetColumns;
 pub(crate) use trail_walk::{Tie, TrailCursor, TrailWalk, TrailWalkNode, WalkSegmentSpec};
 
 /// Yield after bounded CPU work without requiring a particular async runtime.
@@ -2035,8 +2037,7 @@ pub struct CsrExpandNode {
     /// Input column holding the source node id.
     key_column: String,
     /// Output names/types of the relationship endpoint columns, as the relationship scan names them.
-    key_output: Field,
-    neighbor_output: Field,
+    endpoints: [Option<Field>; 2],
     adjacency: Neighbors,
     /// When set, the target node's columns are fetched here instead of by a join.
     target: Option<TargetLookup>,
@@ -2071,7 +2072,25 @@ impl CsrExpandNode {
         target: Option<TargetLookup>,
         edge: Option<EdgeLookup>,
     ) -> Result<Self> {
-        let mut added_fields = vec![key_output.clone(), neighbor_output.clone()];
+        Self::with_endpoints(
+            input,
+            key_column,
+            [Some(key_output), Some(neighbor_output)],
+            adjacency,
+            target,
+            edge,
+        )
+    }
+
+    fn with_endpoints(
+        input: LogicalPlan,
+        key_column: String,
+        endpoints: [Option<Field>; 2],
+        adjacency: Neighbors,
+        target: Option<TargetLookup>,
+        edge: Option<EdgeLookup>,
+    ) -> Result<Self> {
+        let mut added_fields: Vec<_> = endpoints.iter().flatten().cloned().collect();
         added_fields.extend(target.iter().flat_map(|t| t.fields.iter().cloned()));
         added_fields.extend(edge.iter().flat_map(|e| e.fields.iter().cloned()));
         let added = DFSchema::try_from(Schema::new(added_fields))
@@ -2083,8 +2102,7 @@ impl CsrExpandNode {
         Ok(Self {
             input,
             key_column,
-            key_output,
-            neighbor_output,
+            endpoints,
             adjacency,
             target,
             edge,
@@ -2173,7 +2191,9 @@ impl CsrExpandNode {
             fields: vec![],
             ..target.clone()
         };
-        let mut counted = node.rebuilt(node.input.clone(), Some(target), None).ok()?;
+        let mut counted = node
+            .rebuilt(node.input.clone(), [None, None], Some(target), None)
+            .ok()?;
         counted
             .count_degrees([count, loops].map(|n| Field::new(n, DataType::Int64, false)))
             .ok()?;
@@ -2211,14 +2231,14 @@ impl CsrExpandNode {
     fn rebuilt(
         &self,
         input: LogicalPlan,
+        endpoints: [Option<Field>; 2],
         target: Option<TargetLookup>,
         edge: Option<EdgeLookup>,
     ) -> Result<Self> {
-        let mut node = Self::try_new(
+        let mut node = Self::with_endpoints(
             input,
             self.key_column.clone(),
-            self.key_output.clone(),
-            self.neighbor_output.clone(),
+            endpoints,
             self.adjacency.clone(),
             target,
             edge,
@@ -2236,9 +2256,9 @@ impl CsrExpandNode {
         Ok(node)
     }
 
-    /// This node with only the target and edge columns named in `used`, or `None`
+    /// This node with only the endpoints, target and edge columns named in `used`, or `None`
     /// if nothing changes.
-    fn with_target_columns(&self, used: &HashSet<String>) -> Option<Self> {
+    fn with_output_columns(&self, used: &HashSet<String>) -> Option<Self> {
         let keep = |columns: &[usize], fields: &[Field]| -> (Vec<usize>, Vec<Field>) {
             columns
                 .iter()
@@ -2266,11 +2286,18 @@ impl CsrExpandNode {
         let width = |t: Option<&TargetLookup>, e: Option<&EdgeLookup>| {
             t.map_or(0, |t| t.fields.len()) + e.map_or(0, |e| e.fields.len())
         };
-        if width(target.as_ref(), edge.as_ref()) == width(self.target.as_ref(), self.edge.as_ref())
+        let endpoints = self
+            .endpoints
+            .each_ref()
+            .map(|field| field.as_ref().filter(|f| used.contains(f.name())).cloned());
+        if endpoints == self.endpoints
+            && width(target.as_ref(), edge.as_ref())
+                == width(self.target.as_ref(), self.edge.as_ref())
         {
             return None;
         }
-        self.rebuilt(self.input.clone(), target, edge).ok()
+        self.rebuilt(self.input.clone(), endpoints, target, edge)
+            .ok()
     }
 
     /// Names of the columns this node adds (endpoints, then any target and edge columns,
@@ -2279,8 +2306,11 @@ impl CsrExpandNode {
         if let Some(fields) = &self.degrees {
             return Box::new(fields.iter().map(|f| f.name()));
         }
-        let columns = [self.key_output.name(), self.neighbor_output.name()]
-            .into_iter()
+        let columns = self
+            .endpoints
+            .iter()
+            .flatten()
+            .map(Field::name)
             .chain(
                 self.target
                     .iter()
@@ -2300,8 +2330,7 @@ impl PartialEq for CsrExpandNode {
     fn eq(&self, other: &Self) -> bool {
         self.input == other.input
             && self.key_column == other.key_column
-            && self.key_output == other.key_output
-            && self.neighbor_output == other.neighbor_output
+            && self.endpoints == other.endpoints
             && self.adjacency.ptr_eq(&other.adjacency)
             && match (&self.target, &other.target) {
                 (Some(a), Some(b)) => {
@@ -2338,8 +2367,7 @@ impl Hash for CsrExpandNode {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.input.hash(state);
         self.key_column.hash(state);
-        self.key_output.name().hash(state);
-        self.neighbor_output.name().hash(state);
+        self.endpoints.hash(state);
         self.target.as_ref().map(|t| &t.variable).hash(state);
         self.edge
             .as_ref()
@@ -2357,16 +2385,11 @@ impl Hash for CsrExpandNode {
 }
 impl PartialOrd for CsrExpandNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (
-            &self.key_column,
-            self.key_output.name(),
-            self.neighbor_output.name(),
-        )
-            .partial_cmp(&(
-                &other.key_column,
-                other.key_output.name(),
-                other.neighbor_output.name(),
-            ))
+        fn names(fields: &[Option<Field>; 2]) -> [Option<&String>; 2] {
+            fields.each_ref().map(|f| f.as_ref().map(Field::name))
+        }
+        (&self.key_column, names(&self.endpoints))
+            .partial_cmp(&(&other.key_column, names(&other.endpoints)))
     }
 }
 
@@ -2433,10 +2456,14 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "CsrExpand: key={} -> [{}, {}], edges={}",
+            "CsrExpand: key={} -> [{}], edges={}",
             self.key_column,
-            self.key_output.name(),
-            self.neighbor_output.name(),
+            self.endpoints
+                .iter()
+                .flatten()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
             self.adjacency.num_edges()
         )?;
         if self.adjacency.is_undirected() {
@@ -2475,14 +2502,20 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
         inputs: Vec<LogicalPlan>,
     ) -> datafusion::common::Result<Self> {
         let input = inputs.into_iter().next().expect("CsrExpand has one input");
-        self.rebuilt(input, self.target.clone(), self.edge.clone())
-            .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))
+        self.rebuilt(
+            input,
+            self.endpoints.clone(),
+            self.target.clone(),
+            self.edge.clone(),
+        )
+        .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))
     }
 }
 
 /// Physical operator for [`CsrExpandNode`]; expands input rows in bounded chunks.
 #[derive(Debug)]
 pub struct CsrExpandExec {
+    output_endpoints: [bool; 2],
     /// Per-partition metrics for `EXPLAIN ANALYZE`.
     metrics: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
     input: Arc<dyn ExecutionPlan>,
@@ -2521,6 +2554,7 @@ impl CsrExpandExec {
     fn new(
         input: Arc<dyn ExecutionPlan>,
         key_column: String,
+        output_endpoints: [bool; 2],
         adjacency: Neighbors,
         target: Option<TargetLookup>,
         edge: Option<EdgeLookup>,
@@ -2542,6 +2576,7 @@ impl CsrExpandExec {
             metrics: Default::default(),
             input,
             key_column,
+            output_endpoints,
             adjacency,
             target,
             edge,
@@ -2803,7 +2838,6 @@ impl BatchExpansion {
                             chunk.target_positions.push(target_row);
                         }
                         chunk.rows.push(i as u32);
-                        chunk.key_values.push(key);
                         chunk.neighbor_values.push(neighbor);
                         if ROWS {
                             chunk.edge_rows.push(edge_row);
@@ -2844,7 +2878,6 @@ impl BatchExpansion {
                             chunk.target_positions.push(target_row);
                         }
                         chunk.rows.push(i as u32);
-                        chunk.key_values.push(key);
                         chunk.neighbor_values.push(neighbor);
                         if ROWS {
                             chunk.edge_rows.push(edge_row);
@@ -2918,7 +2951,6 @@ impl BatchExpansion {
                             chunk.target_positions.push(position);
                         }
                         chunk.rows.push(i as u32);
-                        chunk.key_values.push(key);
                         chunk.neighbor_values.push(neighbor);
                     }
                     if chunk.rows.len() == limit {
@@ -2937,7 +2969,6 @@ impl BatchExpansion {
 #[derive(Default)]
 struct ExpandedRows {
     rows: Vec<u32>,
-    key_values: Vec<i64>,
     neighbor_values: Vec<i64>,
     edge_rows: Vec<u64>,
     target_positions: Vec<u64>,
@@ -2947,7 +2978,6 @@ impl ExpandedRows {
     /// Keep the rows whose entry in `keep` is true.
     fn retain(&mut self, keep: &[bool]) {
         retain_by_mask(&mut self.rows, keep);
-        retain_by_mask(&mut self.key_values, keep);
         retain_by_mask(&mut self.neighbor_values, keep);
         retain_by_mask(&mut self.edge_rows, keep);
         retain_by_mask(&mut self.target_positions, keep);
@@ -2959,6 +2989,7 @@ impl ExpandedRows {
 async fn materialize(
     batch: &RecordBatch,
     expanded: ExpandedRows,
+    (key_output, neighbor_output): (Option<usize>, bool),
     target: Option<&TargetLookup>,
     scanned: Option<&TargetColumns>,
     edge: Option<&EdgeLookup>,
@@ -2992,7 +3023,6 @@ async fn materialize(
     }
     let ExpandedRows {
         rows,
-        key_values,
         neighbor_values,
         edge_rows,
         target_positions,
@@ -3003,13 +3033,19 @@ async fn materialize(
         .iter()
         .map(|c| take(c.as_ref(), &rows, None))
         .collect::<std::result::Result<_, _>>()?;
-    let width = batch.num_columns();
     let neighbor_values = Int64Array::from(neighbor_values);
-    columns.push(cast(
-        &Int64Array::from(key_values),
-        schema.field(width).data_type(),
-    )?);
-    columns.push(cast(&neighbor_values, schema.field(width + 1).data_type())?);
+    if let Some(index) = key_output {
+        columns.push(cast(
+            &columns[index],
+            schema.field(columns.len()).data_type(),
+        )?);
+    }
+    if neighbor_output {
+        columns.push(cast(
+            &neighbor_values,
+            schema.field(columns.len()).data_type(),
+        )?);
+    }
     if let Some(target) = target {
         let id_index = target.rows.id_index;
         let fetch: Vec<usize> = target
@@ -3205,6 +3241,7 @@ impl ExecutionPlan for CsrExpandExec {
             Self::new(
                 input,
                 self.key_column.clone(),
+                self.output_endpoints,
                 self.adjacency.clone(),
                 self.target.clone(),
                 self.edge.clone(),
@@ -3233,6 +3270,7 @@ impl ExecutionPlan for CsrExpandExec {
         let plan = Self::new(
             self.input.clone(),
             self.key_column.clone(),
+            self.output_endpoints,
             self.adjacency.clone(),
             self.target.clone(),
             self.edge.clone(),
@@ -3317,6 +3355,7 @@ impl ExecutionPlan for CsrExpandExec {
         let out_schema = schema.clone();
         let traversal = self.traversal.clone();
         let degrees = self.degrees;
+        let [key_output, neighbor_output] = self.output_endpoints;
         let outer = self.outer;
         // Under a pushed-down limit, a chunk asks for no more rows than are still owed, so
         // a `LIMIT 10` fetches target columns for 10 rows, not a batch. Not when a filter
@@ -3470,8 +3509,8 @@ impl ExecutionPlan for CsrExpandExec {
                                 filter_targets(target, scanned.as_deref(), compiled, &mut chunk)
                                     .await?;
                             }
-                            let ends = chunk.key_values.iter().zip(&chunk.neighbor_values);
-                            for (&row, (&key, &neighbor)) in chunk.rows.iter().zip(ends) {
+                            for (&row, &neighbor) in chunk.rows.iter().zip(&chunk.neighbor_values) {
+                                let key = expansion.keys.value(row as usize);
                                 counts[row as usize] += 1;
                                 loops[row as usize] += i64::from(key == neighbor);
                             }
@@ -3480,6 +3519,7 @@ impl ExecutionPlan for CsrExpandExec {
                         let batch = materialize(
                             &expansion.batch,
                             chunk,
+                            (key_output.then_some(key_index), neighbor_output),
                             target.as_deref(),
                             scanned.as_deref(),
                             edge.as_deref(),
@@ -3566,6 +3606,7 @@ impl ExtensionPlanner for CsrExtensionPlanner {
         Ok(Some(Arc::new(CsrExpandExec::new(
             physical_inputs[0].clone(),
             node.key_column.clone(),
+            node.endpoints.each_ref().map(Option::is_some),
             node.adjacency.clone(),
             node.target.clone(),
             node.edge.clone(),
@@ -3816,147 +3857,6 @@ impl OptimizerRule for CountCsrDegrees {
     }
 }
 
-/// Optimizer rule: drop fused target columns, and node lookup columns, that nothing
-/// in the plan uses.
-///
-/// DataFusion's projection pushdown prunes an extension node's inputs but not its
-/// own outputs, so without this every target column would be fetched per row.
-/// "Used" is conservative: any column referenced by an expression, the plan's
-/// output columns, every CSR node's key, and all inputs of nodes whose column use is
-/// implicit (e.g. `DISTINCT`, `UNION`).
-#[derive(Debug, Default)]
-pub struct PruneCsrTargetColumns;
-
-impl OptimizerRule for PruneCsrTargetColumns {
-    fn name(&self) -> &str {
-        "prune_csr_target_columns"
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
-    ) -> datafusion::common::Result<Transformed<LogicalPlan>> {
-        prune_unused_columns(plan)
-    }
-}
-
-fn prune_unused_columns(plan: LogicalPlan) -> datafusion::common::Result<Transformed<LogicalPlan>> {
-    let used = used_columns(&plan)?;
-    prune_within(plan, &used)
-}
-
-/// `plan` with the CSR and lookup columns not in `used` dropped, visiting each node once.
-#[recursive::recursive]
-fn prune_within(
-    plan: LogicalPlan,
-    used: &HashSet<String>,
-) -> datafusion::common::Result<Transformed<LogicalPlan>> {
-    // A projection outputs only its expressions, so lookup columns right under it that
-    // they don't reference are unused, whatever else shares their names (the same
-    // node's columns from another lookup).
-    if let LogicalPlan::Projection(projection) = &plan {
-        if let LogicalPlan::Extension(ext) = projection.input.as_ref() {
-            if let Some(lookup) = ext.node.as_any().downcast_ref::<NodeLookupNode>() {
-                let referenced: HashSet<String> = projection
-                    .expr
-                    .iter()
-                    .flat_map(|e| e.column_refs())
-                    .map(|c| c.name.clone())
-                    .collect();
-                if let Some(pruned) = lookup.pruned(&referenced) {
-                    let input = match pruned {
-                        Ok(node) => LogicalPlan::Extension(Extension {
-                            node: Arc::new(node),
-                        }),
-                        Err(input) => input,
-                    };
-                    let plan =
-                        LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new(
-                            projection.expr.clone(),
-                            Arc::new(input),
-                        )?);
-                    return Ok(Transformed::yes(prune_within(plan, used)?.data));
-                }
-            }
-        }
-    }
-    if let LogicalPlan::Extension(ext) = &plan {
-        if let Some(lookup) = ext.node.as_any().downcast_ref::<NodeLookupNode>() {
-            // The columns a lookup fetches shadow any of the same name below it (a CSR
-            // hop's `take` of `b__name` under `NodeLookup: take=b[b__name]`), so its input
-            // needs only what the input itself outputs. Find that set only when some hop
-            // below fetches one of them, as it takes a walk of the input.
-            let shadows = hop_fetches(lookup.input(), |c| {
-                lookup.fields().iter().any(|f| f.name() == c)
-            });
-            let input = if shadows {
-                prune_unused_columns(lookup.input().clone())?
-            } else {
-                prune_within(lookup.input().clone(), used)?
-            };
-            let rebuilt;
-            let lookup = if input.transformed {
-                rebuilt = UserDefinedLogicalNodeCore::with_exprs_and_inputs(
-                    lookup,
-                    vec![],
-                    vec![input.data],
-                )?;
-                &rebuilt
-            } else {
-                lookup
-            };
-            let extension = |node: NodeLookupNode| {
-                LogicalPlan::Extension(Extension {
-                    node: Arc::new(node),
-                })
-            };
-            return Ok(match lookup.pruned(used) {
-                Some(Ok(pruned)) => Transformed::yes(extension(pruned)),
-                // Nothing it fetches is used: drop the lookup.
-                Some(Err(input)) => Transformed::yes(input),
-                None if input.transformed => Transformed::yes(extension(lookup.clone())),
-                None => Transformed::no(plan),
-            });
-        }
-    }
-    plan.map_children(|child| prune_within(child, used))?
-        .transform_data(|node| {
-            if let LogicalPlan::Extension(ext) = &node {
-                if let Some(path) = ext
-                    .node
-                    .as_any()
-                    .downcast_ref::<crate::path_match::PathMatchNode>()
-                {
-                    if let Some(pruned) = path.without_unused_path(used)? {
-                        return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
-                            node: Arc::new(pruned),
-                        })));
-                    }
-                }
-                if let Some(csr) = ext.node.as_any().downcast_ref::<CsrExpandNode>() {
-                    if let Some(pruned) = csr.with_target_columns(used) {
-                        return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
-                            node: Arc::new(pruned),
-                        })));
-                    }
-                }
-            }
-            Ok(Transformed::no(node))
-        })
-}
-
-/// Whether a CSR hop in `plan` adds a column for which `wanted` holds (`b__name` for a
-/// hop that fetches `b`'s name).
-pub(crate) fn hop_fetches(plan: &LogicalPlan, wanted: impl Fn(&str) -> bool) -> bool {
-    plan.exists(|node| {
-        Ok(matches!(node, LogicalPlan::Extension(ext)
-            if ext.node.as_any().downcast_ref::<CsrExpandNode>()
-                .is_some_and(|csr| csr.added_columns().any(|c| wanted(c)))))
-    })
-    .unwrap_or(false)
-}
-
 /// Whether a CSR hop in `plan` fetches a column for which `wanted` holds and nothing
 /// else in `plan` reads one, other than a projection passing it through. Pruning then
 /// leaves the hop fetching none of them, once the columns are only needed above `plan`.
@@ -3986,58 +3886,6 @@ pub(crate) fn only_hop_fetches(plan: &LogicalPlan, wanted: impl Fn(&str) -> bool
             .any(|e| e.column_refs().iter().any(|c| wanted(&c.name))))
     });
     fetched && read.is_ok_and(|read| !read)
-}
-
-fn used_columns(plan: &LogicalPlan) -> datafusion::common::Result<HashSet<String>> {
-    let mut used: HashSet<String> = plan
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
-    plan.apply_with_subqueries(|node| {
-        for expr in node.expressions() {
-            used.extend(expr.column_refs().into_iter().map(|c| c.name.clone()));
-        }
-        let explicit = match node {
-            LogicalPlan::Extension(ext) => {
-                if let Some(csr) = ext.node.as_any().downcast_ref::<CsrExpandNode>() {
-                    // Read by the node itself, not through an expression.
-                    used.insert(csr.key_column.clone());
-                    used.extend(csr.closing_column.clone());
-                    true
-                } else if let Some(lookup) = ext.node.as_any().downcast_ref::<NodeLookupNode>() {
-                    used.insert(lookup.key_column().to_string());
-                    true
-                } else if let Some(exists) = ext.node.as_any().downcast_ref::<PathExistsNode>() {
-                    used.extend(exists.endpoints().map(str::to_string));
-                    true
-                } else {
-                    false
-                }
-            }
-            LogicalPlan::Projection(_)
-            | LogicalPlan::Filter(_)
-            | LogicalPlan::Aggregate(_)
-            | LogicalPlan::Sort(_)
-            | LogicalPlan::Limit(_)
-            | LogicalPlan::Join(_)
-            | LogicalPlan::TableScan(_)
-            | LogicalPlan::SubqueryAlias(_)
-            | LogicalPlan::Repartition(_)
-            | LogicalPlan::Window(_)
-            | LogicalPlan::EmptyRelation(_)
-            | LogicalPlan::Values(_) => true,
-            _ => false,
-        };
-        if !explicit {
-            for input in node.inputs() {
-                used.extend(input.schema().fields().iter().map(|f| f.name().clone()));
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(used)
 }
 
 fn plan_error(message: String) -> GraphError {
@@ -4480,6 +4328,7 @@ mod tests {
         let out = materialize(
             &input,
             chunk,
+            (Some(0), true),
             None,
             None,
             None,
@@ -4771,7 +4620,7 @@ mod tests {
                         let neighbor = chunk.neighbor_values[i];
                         (
                             chunk.rows[i],
-                            chunk.key_values[i],
+                            expansion.keys.value(chunk.rows[i] as usize),
                             neighbor,
                             chunk.edge_rows[i],
                         )
@@ -4971,7 +4820,6 @@ mod tests {
                     let neighbors = vec![30, 10, 20, 30, 40, 10];
                     let expanded = ExpandedRows {
                         rows: vec![0; 6],
-                        key_values: vec![999; 6],
                         target_positions: neighbors
                             .iter()
                             .map(|&n| source.position(n).unwrap())
@@ -4982,6 +4830,7 @@ mod tests {
                     let out = materialize(
                         &input,
                         expanded,
+                        (Some(0), true),
                         Some(&target),
                         None,
                         None,
@@ -5098,6 +4947,7 @@ mod tests {
         let out = materialize(
             &input,
             chunk,
+            (Some(0), true),
             None,
             None,
             Some(&edge),
@@ -5122,6 +4972,7 @@ mod tests {
         let out = materialize(
             &input,
             chunk,
+            (Some(0), true),
             None,
             None,
             Some(&edge),
