@@ -54,11 +54,7 @@ impl DataFusionPlanner {
         for input in inputs {
             let mut analysis = ctx.analysis.clone();
             Self::collect_labels(input, &mut analysis.var_to_label);
-            let mut branch = PlanningContext::new(&analysis);
-            branch.requested_types = ctx.requested_types;
-            branch.relationship_instance_idx = ctx.relationship_instance_idx.clone();
-            branch.path_sources = ctx.path_sources.clone();
-            branch.comprehension_elements = ctx.comprehension_elements.clone();
+            let mut branch = ctx.with_analysis(&analysis);
             plans.push(self.build_operator(&mut branch, input)?);
             // Branches consume distinct relationship instances, in analysis order.
             ctx.relationship_instance_idx = branch.relationship_instance_idx;
@@ -67,8 +63,12 @@ impl DataFusionPlanner {
         for plan in &plans {
             for field in plan.schema().fields() {
                 if let Some(existing) = columns.iter_mut().find(|f| f.name() == field.name()) {
-                    *existing = crate::path_value::merge_branch_field(existing, field)
-                        .map_err(|e| self.plan_error("Failed to align UNION branch", e))?;
+                    match crate::path_value::merge_branch_field(existing, field) {
+                        Ok(merged) => *existing = merged,
+                        // Branches that never run keep the first branch's type.
+                        Err(_) if ctx.unmatchable => {}
+                        Err(e) => return Err(self.plan_error("Failed to align UNION branch", e)),
+                    }
                 } else {
                     columns.push(field.clone());
                 }
@@ -127,11 +127,7 @@ impl DataFusionPlanner {
         for input in [left, right] {
             let mut analysis = ctx.analysis.clone();
             Self::collect_labels(input, &mut analysis.var_to_label);
-            let mut branch = PlanningContext::new(&analysis);
-            branch.requested_types = ctx.requested_types;
-            branch.relationship_instance_idx = ctx.relationship_instance_idx.clone();
-            branch.path_sources = ctx.path_sources.clone();
-            branch.comprehension_elements = ctx.comprehension_elements.clone();
+            let mut branch = ctx.with_analysis(&analysis);
             let plan = self.build_operator(&mut branch, input)?;
             plans.push(self.drop_relationship_types(plan)?);
             ctx.relationship_instance_idx = branch.relationship_instance_idx;

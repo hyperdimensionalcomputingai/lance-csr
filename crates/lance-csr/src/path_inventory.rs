@@ -77,6 +77,21 @@ pub(crate) fn property_fields<'a>(schemas: impl IntoIterator<Item = &'a Fields>)
         .collect())
 }
 
+/// [`property_fields`] for a path that never runs: each property keeps its type in the
+/// first of `schemas` that has it.
+pub(crate) fn first_property_fields<'a>(schemas: impl IntoIterator<Item = &'a Fields>) -> Fields {
+    let mut fields = BTreeMap::<String, DataType>::new();
+    for field in schemas.into_iter().flatten() {
+        fields
+            .entry(field.name().to_lowercase())
+            .or_insert_with(|| field.data_type().clone());
+    }
+    fields
+        .into_iter()
+        .map(|(name, t)| Field::new(name, t, true))
+        .collect()
+}
+
 pub(crate) fn id_column(batch: &RecordBatch, name: &str) -> Result<Int64Array> {
     let schema = batch.schema();
     let Some((i, field)) = schema

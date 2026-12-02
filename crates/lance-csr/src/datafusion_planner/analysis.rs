@@ -43,6 +43,8 @@ pub struct PlanningContext<'a> {
     pub(crate) relationship_instance_idx: HashMap<String, usize>,
     /// Element rows of the list comprehensions being built, innermost last.
     pub(crate) comprehension_elements: Vec<datafusion::logical_expr::LogicalPlan>,
+    /// Building the input of an [`LogicalOperator::Empty`], for its columns only.
+    pub(crate) unmatchable: bool,
 }
 
 impl<'a> PlanningContext<'a> {
@@ -53,6 +55,22 @@ impl<'a> PlanningContext<'a> {
             path_sources: Default::default(),
             relationship_instance_idx: HashMap::new(),
             comprehension_elements: Vec::new(),
+            unmatchable: false,
+        }
+    }
+
+    /// Plan a branch with its local labels and the enclosing query's context.
+    pub(crate) fn with_analysis<'b>(&self, analysis: &'b QueryAnalysis) -> PlanningContext<'b>
+    where
+        'a: 'b,
+    {
+        PlanningContext {
+            analysis,
+            requested_types: self.requested_types,
+            path_sources: self.path_sources.clone(),
+            relationship_instance_idx: self.relationship_instance_idx.clone(),
+            comprehension_elements: self.comprehension_elements.clone(),
+            unmatchable: self.unmatchable,
         }
     }
 
@@ -291,6 +309,7 @@ fn analyze_operator(
                 .extend(relationship_types.iter().cloned());
         }
         LogicalOperator::Filter { input, .. }
+        | LogicalOperator::Empty { input, .. }
         | LogicalOperator::Project { input, .. }
         | LogicalOperator::Sort { input, .. }
         | LogicalOperator::Limit { input, .. }

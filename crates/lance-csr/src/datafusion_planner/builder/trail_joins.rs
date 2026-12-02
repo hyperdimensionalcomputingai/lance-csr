@@ -80,16 +80,6 @@ impl DataFusionPlanner {
                 _ => return Ok(None),
             };
             if sequences.is_empty() {
-                if single
-                    && segment.types.len() > 1
-                    && segment.range[0] > 0
-                    && *segment.direction != RelationshipDirection::Undirected
-                {
-                    return Err(GraphError::PlanError {
-                        message: "no sequence of relationship types in the variable-length pattern chains its endpoint labels".into(),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    });
-                }
                 return self.trail_no_match(input, start, segments).map(Some);
             }
             branches *= sequences.len();

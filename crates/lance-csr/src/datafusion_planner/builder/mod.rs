@@ -50,6 +50,23 @@ impl DataFusionPlanner {
             LogicalOperator::Filter { input, predicate } => {
                 self.build_filter(ctx, input, predicate)
             }
+            LogicalOperator::Empty {
+                input,
+                bound_labels,
+            } => {
+                let mut analysis = ctx.analysis.clone();
+                analysis.var_to_label.extend(bound_labels.clone());
+                let mut branch = ctx.with_analysis(&analysis);
+                branch.unmatchable = true;
+                let plan = self.build_operator(&mut branch, input)?;
+                ctx.relationship_instance_idx = branch.relationship_instance_idx;
+                Ok(LogicalPlan::EmptyRelation(
+                    datafusion::logical_expr::EmptyRelation {
+                        produce_one_row: false,
+                        schema: plan.schema().clone(),
+                    },
+                ))
+            }
             LogicalOperator::Project { input, projections } => {
                 self.build_project(ctx, input, projections)
             }

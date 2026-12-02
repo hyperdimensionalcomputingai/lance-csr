@@ -300,6 +300,21 @@ impl DataFusionPlanner {
                 edge_labels.push(mapping.relationship_type.clone());
             }
         }
+        // A boundary label no type connects is still a node: it matches zero hops and no edge.
+        for node in
+            std::iter::once(&path.start_node).chain(path.segments.iter().map(|s| &s.end_node))
+        {
+            let label = node
+                .variable
+                .as_ref()
+                .and_then(|variable| ctx.analysis.var_to_label.get(variable))
+                .or_else(|| node.labels.first());
+            if let Some(label) = label {
+                if !node_labels.iter().any(|l| l.eq_ignore_ascii_case(label)) {
+                    node_labels.push(label.clone());
+                }
+            }
+        }
         let mut plans = vec![input];
         let mut nodes = Vec::new();
         for label in &node_labels {
@@ -316,7 +331,8 @@ impl DataFusionPlanner {
                 .iter()
                 .find(|f| f.name().eq_ignore_ascii_case(&mapping.id_field))
                 .ok_or_else(|| error(format!("missing node ID {}", mapping.id_field)))?;
-            if !crate::csr_expand::is_supported_id_type(field.data_type()) {
+            // A path that cannot match is planned for its columns: no ID is ever compared.
+            if !ctx.unmatchable && !crate::csr_expand::is_supported_id_type(field.data_type()) {
                 return Err(error(format!(
                     "path node ID '{}' has unsupported type {}",
                     field.name(),
@@ -348,7 +364,7 @@ impl DataFusionPlanner {
                     .iter()
                     .find(|f| f.name().eq_ignore_ascii_case(id))
                     .ok_or_else(|| error(format!("missing relationship ID {id}")))?;
-                if !crate::csr_expand::is_supported_id_type(field.data_type()) {
+                if !ctx.unmatchable && !crate::csr_expand::is_supported_id_type(field.data_type()) {
                     return Err(error(format!(
                         "path relationship ID '{id}' has unsupported type {}",
                         field.data_type()
@@ -492,6 +508,7 @@ impl DataFusionPlanner {
                         .map(|segment| &segment.relationship.properties),
                 ),
             relationship_condition.map(crate::datafusion_planner::expression::to_df_boolean_expr),
+            ctx.unmatchable,
         )
         .map_err(|e| self.plan_error("Failed to plan path value", e))?;
         Ok(LogicalPlan::Extension(Extension {
