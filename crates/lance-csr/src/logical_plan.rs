@@ -2064,12 +2064,15 @@ impl<'a> LogicalPlanner<'a> {
             }
         }
         self.mixed_labels = outer;
-        // A variable with different labels per branch gets a combined name that matches no
-        // node mapping, so a later clause expanding from it fails instead of guessing.
-        let schema_only = self.unmatchable
-            || inputs
-                .iter()
-                .all(|input| matches!(input, LogicalOperator::Empty { .. }));
+        fn empty_branch(input: &LogicalOperator) -> bool {
+            match input {
+                LogicalOperator::Empty { .. } => true,
+                LogicalOperator::Union { inputs } => inputs.iter().all(empty_branch),
+                _ => false,
+            }
+        }
+        let schema_only = self.unmatchable || inputs.iter().all(empty_branch);
+        // A combined name matches no node mapping, so later traversals cannot guess a table.
         self.variables = labels
             .into_iter()
             .map(|(var, labels)| (var, self.combined_label(labels, schema_only)))

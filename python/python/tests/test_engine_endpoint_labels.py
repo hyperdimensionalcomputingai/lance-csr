@@ -141,6 +141,26 @@ def test_optional_impossible_cycle_keeps_the_outer_row(engine):
     assert result.to_pylist() == [{"city": "Paris", "b.id": None}]
 
 
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_nested_empty_alternatives_can_project_the_middle_node(use_csr):
+    config = GraphConfig.builder()
+    tables = {}
+    for label in ["P", "C", "D"]:
+        config = config.node_table(label, "id")
+        tables[label] = pa.table({"id": [1]})
+    for kind, source, target in [("F", "P", "C"), ("G", "C", "P"), ("H", "C", "D")]:
+        config = config.rel_table(kind, source, target, "src", "dst")
+        tables[kind] = pa.table({"src": [1], "dst": [1]})
+    engine = CypherEngine(config.build(), tables, use_csr=use_csr)
+    # The P↔C cycle takes two hops. There is no three-hop cycle, and D has no exit.
+    hop = "-[:F|G|H*1..1]->"
+    empty = engine.execute(f"MATCH (a){hop}(b){hop}(c){hop}(a) RETURN b")
+    assert empty.schema.field("b.id").type == pa.int64()
+    assert empty.to_pylist() == []
+    live = engine.execute(f"MATCH (a){hop}(b){hop}(a) RETURN b.id AS id")
+    assert live.to_pylist() == [{"id": 1}, {"id": 1}]
+
+
 @pytest.mark.parametrize("distinct", [True, False], ids=["distinct", "union"])
 def test_deduplication_cannot_merge_nodes_from_different_tables(engine, distinct):
     match = "MATCH (a)-[:WORKS_AT|BASED_IN]->(b)"
