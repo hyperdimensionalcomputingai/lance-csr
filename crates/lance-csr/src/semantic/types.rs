@@ -59,7 +59,9 @@ impl SemanticAnalyzer {
                     .map(|label| {
                         let source = match kind {
                             VariableType::Node => catalog.node_source(label),
-                            VariableType::Relationship => catalog.relationship_source(label),
+                            VariableType::Relationship => {
+                                catalog.relationship_source(self.config.table_for_type(label))
+                            }
                             _ => None,
                         }?;
                         source

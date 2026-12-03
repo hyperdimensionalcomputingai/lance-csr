@@ -18,6 +18,12 @@ new scalar `$parameters` skips parsing and graph planning, and only binds the ne
 values while planning; when a template can't be built, the query is planned in full as before. `checkout_latest()` starts the
 new snapshot with an empty cache.
 
+## Relationship dataset lookup
+
+The relationship mapping supplies two names. Cypher resolves a pattern and evaluates
+`type(r)` using the relationship type. Dataset scans, namespace opens and the stored
+CSR use `RelationshipMapping::table_name()`, which defaults to the type name.
+
 ## Cooperative deadlines
 
 DataFusion has no query deadline, and a nested-loop join over a Cartesian product can run for a long time without

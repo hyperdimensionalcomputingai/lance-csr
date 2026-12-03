@@ -1256,6 +1256,7 @@ mod tests {
         // Without endpoint labels, which only a hand-built mapping can leave out.
         b.with_relationship_mapping(RelationshipMapping {
             relationship_type: "knows".into(),
+            table: None,
             source_id_field: "src".into(),
             target_id_field: "dst".into(),
             type_field: None,

@@ -50,7 +50,7 @@ pub fn build_graph_config(spec: GraphConfigSpec) -> napi::Result<GraphConfigInfo
             .collect(),
         relationship_types: config
             .iter_relationship_mappings()
-            .map(|(name, _)| name.clone())
+            .map(|(_, mapping)| mapping.relationship_type.to_lowercase())
             .collect(),
     })
 }

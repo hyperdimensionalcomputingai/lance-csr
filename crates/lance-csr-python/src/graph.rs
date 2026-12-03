@@ -227,7 +227,7 @@ impl GraphConfig {
         // Extract from the config's relationship mappings
         self.inner
             .iter_relationship_mappings()
-            .map(|(name, _)| name.clone())
+            .map(|(_, mapping)| mapping.relationship_type.to_lowercase())
             .collect()
     }
 

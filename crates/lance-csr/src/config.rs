@@ -9,8 +9,9 @@ use std::collections::HashMap;
 
 /// Configuration for mapping Lance datasets to property graphs
 ///
-/// Node labels and relationship types are case-insensitive: the mappings are keyed by their
-/// lowercase form. Build a config with [`GraphConfigBuilder`], which normalizes keys, and read
+/// Node labels and relationship types are case-insensitive. Node mappings are keyed by lowercase
+/// label, relationship mappings by lowercase dataset name ([`RelationshipMapping::table_name`]).
+/// Build a config with [`GraphConfigBuilder`], which normalizes keys, and read
 /// it through the lookup and iterator accessors. Deserialization goes through the builder too,
 /// so a deserialized config is validated like a built one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,8 +20,12 @@ pub struct GraphConfig {
     /// Node labels (lowercase) to their field configurations
     node_mappings: HashMap<String, NodeMapping>,
 
-    /// Relationship types (lowercase) to their field configurations
+    /// Relationship dataset names (lowercase) to their field configurations
     relationship_mappings: HashMap<String, RelationshipMapping>,
+
+    /// Type to dataset key. Only built when a mapping names a separate table.
+    #[serde(skip)]
+    relationship_tables: HashMap<String, String>,
 
     /// Default node ID field if not specified in mappings
     pub default_node_id_field: String,
@@ -47,6 +52,9 @@ pub struct NodeMapping {
 pub struct RelationshipMapping {
     /// The relationship type (e.g., "KNOWS", "PURCHASED")
     pub relationship_type: String,
+    /// Dataset holding the edges; `None` means the one named like the type
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
     /// Field containing the source node ID
     pub source_id_field: String,
     /// Field containing the target node ID
@@ -72,6 +80,7 @@ impl Default for GraphConfig {
         Self {
             node_mappings: HashMap::new(),
             relationship_mappings: HashMap::new(),
+            relationship_tables: HashMap::new(),
             default_node_id_field: "id".to_string(),
             default_relationship_type_field: "type".to_string(),
         }
@@ -97,7 +106,46 @@ impl GraphConfig {
     /// Looks up the relationship mapping using case-insensitive comparison.
     /// For example, "FOLLOWS", "follows", and "Follows" all refer to the same type.
     pub fn get_relationship_mapping(&self, rel_type: &str) -> Option<&RelationshipMapping> {
-        self.relationship_mappings.get(&rel_type.to_lowercase())
+        let rel_type = rel_type.to_lowercase();
+        let table = if self.relationship_tables.is_empty() {
+            &rel_type
+        } else {
+            self.relationship_tables.get(&rel_type)?
+        };
+        self.relationship_mappings.get(table)
+    }
+
+    /// Resolve a query type for a catalog lookup without allocating on the default path.
+    pub(crate) fn table_for_type<'a>(&'a self, rel_type: &'a str) -> &'a str {
+        if self.relationship_tables.is_empty() {
+            return rel_type;
+        }
+        self.get_relationship_mapping(rel_type)
+            .and_then(|m| m.table.as_deref())
+            .unwrap_or(rel_type)
+    }
+
+    /// Look up a mapping by physical dataset, including when it has a different type.
+    pub(crate) fn relationship_mapping_of_table(
+        &self,
+        table: &str,
+    ) -> Option<&RelationshipMapping> {
+        self.relationship_mappings.get(&table.to_lowercase())
+    }
+
+    /// An explicitly named Lance dataset is one SQL identifier, even when it contains a dot.
+    /// Other sources keep their existing DataFusion table-reference semantics.
+    pub(crate) fn dataset_reference(&self, normalized: &str) -> datafusion::common::TableReference {
+        if !self.relationship_tables.is_empty()
+            && self
+                .relationship_mappings
+                .get(normalized)
+                .is_some_and(|m| m.table.is_some())
+        {
+            datafusion::common::TableReference::bare(normalized)
+        } else {
+            normalized.into()
+        }
     }
 
     /// Iterate over normalized node labels and their mappings without allowing mutation.
@@ -105,7 +153,8 @@ impl GraphConfig {
         self.node_mappings.iter()
     }
 
-    /// Iterate over normalized relationship types and their mappings without allowing mutation.
+    /// Iterate over normalized relationship dataset names and their mappings without allowing
+    /// mutation. The type is the mapping's `relationship_type`.
     pub fn iter_relationship_mappings(
         &self,
     ) -> impl ExactSizeIterator<Item = (&String, &RelationshipMapping)> {
@@ -155,6 +204,18 @@ impl GraphConfig {
                 });
             }
 
+            if let Some(table) = &mapping.table {
+                if table.is_empty() || &table.to_lowercase() != rel_type {
+                    return Err(GraphError::ConfigError {
+                        message: format!(
+                            "Relationship mapping key '{}' does not match its table '{}'",
+                            rel_type, table
+                        ),
+                        location: snafu::Location::new(file!(), line!(), column!()),
+                    });
+                }
+            }
+
             if mapping.source_id_field.is_empty() || mapping.target_id_field.is_empty() {
                 return Err(GraphError::ConfigError {
                     message: format!(
@@ -198,28 +259,28 @@ pub struct GraphConfigBuilder {
     conflict: Option<String>,
 }
 
-/// Insert `mapping` under its lowercase name, which `name` reaches. A second, different
-/// registration of the same name records a conflict instead of replacing the first; an
-/// identical one, ignoring the case of the name, changes nothing.
+/// Insert `mapping` under the lowercase form of `name`. A second, different registration of
+/// the same name records a conflict instead of replacing the first; an identical one, after
+/// `respell` gives its names the first one's spelling, changes nothing.
 fn register<M: Clone + PartialEq + std::fmt::Debug>(
     mappings: &mut HashMap<String, M>,
     conflict: &mut Option<String>,
     kind: &str,
-    mut mapping: M,
-    name: fn(&mut M) -> &mut String,
+    name: String,
+    mapping: M,
+    respell: fn(&mut M, &M),
 ) {
-    let key = name(&mut mapping).to_lowercase();
+    let key = name.to_lowercase();
     let Some(first) = mappings.get(&key) else {
         mappings.insert(key, mapping);
         return;
     };
     let mut same_case = mapping.clone();
-    *name(&mut same_case) = name(&mut first.clone()).clone();
+    respell(&mut same_case, first);
     if same_case != *first {
-        let display = name(&mut mapping).clone();
         conflict.get_or_insert_with(|| {
             format!(
-                "{kind} '{display}' is registered twice with different mappings \
+                "{kind} '{name}' is registered twice with different mappings \
                  (names are case-insensitive): first {first:?}, then {mapping:?}"
             )
         });
@@ -256,6 +317,7 @@ impl GraphConfigBuilder {
     ) -> Self {
         self.with_relationship_mapping(RelationshipMapping {
             relationship_type: rel_type.into(), // Keep original case for display
+            table: None,
             source_id_field: src.into(),
             target_id_field: dst.into(),
             type_field: None,
@@ -273,8 +335,9 @@ impl GraphConfigBuilder {
             &mut self.node_mappings,
             &mut self.conflict,
             "Node label",
+            mapping.label.clone(),
             mapping,
-            |m| &mut m.label,
+            |m, first| m.label.clone_from(&first.label),
         );
         self
     }
@@ -282,12 +345,24 @@ impl GraphConfigBuilder {
     /// Add a relationship mapping with additional configuration. A different mapping for a
     /// type already registered makes [`Self::build`] fail.
     pub fn with_relationship_mapping(mut self, mapping: RelationshipMapping) -> Self {
+        let kind = match mapping.table {
+            Some(_) => "Relationship table",
+            None => "Relationship type",
+        };
         register(
             &mut self.relationship_mappings,
             &mut self.conflict,
-            "Relationship type",
+            kind,
+            mapping.table_name().to_string(),
             mapping,
-            |m| &mut m.relationship_type,
+            |m, first| {
+                let lower = first.relationship_type.to_lowercase();
+                if m.relationship_type.to_lowercase() == lower {
+                    m.relationship_type.clone_from(&first.relationship_type);
+                    // The shared key says both name the same table.
+                    m.table.clone_from(&first.table);
+                }
+            },
         );
         self
     }
@@ -312,9 +387,32 @@ impl GraphConfigBuilder {
                 location: snafu::Location::new(file!(), line!(), column!()),
             });
         }
+        let mut relationship_tables = HashMap::new();
+        if self
+            .relationship_mappings
+            .values()
+            .any(|m| m.table.is_some())
+        {
+            for (table, mapping) in &self.relationship_mappings {
+                let kind = mapping.relationship_type.to_lowercase();
+                if let Some(other) = relationship_tables.insert(kind, table.clone()) {
+                    let mut tables = [other.as_str(), table];
+                    tables.sort_unstable();
+                    return Err(GraphError::ConfigError {
+                        message: format!(
+                            "Relationship type '{}' is registered twice with different mappings \
+                             (names are case-insensitive): tables '{}' and '{}'",
+                            mapping.relationship_type, tables[0], tables[1]
+                        ),
+                        location: snafu::Location::new(file!(), line!(), column!()),
+                    });
+                }
+            }
+        }
         let config = GraphConfig {
             node_mappings: self.node_mappings,
             relationship_mappings: self.relationship_mappings,
+            relationship_tables,
             default_node_id_field: self
                 .default_node_id_field
                 .unwrap_or_else(|| "id".to_string()),
@@ -365,6 +463,7 @@ impl RelationshipMapping {
     pub fn new<S: Into<String>>(rel_type: S, source_field: S, target_field: S) -> Self {
         Self {
             relationship_type: rel_type.into(),
+            table: None,
             source_id_field: source_field.into(),
             target_id_field: target_field.into(),
             type_field: None,
@@ -373,6 +472,11 @@ impl RelationshipMapping {
             source_label: None,
             target_label: None,
         }
+    }
+
+    /// Name of the dataset holding the edges: `table`, or else the relationship type
+    pub fn table_name(&self) -> &str {
+        self.table.as_deref().unwrap_or(&self.relationship_type)
     }
 
     /// Set the node labels this relationship type connects
@@ -404,6 +508,60 @@ impl RelationshipMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relationship_dataset_round_trip_preserves_logical_and_physical_names() {
+        let mut knows = RelationshipMapping::new("KNOWS", "src", "dst");
+        knows.table = Some("Friend_Edges".into());
+        let config = GraphConfig::builder()
+            .with_relationship_mapping(knows)
+            .build()
+            .unwrap();
+        let json = serde_json::to_value(config).unwrap();
+        assert_eq!(
+            json["relationship_mappings"]["friend_edges"]["table"],
+            "Friend_Edges"
+        );
+        let restored: GraphConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            restored
+                .get_relationship_mapping("Knows")
+                .unwrap()
+                .table_name(),
+            "Friend_Edges"
+        );
+        assert!(restored.get_relationship_mapping("friend_edges").is_none());
+    }
+
+    #[test]
+    fn deserialized_aliased_config_rejects_a_repeated_logical_type() {
+        let knows = RelationshipMapping::new("KNOWS", "src", "dst");
+        let mut other = knows.clone();
+        other.table = Some("friend_edges".into());
+        let input = serde_json::json!({
+            "relationship_mappings": {"a": knows, "friend_edges": other}
+        });
+        assert!(serde_json::from_value::<GraphConfig>(input).is_err());
+    }
+
+    #[test]
+    fn two_mappings_cannot_share_a_type_or_a_dataset() {
+        let mapping = |rel_type: &str, table: &str| {
+            let mut mapping = RelationshipMapping::new(rel_type, "src", "dst");
+            mapping.table = Some(table.to_owned());
+            mapping
+        };
+        for second in [
+            mapping("knows", "other_edges"),
+            mapping("WORKS_AT", "Friend_Edges"),
+        ] {
+            assert!(GraphConfig::builder()
+                .with_relationship_mapping(mapping("KNOWS", "friend_edges"))
+                .with_relationship_mapping(second)
+                .build()
+                .is_err());
+        }
+    }
 
     #[test]
     fn test_mapping_iterators_keep_normalized_keys_and_original_labels() {
