@@ -473,9 +473,7 @@ impl GraphConfigBuilder {
                 }
             },
             |m, first| {
-                let different = |a: &Option<String>, b: &Option<String>| {
-                    matches!((a, b), (Some(a), Some(b)) if !a.eq_ignore_case(b))
-                };
+                let different = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if !a.eq_ignore_case(b));
                 if m.relationship_type == first.relationship_type
                     && (different(&m.source_label, &first.source_label)
                         || different(&m.target_label, &first.target_label))
