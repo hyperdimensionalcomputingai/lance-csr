@@ -77,7 +77,9 @@ This mirrors `CREATE REL TABLE KNOWS (FROM Person TO Person)` in Kùzu. Knowing 
 - **resolve alternation**: `-[:LIKES_POST|LIKES_COMMENT]->(m)` reads each branch's target from the right
   table.
 
-`build()` raises `ValueError` if a relationship names an endpoint label that has no `node_table`.
+`build()` raises `ValueError` if a relationship names an endpoint label that has no `node_table`, or if a
+label or relationship type is registered twice with different arguments, which would otherwise leave only
+one of the two in effect. Registering the same table twice with the same arguments is harmless.
 
 !!! info "Names are case-insensitive"
 

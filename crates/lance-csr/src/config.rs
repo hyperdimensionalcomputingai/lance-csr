@@ -30,7 +30,7 @@ pub struct GraphConfig {
 }
 
 /// Configuration for mapping node labels to dataset fields
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeMapping {
     /// The node label (e.g., "Person", "Product")
     pub label: String,
@@ -43,7 +43,7 @@ pub struct NodeMapping {
 }
 
 /// Configuration for mapping relationship types to dataset fields
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationshipMapping {
     /// The relationship type (e.g., "KNOWS", "PURCHASED")
     pub relationship_type: String,
@@ -193,6 +193,37 @@ pub struct GraphConfigBuilder {
     relationship_mappings: HashMap<String, RelationshipMapping>,
     default_node_id_field: Option<String>,
     default_relationship_type_field: Option<String>,
+    /// The first label or type registered twice with different mappings; `build` reports it.
+    #[serde(skip)]
+    conflict: Option<String>,
+}
+
+/// Insert `mapping` under its lowercase name, which `name` reaches. A second, different
+/// registration of the same name records a conflict instead of replacing the first; an
+/// identical one, ignoring the case of the name, changes nothing.
+fn register<M: Clone + PartialEq + std::fmt::Debug>(
+    mappings: &mut HashMap<String, M>,
+    conflict: &mut Option<String>,
+    kind: &str,
+    mut mapping: M,
+    name: fn(&mut M) -> &mut String,
+) {
+    let key = name(&mut mapping).to_lowercase();
+    let Some(first) = mappings.get(&key) else {
+        mappings.insert(key, mapping);
+        return;
+    };
+    let mut same_case = mapping.clone();
+    *name(&mut same_case) = name(&mut first.clone()).clone();
+    if same_case != *first {
+        let display = name(&mut mapping).clone();
+        conflict.get_or_insert_with(|| {
+            format!(
+                "{kind} '{display}' is registered twice with different mappings \
+                 (names are case-insensitive): first {first:?}, then {mapping:?}"
+            )
+        });
+    }
 }
 
 impl GraphConfigBuilder {
@@ -204,63 +235,60 @@ impl GraphConfigBuilder {
     /// A node table: the nodes labelled `label`, one per row of the dataset of the same
     /// name, identified by its `primary_key` column.
     ///
-    /// Labels are case-insensitive: adding "Person" and then "person" keeps the second.
-    pub fn node_table<S: Into<String>>(mut self, label: S, primary_key: S) -> Self {
-        let label_str = label.into();
-        let normalized_key = label_str.to_lowercase();
-        self.node_mappings.insert(
-            normalized_key,
-            NodeMapping {
-                label: label_str, // Keep original case for display
-                id_field: primary_key.into(),
-                property_fields: Vec::new(),
-                filter_conditions: None,
-            },
-        );
-        self
+    /// Labels are case-insensitive. Registering a label again with a different mapping
+    /// ("Person" and then "person" with another key, say) makes [`Self::build`] fail.
+    pub fn node_table<S: Into<String>>(self, label: S, primary_key: S) -> Self {
+        self.with_node_mapping(NodeMapping::new(label, primary_key))
     }
 
     /// A relationship table: edges of type `rel_type` from `from_table` nodes to
     /// `to_table` nodes, one per row of the dataset of the same name, with the source
     /// node's key in column `src` and the target node's key in column `dst`. Both node
-    /// tables must be defined by the time [`Self::build`] runs.
+    /// tables must be defined by the time [`Self::build`] runs. Registering a type again
+    /// with a different mapping makes [`Self::build`] fail.
     pub fn rel_table<S: Into<String>>(
-        mut self,
+        self,
         rel_type: S,
         from_table: S,
         to_table: S,
         src: S,
         dst: S,
     ) -> Self {
-        let type_str = rel_type.into();
-        let normalized_key = type_str.to_lowercase();
-        self.relationship_mappings.insert(
-            normalized_key,
-            RelationshipMapping {
-                relationship_type: type_str, // Keep original case for display
-                source_id_field: src.into(),
-                target_id_field: dst.into(),
-                type_field: None,
-                property_fields: Vec::new(),
-                filter_conditions: None,
-                source_label: Some(from_table.into()),
-                target_label: Some(to_table.into()),
-            },
+        self.with_relationship_mapping(RelationshipMapping {
+            relationship_type: rel_type.into(), // Keep original case for display
+            source_id_field: src.into(),
+            target_id_field: dst.into(),
+            type_field: None,
+            property_fields: Vec::new(),
+            filter_conditions: None,
+            source_label: Some(from_table.into()),
+            target_label: Some(to_table.into()),
+        })
+    }
+
+    /// Add a node mapping with additional configuration. A different mapping for a label
+    /// already registered makes [`Self::build`] fail.
+    pub fn with_node_mapping(mut self, mapping: NodeMapping) -> Self {
+        register(
+            &mut self.node_mappings,
+            &mut self.conflict,
+            "Node label",
+            mapping,
+            |m| &mut m.label,
         );
         self
     }
 
-    /// Add a node mapping with additional configuration
-    pub fn with_node_mapping(mut self, mapping: NodeMapping) -> Self {
-        let normalized_key = mapping.label.to_lowercase();
-        self.node_mappings.insert(normalized_key, mapping);
-        self
-    }
-
-    /// Add a relationship mapping with additional configuration
+    /// Add a relationship mapping with additional configuration. A different mapping for a
+    /// type already registered makes [`Self::build`] fail.
     pub fn with_relationship_mapping(mut self, mapping: RelationshipMapping) -> Self {
-        let normalized_key = mapping.relationship_type.to_lowercase();
-        self.relationship_mappings.insert(normalized_key, mapping);
+        register(
+            &mut self.relationship_mappings,
+            &mut self.conflict,
+            "Relationship type",
+            mapping,
+            |m| &mut m.relationship_type,
+        );
         self
     }
 
@@ -278,6 +306,12 @@ impl GraphConfigBuilder {
 
     /// Build the GraphConfig
     pub fn build(self) -> Result<GraphConfig> {
+        if let Some(message) = self.conflict {
+            return Err(GraphError::ConfigError {
+                message,
+                location: snafu::Location::new(file!(), line!(), column!()),
+            });
+        }
         let config = GraphConfig {
             node_mappings: self.node_mappings,
             relationship_mappings: self.relationship_mappings,
@@ -539,16 +573,40 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_label_different_case_should_overwrite() {
-        let builder = GraphConfig::builder()
+    fn duplicate_registrations_must_match() {
+        // A label registered again with another key, in any case, fails.
+        let err = GraphConfig::builder()
             .node_table("Person", "id")
-            .node_table("person", "id2"); // Should overwrite first entry
+            .node_table("person", "badge")
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'person'"), "{err}");
+        assert!(err.contains("\"id\"") && err.contains("\"badge\""), "{err}");
 
-        // Should have only 1 entry (second overwrites first due to lowercase key normalization)
-        assert_eq!(builder.node_mappings.len(), 1);
+        // A type registered again with other endpoints fails.
+        let err = GraphConfig::builder()
+            .node_table("Entity", "k")
+            .node_table("Conflict", "k")
+            .node_table("Document", "k")
+            .rel_table("CITED_IN", "Entity", "Document", "src", "dst")
+            .rel_table("CITED_IN", "Conflict", "Document", "src", "dst")
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'CITED_IN'"), "{err}");
+        assert!(err.contains("Entity") && err.contains("Conflict"), "{err}");
 
-        // The second one should have won (id2)
-        let mapping = builder.node_mappings.get("person").unwrap();
-        assert_eq!(mapping.id_field, "id2");
+        // The same mapping twice, even in another case, is kept once.
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("PERSON", "id")
+            .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .rel_table("knows", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        assert_eq!(config.iter_node_mappings().len(), 1);
+        assert_eq!(config.get_node_mapping("person").unwrap().label, "Person");
+        assert_eq!(config.iter_relationship_mappings().len(), 1);
     }
 }
