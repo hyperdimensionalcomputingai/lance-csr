@@ -20,7 +20,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, RecordBatchIterator, String
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_csr::query::with_execution_deadline;
-use lance_csr::{CypherEngine, CypherQuery, EngineSource, GraphConfig, RelationshipMapping};
+use lance_csr::{CypherEngine, CypherQuery, EngineSource, GraphConfig};
 use tokio::time::{timeout_at, Instant};
 
 fn knows(src: Vec<i64>, dst: Vec<i64>) -> lance_csr::Result<RecordBatch> {
@@ -76,12 +76,16 @@ async fn main() -> lance_csr::Result<()> {
     .await?;
 
     // --8<-- [start:engine]
-    let mut mapping =
-        RelationshipMapping::new("KNOWS", "src_id", "dst_id").with_endpoints("Person", "Person");
-    mapping.table = Some("friend_edges".to_string());
     let config = GraphConfig::builder()
         .node_table("Person", "id")
-        .with_relationship_mapping(mapping)
+        .rel_table_with_table(
+            "KNOWS",
+            "Person",
+            "Person",
+            "src_id",
+            "dst_id",
+            Some("friend_edges".to_string()),
+        )
         .build()?;
     // Each dataset is pinned to the version opened here until `engine.checkout_latest()`.
     let sources = HashMap::from([
@@ -182,7 +186,67 @@ async fn main() -> lance_csr::Result<()> {
     // +--------+
     // --8<-- [end:quickstart]
 
+    several_pairs().await?;
     getting_started().await
+}
+
+/// One relationship type that connects two pairs of node tables.
+async fn several_pairs() -> lance_csr::Result<()> {
+    // --8<-- [start:several_pairs]
+    let table = |name: &str| Some(name.to_string());
+    let config = GraphConfig::builder()
+        .node_table("Person", "id")
+        .node_table("Company", "id")
+        .node_table("City", "id")
+        .rel_table_with_table(
+            "LOCATED_IN",
+            "Person",
+            "City",
+            "src",
+            "dst",
+            table("person_located_in"),
+        )
+        .rel_table_with_table(
+            "LOCATED_IN",
+            "Company",
+            "City",
+            "src",
+            "dst",
+            table("company_located_in"),
+        )
+        .build()?;
+
+    let one = || Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+    let node = |name: &str| {
+        let names = Arc::new(StringArray::from(vec![name])) as ArrayRef;
+        RecordBatch::try_from_iter([("id", one()), ("name", names)]).map(EngineSource::Arrow)
+    };
+    let edge =
+        || RecordBatch::try_from_iter([("src", one()), ("dst", one())]).map(EngineSource::Arrow);
+    let sources = HashMap::from([
+        ("Person".to_string(), node("Alice")?),
+        ("Company".to_string(), node("Acme")?),
+        ("City".to_string(), node("Paris")?),
+        ("person_located_in".to_string(), edge()?),
+        ("company_located_in".to_string(), edge()?),
+    ]);
+    let engine = CypherEngine::new(config, sources, true).await?;
+    let result = engine
+        .execute(
+            "MATCH (x)-[r:LOCATED_IN]->(:City {name: 'Paris'})
+             RETURN x.name AS name, type(r) AS type ORDER BY name",
+            HashMap::new(),
+        )
+        .await?;
+    print_batches(&[result])?;
+    // +-------+------------+
+    // | name  | type       |
+    // +-------+------------+
+    // | Acme  | LOCATED_IN |
+    // | Alice | LOCATED_IN |
+    // +-------+------------+
+    // --8<-- [end:several_pairs]
+    Ok(())
 }
 
 /// The Rust tabs of the getting started guide, one section per Python snippet.

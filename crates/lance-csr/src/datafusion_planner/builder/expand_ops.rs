@@ -4,8 +4,8 @@
 //! Graph traversal operations: Expand and Variable-Length Expand
 
 use crate::ast::RelationshipDirection;
-use crate::case_insensitive::qualify_column;
-use crate::datafusion_planner::analysis::PlanningContext;
+use crate::case_insensitive::{qualify_column, EqIgnoreCase};
+use crate::datafusion_planner::analysis::{bound_relationship_types, PlanningContext};
 use crate::datafusion_planner::join_ops::{SourceJoinParams, TargetJoinParams};
 use crate::datafusion_planner::DataFusionPlanner;
 use crate::error::Result;
@@ -19,8 +19,8 @@ struct BoundRelationship<'a> {
     variable: &'a str,
     rel_map: &'a crate::config::RelationshipMapping,
     rel_schema: arrow_schema::SchemaRef,
-    /// Whether this hop's type matches the bound one; a mismatch matches nothing.
-    same_type: bool,
+    /// When this hop's type matches the bound one. `None`: never, so it matches nothing.
+    same_type: Option<Expr>,
 }
 
 impl DataFusionPlanner {
@@ -42,6 +42,7 @@ impl DataFusionPlanner {
         let left_plan = self.build_operator(ctx, input)?;
         let plan = self.expand_plan(
             ctx,
+            input,
             left_plan,
             source_variable,
             target_variable,
@@ -114,13 +115,13 @@ impl DataFusionPlanner {
             .map_err(|e| self.plan_error("Failed to add relationship type", e))
     }
 
-    /// One relationship hop on top of `left_plan`: a CSR expansion when one applies,
-    /// otherwise relationship scan + joins. Shared by single hops and by every hop of
-    /// a variable-length path.
+    /// One relationship hop on top of `left_plan`, the plan of `input`: a CSR expansion when
+    /// one applies, otherwise relationship scan + joins. Shared by matched and optional hops.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn expand_plan(
         &self,
         ctx: &mut PlanningContext,
+        input: &LogicalOperator,
         left_plan: LogicalPlan,
         source_variable: &str,
         target_variable: &str,
@@ -154,23 +155,37 @@ impl DataFusionPlanner {
         };
 
         if let Some(var) = relationship_variable {
-            let bound_source = qualify_column(var, &rel_map.source_id_field);
-            if left_plan
-                .schema()
-                .field_with_unqualified_name(&bound_source)
-                .is_ok()
-            {
-                let bound_type = ctx
-                    .analysis
-                    .relationship_instances
-                    .iter()
-                    .find(|r| r.alias == var)
-                    .map(|r| &r.rel_type);
+            let schema = left_plan.schema();
+            let has =
+                |field: &str| schema.has_column_with_unqualified_name(&qualify_column(var, field));
+            // A bound variable has columns, so only its reuse has to look for its types.
+            let prefix = qualify_column(var, "");
+            let has_columns = schema
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with(&prefix));
+            let bound_types = if has_columns {
+                bound_relationship_types(input, var)
+            } else {
+                Vec::new()
+            };
+            // Each type can have its own endpoint column names.
+            let is_bound = bound_types
+                .iter()
+                .chain(std::iter::once(rel_type))
+                .filter_map(|kind| self.config.get_relationship_mapping(kind))
+                .any(|mapping| has(&mapping.source_id_field));
+            if is_bound {
+                let same_type = if has(&rel_map.source_id_field) && has(&rel_map.target_id_field) {
+                    self.same_bound_type(schema, var, &bound_types, rel_type, rel_map)?
+                } else {
+                    None
+                };
                 let bound = BoundRelationship {
                     variable: var,
                     rel_map,
                     rel_schema: rel_source.schema(),
-                    same_type: bound_type.is_some_and(|t| t.eq_ignore_ascii_case(rel_type)),
+                    same_type,
                 };
                 return self.join_bound_relationship(
                     ctx,
@@ -276,6 +291,44 @@ impl DataFusionPlanner {
         self.join_relationship_to_target(builder, cat, &target_params)
     }
 
+    /// The condition that a bound relationship is of `rel_type`; `None` when it never is.
+    /// Alternatives bind one variable to several types, so then each row carries its own:
+    /// the table for pairs of one type (see `with_tables`), else the type column.
+    fn same_bound_type(
+        &self,
+        schema: &datafusion::common::DFSchema,
+        variable: &str,
+        bound_types: &[String],
+        rel_type: &str,
+        rel_map: &crate::config::RelationshipMapping,
+    ) -> Result<Option<Expr>> {
+        use crate::path_value::{edge_table_column, relationship_type_column};
+        use datafusion::common::Column;
+        if !bound_types.is_empty() && !bound_types.iter().any(|kind| kind.eq_ignore_case(rel_type))
+        {
+            return Ok(None);
+        }
+        if bound_types.len() < 2 {
+            return Ok(Some(lit(true)));
+        }
+        let table = edge_table_column(variable);
+        let kind = relationship_type_column(variable);
+        let (column, value) = if schema.has_column_with_unqualified_name(&table) {
+            (table, rel_type.to_lowercase())
+        } else if schema.has_column_with_unqualified_name(&kind) {
+            (kind, rel_map.relationship_type.clone())
+        } else {
+            return Err(crate::error::GraphError::UnsupportedFeature {
+                feature: format!(
+                    "reusing relationship variable '{variable}', which several relationship \
+                     types or node table pairs can bind, in this position"
+                ),
+                location: snafu::Location::new(file!(), line!(), column!()),
+            });
+        };
+        Ok(Some(col(Column::new_unqualified(column)).eq(lit(value))))
+    }
+
     /// A hop over a relationship variable the input already binds: the same edge again, so
     /// its endpoint columns must equal the two nodes' ids, and no relationship is scanned.
     // shortcut: an undirected binding holds its edge as walked, so a later directed reuse
@@ -314,21 +367,30 @@ impl DataFusionPlanner {
         let target_key = qualify_column(target_variable, &target_map.id_field);
         let target = col(&target_key);
         let ends = |from: Expr, to: Expr| source.clone().eq(from).and(target.clone().eq(to));
-        let (src, dst) = (
-            rel_column(&bound.rel_map.source_id_field),
-            rel_column(&bound.rel_map.target_id_field),
-        );
-        let mut condition = match direction {
-            RelationshipDirection::Outgoing => ends(src, dst),
-            RelationshipDirection::Incoming => ends(dst, src),
-            RelationshipDirection::Undirected => ends(src.clone(), dst.clone()).or(ends(dst, src)),
-        }
-        .and(lit(bound.same_type));
-        for (k, v) in relationship_properties {
-            let value =
-                self.unresolved_value_expr(&crate::ast::ValueExpression::Literal(v.clone()));
-            condition = condition.and(rel_column(k).eq(value));
-        }
+        let condition = match &bound.same_type {
+            // The bound types may not have this type's columns.
+            None => lit(false),
+            Some(same_type) => {
+                let (src, dst) = (
+                    rel_column(&bound.rel_map.source_id_field),
+                    rel_column(&bound.rel_map.target_id_field),
+                );
+                let mut condition = match direction {
+                    RelationshipDirection::Outgoing => ends(src, dst),
+                    RelationshipDirection::Incoming => ends(dst, src),
+                    RelationshipDirection::Undirected => {
+                        ends(src.clone(), dst.clone()).or(ends(dst, src))
+                    }
+                }
+                .and(same_type.clone());
+                for (k, v) in relationship_properties {
+                    let value = self
+                        .unresolved_value_expr(&crate::ast::ValueExpression::Literal(v.clone()));
+                    condition = condition.and(rel_column(k).eq(value));
+                }
+                condition
+            }
+        };
 
         let builder = LogicalPlanBuilder::from(left_plan);
         let target_bound = builder

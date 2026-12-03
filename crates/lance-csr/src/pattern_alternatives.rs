@@ -24,7 +24,9 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    GraphPattern, NodePattern, PathPattern, PathSegment, RelationshipDirection, RelationshipPattern,
+    BooleanExpression, CypherQuery, GraphPattern, NodePattern, OrderByClause, PathPattern,
+    PathSegment, ReadingClause, RelationshipDirection, RelationshipPattern, ValueExpression,
+    WithClause,
 };
 use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
@@ -32,6 +34,346 @@ use crate::error::{GraphError, Result};
 
 /// Branch limit, so a pattern full of alternatives can't explode the plan.
 pub(crate) const MAX_BRANCHES: usize = 64;
+
+/// A copy of `query` in which each relationship type with several pairs of node labels is
+/// the alternation of those pairs, under their planning names. `view` is `config`'s
+/// [`GraphConfig::planning_view`], in which each such name is a type of its own.
+pub(crate) fn split_pairs(
+    query: &CypherQuery,
+    config: &GraphConfig,
+    view: &GraphConfig,
+) -> Result<CypherQuery> {
+    let mut query = query.clone();
+    let mut unknown = None;
+    relationships_in_query(&mut query, &mut |rel| {
+        let mut types: Vec<String> = Vec::with_capacity(rel.types.len());
+        for kind in std::mem::take(&mut rel.types) {
+            let mappings = config.relationship_mappings_for_type(&kind);
+            if mappings.is_empty() && view.get_relationship_mapping(&kind).is_some() {
+                // A planning name is not a type that a query can write.
+                unknown.get_or_insert(kind);
+            } else if mappings.len() < 2 {
+                types.push(kind);
+            } else {
+                for mapping in mappings {
+                    let name = config.relationship_plan_type(mapping);
+                    if !types.iter().any(|t| t == name) {
+                        types.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        rel.types = types;
+    });
+    match unknown {
+        Some(kind) => Err(plan_error(crate::error::unknown_relationship_type_message(
+            &kind,
+        ))),
+        None => Ok(query),
+    }
+}
+
+type VisitRelationship<'a> = &'a mut dyn FnMut(&mut RelationshipPattern);
+
+/// Visit every relationship pattern of `query`, also those inside expressions.
+fn relationships_in_query(query: &mut CypherQuery, f: VisitRelationship) {
+    fn clauses(clauses: &mut [ReadingClause], f: VisitRelationship) {
+        for clause in clauses {
+            match clause {
+                ReadingClause::Match(m) => {
+                    relationships_in_patterns(&mut m.patterns, f);
+                    if let Some(w) = &mut m.where_clause {
+                        relationships_in_boolean(&mut w.expression, f);
+                    }
+                }
+                ReadingClause::Unwind(u) => relationships_in_value(&mut u.expression, f),
+            }
+        }
+    }
+    fn order(order_by: &mut Option<OrderByClause>, f: VisitRelationship) {
+        for item in order_by.iter_mut().flat_map(|o| &mut o.items) {
+            relationships_in_value(&mut item.expression, f);
+        }
+    }
+    fn with(clause: &mut WithClause, f: VisitRelationship) {
+        for item in &mut clause.items {
+            relationships_in_value(&mut item.expression, f);
+        }
+        order(&mut clause.order_by, f);
+        if let Some(w) = &mut clause.where_clause {
+            relationships_in_boolean(&mut w.expression, f);
+        }
+    }
+    clauses(&mut query.reading_clauses, f);
+    clauses(&mut query.post_with_reading_clauses, f);
+    for w in query
+        .where_clause
+        .iter_mut()
+        .chain(&mut query.post_with_where_clause)
+    {
+        relationships_in_boolean(&mut w.expression, f);
+    }
+    if let Some(clause) = &mut query.with_clause {
+        with(clause, f);
+    }
+    for stage in &mut query.further_with_stages {
+        with(&mut stage.with_clause, f);
+        clauses(&mut stage.reading_clauses, f);
+        if let Some(w) = &mut stage.where_clause {
+            relationships_in_boolean(&mut w.expression, f);
+        }
+    }
+    for item in &mut query.return_clause.items {
+        relationships_in_value(&mut item.expression, f);
+    }
+    order(&mut query.order_by, f);
+    for branch in &mut query.union_branches {
+        relationships_in_query(&mut branch.query, f);
+    }
+}
+
+fn relationships_in_patterns(patterns: &mut [GraphPattern], f: VisitRelationship) {
+    for pattern in patterns {
+        if let GraphPattern::Path(path) = pattern {
+            for segment in &mut path.segments {
+                f(&mut segment.relationship);
+            }
+        }
+    }
+}
+
+fn relationships_in_boolean(expr: &mut BooleanExpression, f: VisitRelationship) {
+    use BooleanExpression as B;
+    match expr {
+        B::Comparison { left, right, .. } => {
+            relationships_in_value(left, f);
+            relationships_in_value(right, f);
+        }
+        B::And(a, b) | B::Or(a, b) => {
+            relationships_in_boolean(a, f);
+            relationships_in_boolean(b, f);
+        }
+        B::Not(inner) => relationships_in_boolean(inner, f),
+        B::PatternExists {
+            patterns,
+            where_clause,
+        } => {
+            relationships_in_patterns(patterns, f);
+            if let Some(w) = where_clause {
+                relationships_in_boolean(w, f);
+            }
+        }
+        B::In { expression, list } => {
+            relationships_in_value(expression, f);
+            for item in list {
+                relationships_in_value(item, f);
+            }
+        }
+        B::Member { expression, list } => {
+            relationships_in_value(expression, f);
+            relationships_in_value(list, f);
+        }
+        B::Like { expression, .. }
+        | B::ILike { expression, .. }
+        | B::Contains { expression, .. }
+        | B::StartsWith { expression, .. }
+        | B::EndsWith { expression, .. }
+        | B::IsNull(expression)
+        | B::IsNotNull(expression) => relationships_in_value(expression, f),
+        B::Exists(_) => {}
+    }
+}
+
+fn relationships_in_value(expr: &mut ValueExpression, f: VisitRelationship) {
+    use ValueExpression as V;
+    match expr {
+        V::ScalarFunction { args, .. } | V::AggregateFunction { args, .. } => {
+            for arg in args {
+                relationships_in_value(arg, f);
+            }
+        }
+        V::Arithmetic { left, right, .. }
+        | V::VectorDistance { left, right, .. }
+        | V::VectorSimilarity { left, right, .. } => {
+            relationships_in_value(left, f);
+            relationships_in_value(right, f);
+        }
+        V::Case { whens, otherwise } => {
+            for (condition, then) in whens {
+                relationships_in_boolean(condition, f);
+                relationships_in_value(then, f);
+            }
+            if let Some(e) = otherwise {
+                relationships_in_value(e, f);
+            }
+        }
+        V::Boolean(b) => relationships_in_boolean(b, f),
+        V::Map(entries) => {
+            for (_, value) in entries {
+                relationships_in_value(value, f);
+            }
+        }
+        V::Field { base, .. } => relationships_in_value(base, f),
+        V::PatternComprehension {
+            pattern,
+            filter,
+            map,
+        } => {
+            for segment in &mut pattern.segments {
+                f(&mut segment.relationship);
+            }
+            if let Some(b) = filter {
+                relationships_in_boolean(b, f);
+            }
+            relationships_in_value(map, f);
+        }
+        V::ListComprehension {
+            list, filter, map, ..
+        } => {
+            relationships_in_value(list, f);
+            if let Some(b) = filter {
+                relationships_in_boolean(b, f);
+            }
+            if let Some(m) = map {
+                relationships_in_value(m, f);
+            }
+        }
+        V::Reduce {
+            initial,
+            list,
+            expression,
+            ..
+        } => {
+            relationships_in_value(initial, f);
+            relationships_in_value(list, f);
+            relationships_in_value(expression, f);
+        }
+        V::ListPredicate {
+            list, predicate, ..
+        } => {
+            relationships_in_value(list, f);
+            relationships_in_value(predicate, f);
+        }
+        V::Variable(_)
+        | V::LocalVariable(_)
+        | V::Property(_)
+        | V::Literal(_)
+        | V::Parameter(_)
+        | V::VectorLiteral(_) => {}
+    }
+}
+
+/// Drop the pairs of a type that no walk of a variable-length or shortest-path segment can use, given the
+/// labels of its ends: `(a:Person)-[:KNOWS*1..3]->(b:Person)` needs only the pairs a Person
+/// can get to a Person by. Types written in the query are kept. Expects the output of
+/// [`infer_labels`], which can infer more from what is left when this returns true.
+pub(crate) fn prune_pairs(
+    patterns: &mut [GraphPattern],
+    config: &GraphConfig,
+    bound: &HashMap<String, String>,
+) -> bool {
+    if !config.has_multi_pair_relationships() {
+        return false;
+    }
+    let mut changed = false;
+    for pattern in patterns {
+        let GraphPattern::Path(path) = pattern else {
+            continue;
+        };
+        for i in 0..path.segments.len() {
+            let rel = &path.segments[i].relationship;
+            if (rel.length.is_none() && path.shortest.is_none()) || rel.types.len() < 2 {
+                continue;
+            }
+            let start = match i {
+                0 => &path.start_node,
+                _ => &path.segments[i - 1].end_node,
+            };
+            let end = &path.segments[i].end_node;
+            let Some((starts, ends)) =
+                possible_labels(start, config, bound).zip(possible_labels(end, config, bound))
+            else {
+                continue;
+            };
+            let Some(used) =
+                participating_types(config, rel, hop_bounds(path, rel), &starts, &ends)
+            else {
+                continue;
+            };
+            let kept: Vec<String> = rel
+                .types
+                .iter()
+                .zip(used)
+                .filter(|(kind, used)| *used || !config.is_relationship_branch(kind))
+                .map(|(kind, _)| kind.clone())
+                .collect();
+            if !kept.is_empty() && kept.len() < rel.types.len() {
+                path.segments[i].relationship.types = kept;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// For each type of `rel`, whether a walk within its hop range can use it between the given
+/// labels. `None` when a type has no endpoint labels or planning rejects the range.
+fn participating_types(
+    config: &GraphConfig,
+    rel: &RelationshipPattern,
+    [min, max]: [u32; 2],
+    starts: &[&str],
+    ends: &[&str],
+) -> Option<Vec<bool>> {
+    if min > max || min > crate::MAX_VARIABLE_LENGTH_HOPS {
+        return None;
+    }
+    let mut steps = Vec::new();
+    for (i, kind) in rel.types.iter().enumerate() {
+        let (source, target) = endpoints(config, kind)?;
+        let (source, target) = (source.to_lowercase(), target.to_lowercase());
+        if rel.direction != RelationshipDirection::Incoming {
+            steps.push((source.clone(), target.clone(), i));
+        }
+        if rel.direction != RelationshipDirection::Outgoing {
+            steps.push((target, source, i));
+        }
+    }
+    // A longer walk through a type repeats a label on one side of it, so a shorter one exists.
+    let labels = u32::try_from(config.iter_node_mappings().len()).ok()?;
+    let last = max.min(min.saturating_add(labels.saturating_mul(2).saturating_add(1))) as usize;
+    let lower = |labels: &[&str]| labels.iter().map(|l| l.to_lowercase()).collect::<Vec<_>>();
+    let ends = lower(ends);
+    // Labels from which the walk can still finish, by the number of hops taken.
+    let mut finishing = vec![Vec::<String>::new(); last + 1];
+    for depth in (0..=last).rev() {
+        if depth >= min as usize {
+            finishing[depth].clone_from(&ends);
+        }
+        if depth < last {
+            for (from, to, _) in &steps {
+                if finishing[depth + 1].contains(to) && !finishing[depth].contains(from) {
+                    finishing[depth].push(from.clone());
+                }
+            }
+        }
+    }
+    let mut used = vec![false; rel.types.len()];
+    let mut frontier = lower(starts);
+    for after in &finishing[1..] {
+        let mut next: Vec<String> = Vec::new();
+        for (from, to, i) in &steps {
+            if frontier.contains(from) && after.contains(to) {
+                used[*i] = true;
+                if !next.contains(to) {
+                    next.push(to.clone());
+                }
+            }
+        }
+        frontier = next;
+    }
+    Some(used)
+}
 
 fn zero_hop(rel: &RelationshipPattern) -> bool {
     rel.length
@@ -262,7 +604,7 @@ pub fn infer_labels(
     // An omitted relationship type ranges over the configured graph, not a fictitious Node table.
     let mut types: Vec<_> = config
         .iter_relationship_mappings()
-        .map(|(_, mapping)| mapping.relationship_type.clone())
+        .map(|(_, mapping)| config.relationship_plan_type(mapping).to_owned())
         .collect();
     types.sort();
     for pattern in &mut patterns {
@@ -1236,9 +1578,114 @@ fn unsupported(feature: &str) -> GraphError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::ReadingClause;
     use crate::config::RelationshipMapping;
     use crate::parser::parse_cypher_query;
+
+    fn several_pairs() -> GraphConfig {
+        let mut b = GraphConfig::builder();
+        for label in ["Person", "Company", "City"] {
+            b = b.node_table(label, "id");
+        }
+        for (kind, from, to, table) in [
+            ("IN", "Person", "City", "a_in"),
+            ("IN", "Company", "City", "b_in"),
+            ("IN", "City", "City", "c_in"),
+            ("KNOWS", "Person", "Person", "knows"),
+        ] {
+            b = b.rel_table_with_table(kind, from, to, "src", "dst", Some(table.into()));
+        }
+        b.build().unwrap()
+    }
+
+    #[test]
+    fn several_pair_types_are_split_everywhere_in_a_copy() {
+        let config = several_pairs();
+        let view = config.planning_view().unwrap();
+        let query = parse_cypher_query(
+            "MATCH (x)-[:IN]->(c:City) WHERE EXISTS { (x)-[:in]->(:City) } \
+             WITH x, c WHERE (x)-[:IN]->(c) \
+             RETURN [(c)<-[:IN|KNOWS]-(y) | y.id] AS ids",
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        let mut split = split_pairs(&query, &config, &view).unwrap();
+        relationships_in_query(&mut split, &mut |rel| seen.push(rel.types.clone()));
+        let pairs = ["IN_pair1", "IN_pair2", "IN_pair3"].map(String::from);
+        assert_eq!(seen.len(), 4);
+        for types in &seen {
+            assert_eq!(types[..3], pairs, "{types:?}");
+        }
+        assert!(seen.iter().any(|types| types.len() == 4));
+        assert_eq!(query.get_relationship_types(), ["IN"]);
+    }
+
+    #[test]
+    fn planning_and_dataset_names_are_not_types() {
+        let config = several_pairs();
+        let view = config.planning_view().unwrap();
+        let query = |kind: &str| {
+            parse_cypher_query(&format!("MATCH (a)-[:{kind}]->(b) RETURN count(*)")).unwrap()
+        };
+        let error = split_pairs(&query("in_PAIR1"), &config, &view).unwrap_err();
+        assert!(error.to_string().contains("doesn't exist"), "{error}");
+        // A dataset name stays as written, and planning knows no such type.
+        let split = split_pairs(&query("a_in"), &config, &view).unwrap();
+        assert_eq!(split.get_relationship_types(), ["a_in"]);
+        assert!(view.get_relationship_mapping("a_in").is_none());
+    }
+
+    #[test]
+    fn end_labels_pick_the_pairs_of_a_variable_length_segment() {
+        let config = several_pairs();
+        let view = config.planning_view().unwrap();
+        let bound = HashMap::new();
+        for (pattern, expected) in [
+            ("(a:City)-[:IN*1..3]->(b:City)", vec!["IN_pair3"]),
+            ("(a:City)-[:IN*1..3]->(b)", vec!["IN_pair3"]),
+            ("(a:Person)-[:IN*1..1]->(b:City)", vec!["IN_pair1"]),
+            (
+                "(a:Person)-[:IN*1..2]->(b:City)",
+                vec!["IN_pair1", "IN_pair3"],
+            ),
+            (
+                "(a:City)<-[:IN*1..2]-(b:Company)",
+                vec!["IN_pair2", "IN_pair3"],
+            ),
+            (
+                "(a)-[:IN*1..2]->(b:City)",
+                vec!["IN_pair1", "IN_pair2", "IN_pair3"],
+            ),
+        ] {
+            let query = parse_cypher_query(&format!("MATCH {pattern} RETURN count(*)")).unwrap();
+            let query = split_pairs(&query, &config, &view).unwrap();
+            let ReadingClause::Match(m) = &query.reading_clauses[0] else {
+                panic!("not a MATCH")
+            };
+            let mut patterns = infer_labels(&m.patterns, &view, &bound);
+            prune_pairs(&mut patterns, &view, &bound);
+            let GraphPattern::Path(path) = &patterns[0] else {
+                panic!("not a path")
+            };
+            assert_eq!(path.segments[0].relationship.types, expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn untyped_patterns_take_every_pair() {
+        let view = several_pairs().planning_view().unwrap();
+        let query = parse_cypher_query("MATCH (a)-[r]->(b) RETURN count(*)").unwrap();
+        let ReadingClause::Match(m) = &query.reading_clauses[0] else {
+            panic!("not a MATCH")
+        };
+        let patterns = infer_labels(&m.patterns, &view, &HashMap::new());
+        let GraphPattern::Path(path) = &patterns[0] else {
+            panic!("not a path")
+        };
+        assert_eq!(
+            path.segments[0].relationship.types,
+            ["IN_pair1", "IN_pair2", "IN_pair3", "KNOWS"]
+        );
+    }
 
     fn ldbc_config() -> GraphConfig {
         let mut b = GraphConfig::builder();

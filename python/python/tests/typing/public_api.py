@@ -41,6 +41,8 @@ def public_api(
     builder = GraphConfig.builder().node_table("Person", "id")
     assert_type(builder, GraphConfigBuilder)
     builder = builder.rel_table("KNOWS", "Person", "Person", "src", "dst")
+    builder = builder.rel_table("LIKES", "Person", "Person", "src", "dst", table="l")
+    assert_type(builder, GraphConfigBuilder)
     config = builder.build()
     assert_type(config, GraphConfig)
     assert_type(config.node_labels(), list[str])

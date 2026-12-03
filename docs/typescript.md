@@ -63,6 +63,13 @@ A `LanceDataset`: `{ uri, version?, storageOptions? }`
     latest when you leave it out) until `checkoutLatest()`. `storageOptions` are Lance's object-store
     settings, such as credentials and region. See [Lance datasets](lance.md).
 
+A relationship type that connects [several pairs of node tables](graph-schema.md#several-pairs) is registered once
+per pair. The `table` option gives each pair its own dataset:
+
+```typescript
+--8<-- "nodejs/examples/guide.ts:several-pairs"
+```
+
 lance-csr only reads datasets. In TypeScript, [LanceDB](https://lancedb.com/docs/)'s
 `@lancedb/lancedb` package writes them: each LanceDB table is a Lance dataset at `<database>/<table>.lance`.
 
@@ -202,6 +209,7 @@ method, so your editor shows the details on hover.
 | Python | TypeScript |
 | --- | --- |
 | `GraphConfig.builder().node_table(...).rel_table(...).build()` | `GraphConfig.builder().nodeTable(...).relTable(...).build()` |
+| `.rel_table("KNOWS", "Person", "Person", "src", "dst", table="friend_edges")` | `.relTable("KNOWS", "Person", "Person", "src", "dst", { table: "friend_edges" })` |
 | `config.node_labels()`, `config.relationship_types()` | `config.nodeLabels()`, `config.relationshipTypes()` |
 | `CypherEngine(config, datasets, use_csr=True, target_partitions=4, persist_csr=True)` | `await CypherEngine.create(config, datasets, { useCsr: true, targetPartitions: 4, persistCsr: true })` |
 | `CypherEngine(config, DirNamespace(uri, storage_options=opts))` | `await CypherEngine.create(config, new DirNamespace(uri, opts))` |

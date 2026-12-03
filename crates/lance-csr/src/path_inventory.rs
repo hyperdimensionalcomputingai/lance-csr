@@ -34,6 +34,8 @@ pub(crate) struct NodeSource {
 #[derive(Debug, Clone)]
 pub(crate) struct EdgeSource {
     pub label: String,
+    /// Lowercase dataset name; several datasets can hold edges of one type.
+    pub table: String,
     pub source_label: usize,
     pub target_label: usize,
     pub source_id: String,
@@ -169,7 +171,7 @@ impl Inventory {
             .chain(
                 edge_sources
                     .iter()
-                    .map(|s| (true, s.label.to_lowercase(), s.rows.as_ref())),
+                    .map(|s| (true, s.table.clone(), s.rows.as_ref())),
             );
         for (edge, label, rows) in keyed {
             let key = (edge, label);

@@ -48,11 +48,18 @@ and serves many queries:
 --8<-- "crates/lance-csr/examples/embedded_query.rs:engine"
 ```
 
-Cypher queries use `[:KNOWS]` and `type(r)` returns `KNOWS`. The example sets `RelationshipMapping.table`
-to `friend_edges`, so the `sources` map supplies the edge dataset under that key.
+Cypher queries use `[:KNOWS]` and `type(r)` returns `KNOWS`. The last argument of `rel_table_with_table` names
+the dataset `friend_edges`, so the `sources` map supplies the edges under that key.
 
-By default, `table` is `None` and the relationship type supplies the dataset name. When the names match,
-use `.rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` and supply the edges under `"KNOWS"`.
+With `None`, the relationship type supplies the dataset name. `rel_table` is the shorter form for that case: use
+`.rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` and supply the edges under `"KNOWS"`.
+
+A type that connects [several pairs of node tables](graph-schema.md#several-pairs) is registered once per pair,
+each with its own dataset:
+
+```rust
+--8<-- "crates/lance-csr/examples/embedded_query.rs:several_pairs"
+```
 
 Each input is an `EngineSource`:
 
@@ -104,7 +111,8 @@ delta when it can (see [Keeping the CSR current](csr.md#keeping-the-csr-current)
 ```
 
 `csr_stats()` and `node_index_stats()` return the same fields as in Python, as `CsrStats` and `NodeIndexStats`
-structs keyed by relationship type and node label. `dataset_versions()` gives the pinned version of each Lance
+structs keyed by relationship type and node label. A type with several node table pairs has one `CsrStats` per
+pair, keyed `TYPE (dataset)`. `dataset_versions()` gives the pinned version of each Lance
 dataset.
 
 ## Errors
@@ -150,10 +158,26 @@ both, in a JSON format that applications can store next to their tables or in a 
 
 - `GraphMapping` is the graph descriptor: per label, its table and key column, and per relationship type,
   its source and target columns and the node labels they point to. `validate()` checks what needs no
-  table data: version 1, at least one node label, at most 64 node labels and relationship types
-  together, labels that are ASCII identifiers of at most 80 bytes and unique ignoring case, and one graph role per table.
+  table data: version 1, at least one node label, at most 64 node and relationship tables
+  together, labels that are ASCII identifiers of at most 80 bytes, and one graph role per table. Labels are unique
+  ignoring case, except that a relationship label may repeat for different pairs of node labels.
 - `GraphSnapshot` pins each table, by `name`, to a `path` and Lance `version`, and carries the mapping.
   It ignores fields it doesn't know, so it reads a manifest that also lists row counts or schemas.
+
+A relationship label that repeats connects [several pairs of node tables](graph-schema.md#several-pairs), and
+each entry names the table of its pair:
+
+```json
+"edges": [
+  {"label": "LOCATED_IN", "table": "person_located_in", "source": "src", "target": "dst",
+   "sourceType": "Person", "targetType": "City"},
+  {"label": "LOCATED_IN", "table": "company_located_in", "source": "src", "target": "dst",
+   "sourceType": "Company", "targetType": "City"}
+]
+```
+
+`open` keys each source by its label. The sources of a repeated relationship label are keyed by their table
+names instead, so those names must differ, ignoring case, from the labels and from each other.
 
 A relationship's `key` is optional (`Option<String>` in Rust). The engine reads only the source and target
 columns, so leave `key` out when a relationship table has no ID column of its own. A key that is given must

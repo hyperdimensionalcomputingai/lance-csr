@@ -34,7 +34,7 @@ use futures::StreamExt;
 use rayon::prelude::*;
 
 use crate::case_insensitive::EqIgnoreCase;
-use crate::config::GraphConfig;
+use crate::config::{GraphConfig, RelationshipMapping};
 use crate::csr_expand::is_supported_id_type;
 use crate::engine::EngineSource;
 use crate::error::{GraphError, Result};
@@ -138,7 +138,8 @@ enum RelWeight {
     Constant(f64),
 }
 
-/// One relationship type to export: its dataset and the labels at both ends.
+/// One relationship dataset to export: its type's name and the labels at both ends. A type
+/// that connects several pairs of node tables has one of these per pair.
 struct RelSource<'a> {
     name: String,
     source: &'a EngineSource,
@@ -167,14 +168,18 @@ pub(crate) async fn export_graph(
             .map(|(_, source)| source)
     };
     let mappings = match rel_types {
-        Some(types) => types
-            .iter()
-            .map(|t| {
-                config
-                    .get_relationship_mapping(t)
-                    .ok_or_else(|| config_error(format!("Unknown relationship type '{t}'")))
-            })
-            .collect::<Result<Vec<_>>>()?,
+        Some(types) => {
+            let mut selected: Vec<&RelationshipMapping> = Vec::new();
+            for t in types {
+                let before = selected.len();
+                // One mapping per pair of node tables the type connects.
+                selected.extend(config.relationship_mappings_for_type(t));
+                if selected.len() == before {
+                    return Err(config_error(format!("Unknown relationship type '{t}'")));
+                }
+            }
+            selected
+        }
         None => {
             let mut all: Vec<_> = config
                 .iter_relationship_mappings()
@@ -188,7 +193,9 @@ pub(crate) async fn export_graph(
                     })
                 })
                 .collect();
-            all.sort_by(|a, b| a.relationship_type.cmp(&b.relationship_type));
+            all.sort_by(|a, b| {
+                (&a.relationship_type, a.table_name()).cmp(&(&b.relationship_type, b.table_name()))
+            });
             all
         }
     };

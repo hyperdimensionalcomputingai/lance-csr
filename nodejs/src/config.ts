@@ -45,7 +45,7 @@ export class GraphConfig {
     return [...this.#info.nodeLabels];
   }
 
-  /** The configured relationship types, lower-cased, in no particular order. */
+  /** The configured relationship types, lower-cased, once each and unordered. */
   relationshipTypes(): string[] {
     return [...this.#info.relationshipTypes];
   }
@@ -103,15 +103,22 @@ export class GraphConfigBuilder {
   /**
    * Add a relationship table.
    *
-   * The edges of type `relType` are the rows of the dataset named `relType`, from
+   * The edges of type `relType` are the rows of the dataset named by `options.table`, from
    * `fromTable` nodes to `toTable` nodes. Both node tables must be added by the time
-   * {@link GraphConfigBuilder.build} runs.
+   * {@link GraphConfigBuilder.build} runs. A Cypher pattern matches these edges only at
+   * their registered node tables, even when another table contains the same primary key.
    *
-   * @param relType - The relationship type, and the name of its dataset (for example `"KNOWS"`).
+   * Call it again with the same `relType` to connect another pair of node tables, giving
+   * that pair a dataset of its own with `options.table`. See
+   * [Several node table pairs](https://lance-csr.hdclabs.ai/graph-schema/#several-pairs).
+   *
+   * @param relType - The relationship type (for example `"KNOWS"`).
    * @param fromTable - The node table at the source end.
    * @param toTable - The node table at the target end.
    * @param src - The column holding the source node's primary key.
    * @param dst - The column holding the target node's primary key.
+   * @param options - `table` is the name of the dataset that holds the edges. Left out, the
+   *   dataset is named `relType`.
    * @returns A new builder with the relationship table added.
    */
   relTable(
@@ -120,10 +127,15 @@ export class GraphConfigBuilder {
     toTable: string,
     src: string,
     dst: string,
+    options: { table?: string } = {},
   ): GraphConfigBuilder {
+    const { table } = options;
     return this.#with({
       nodes: this.#spec.nodes,
-      relationships: [...this.#spec.relationships, { relType, fromTable, toTable, src, dst }],
+      relationships: [
+        ...this.#spec.relationships,
+        { relType, fromTable, toTable, src, dst, table },
+      ],
     });
   }
 
@@ -131,8 +143,9 @@ export class GraphConfigBuilder {
    * Validate the tables and return the config.
    *
    * @throws {@link LanceCsrError} with code `InvalidArgument` if the configuration is
-   * invalid, for example when a relationship's endpoint label has no node table, or
-   * when a label or relationship type is added twice with different arguments (names
+   * invalid, for example when a relationship's endpoint label has no node table, when a
+   * label is added twice with different arguments, or when two relationship tables read
+   * the same dataset or connect the same pair of node tables with the same type (names
    * compare case-insensitively).
    */
   build(): GraphConfig {

@@ -347,7 +347,7 @@ impl DataFusionPlanner {
     ) -> Result<LogicalPlan> {
         let direction = &instance.direction;
         let rel_map = self.get_relationship_mapping(&instance.rel_type)?;
-        let table = rel_map.table.as_deref().unwrap_or(&instance.rel_type);
+        let table = self.config.table_for_type(&instance.rel_type);
         let cat = self.get_catalog()?;
         let identity_source = if walked.is_some() {
             cat.relationship_occurrence_source(table)?

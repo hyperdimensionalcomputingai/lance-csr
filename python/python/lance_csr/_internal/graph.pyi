@@ -88,7 +88,14 @@ class GraphConfigBuilder:
     def __init__(self) -> None: ...
     def node_table(self, label: str, primary_key: str) -> Self: ...
     def rel_table(
-        self, rel_type: str, from_table: str, to_table: str, src: str, dst: str
+        self,
+        rel_type: str,
+        from_table: str,
+        to_table: str,
+        src: str,
+        dst: str,
+        *,
+        table: str | None = None,
     ) -> Self: ...
     def build(self) -> GraphConfig: ...
 

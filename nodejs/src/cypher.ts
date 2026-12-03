@@ -204,7 +204,8 @@ export class CypherEngine {
    * @param config - The graph mapping.
    * @param datasets - The tables, keyed by node label or relationship type, or a
    * {@link DirNamespace}, which opens `<baseUri>/<name>.lance` at its latest version for
-   * each label and relationship type, spelled as in `config`.
+   * each label and relationship type, spelled as in `config`. A relationship registered with
+   * a `table` uses that name in place of its type.
    * @param options - CSR and partitioning options.
    * @throws {@link LanceCsrError} with code `InvalidArgument` if `datasets` is empty, a
    * configured key or endpoint column is missing, `targetPartitions` is outside 1 to
@@ -421,7 +422,9 @@ export class CypherEngine {
 
   /**
    * Statistics for each CSR adjacency index (experimental; needs `useCsr`), keyed by
-   * relationship type; empty without `useCsr`. A type whose endpoints aren't integers is
+   * relationship type; empty without `useCsr`. A type with several node table pairs has one
+   * entry per pair, keyed `"TYPE (dataset)"` with a numbered suffix if the name is taken.
+   * A type whose endpoints aren't integers is
    * absent, and the engine warned about it when it was built. An identical result after
    * `checkoutLatest` means the snapshot itself didn't change. See
    * [Inspecting the CSR](https://lance-csr.hdclabs.ai/csr/#inspecting-the-csr).

@@ -3,14 +3,16 @@
 
 //! Graph configuration for mapping Lance datasets to property graphs
 
+use crate::case_insensitive::EqIgnoreCase;
 use crate::error::{GraphError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Configuration for mapping Lance datasets to property graphs
 ///
 /// Node labels and relationship types are case-insensitive. Node mappings are keyed by lowercase
 /// label, relationship mappings by lowercase dataset name ([`RelationshipMapping::table_name`]).
+/// A relationship type has one mapping per pair of node labels it connects.
 /// Build a config with [`GraphConfigBuilder`], which normalizes keys, and read
 /// it through the lookup and iterator accessors. Deserialization goes through the builder too,
 /// so a deserialized config is validated like a built one.
@@ -23,9 +25,14 @@ pub struct GraphConfig {
     /// Relationship dataset names (lowercase) to their field configurations
     relationship_mappings: HashMap<String, RelationshipMapping>,
 
-    /// Type to dataset key. Only built when a mapping names a separate table.
+    /// Type (lowercase) to dataset keys. Only built when a mapping names a separate table.
     #[serde(skip)]
-    relationship_tables: HashMap<String, String>,
+    relationship_tables: HashMap<String, Vec<String>>,
+
+    /// Dataset key to the name planning gives that pair, for types with several pairs. No
+    /// relationship type has such a name; only [`Self::planning_view`] resolves them.
+    #[serde(skip)]
+    relationship_branches: BTreeMap<String, String>,
 
     /// Default node ID field if not specified in mappings
     pub default_node_id_field: String,
@@ -81,6 +88,7 @@ impl Default for GraphConfig {
             node_mappings: HashMap::new(),
             relationship_mappings: HashMap::new(),
             relationship_tables: HashMap::new(),
+            relationship_branches: BTreeMap::new(),
             default_node_id_field: "id".to_string(),
             default_relationship_type_field: "type".to_string(),
         }
@@ -105,14 +113,81 @@ impl GraphConfig {
     ///
     /// Looks up the relationship mapping using case-insensitive comparison.
     /// For example, "FOLLOWS", "follows", and "Follows" all refer to the same type.
+    ///
+    /// `None` for an unknown type, and for a type that connects several pairs of node
+    /// labels, which has no single mapping: use [`Self::relationship_mappings_for_type`].
     pub fn get_relationship_mapping(&self, rel_type: &str) -> Option<&RelationshipMapping> {
         let rel_type = rel_type.to_lowercase();
         let table = if self.relationship_tables.is_empty() {
             &rel_type
         } else {
-            self.relationship_tables.get(&rel_type)?
+            match self.relationship_tables.get(&rel_type)?.as_slice() {
+                [table] => table,
+                _ => return None,
+            }
         };
         self.relationship_mappings.get(table)
+    }
+
+    /// Every mapping of a relationship type (case-insensitive), one per pair of node labels
+    /// it connects, ordered by dataset name. Empty for an unknown type.
+    pub fn relationship_mappings_for_type(&self, rel_type: &str) -> Vec<&RelationshipMapping> {
+        let rel_type = rel_type.to_lowercase();
+        if self.relationship_tables.is_empty() {
+            return self
+                .relationship_mappings
+                .get(&rel_type)
+                .into_iter()
+                .collect();
+        }
+        self.relationship_tables
+            .get(&rel_type)
+            .into_iter()
+            .flatten()
+            .filter_map(|table| self.relationship_mappings.get(table))
+            .collect()
+    }
+
+    /// Whether some relationship type connects several pairs of node labels.
+    pub fn has_multi_pair_relationships(&self) -> bool {
+        !self.relationship_branches.is_empty()
+    }
+
+    /// The name planning knows a mapping by: its type, or for one of several pairs of a
+    /// type, the name of that pair. Fan-out estimates are keyed by it, in lowercase.
+    pub(crate) fn relationship_plan_type<'a>(
+        &'a self,
+        mapping: &'a RelationshipMapping,
+    ) -> &'a str {
+        if self.relationship_branches.is_empty() {
+            return &mapping.relationship_type;
+        }
+        self.relationship_branches
+            .get(&mapping.table_name().to_lowercase())
+            .unwrap_or(&mapping.relationship_type)
+    }
+
+    /// Whether `name` is what planning calls one of several pairs of a type.
+    pub(crate) fn is_relationship_branch(&self, name: &str) -> bool {
+        self.relationship_branches
+            .values()
+            .any(|branch| branch.eq_ignore_case(name))
+    }
+
+    /// This configuration with each pair of a several-pair type as a type of its own, under
+    /// its planning name, in place of the type. `None` when no type has several pairs.
+    pub(crate) fn planning_view(&self) -> Option<Self> {
+        if !self.has_multi_pair_relationships() {
+            return None;
+        }
+        let mut view = self.clone();
+        view.relationship_tables
+            .retain(|_, tables| tables.len() == 1);
+        for (table, branch) in &self.relationship_branches {
+            view.relationship_tables
+                .insert(branch.to_lowercase(), vec![table.clone()]);
+        }
+        Some(view)
     }
 
     /// Resolve a query type for a catalog lookup without allocating on the default path.
@@ -120,9 +195,10 @@ impl GraphConfig {
         if self.relationship_tables.is_empty() {
             return rel_type;
         }
-        self.get_relationship_mapping(rel_type)
-            .and_then(|m| m.table.as_deref())
-            .unwrap_or(rel_type)
+        match self.get_relationship_mapping(rel_type) {
+            Some(m) if m.table.is_some() || self.is_relationship_branch(rel_type) => m.table_name(),
+            _ => rel_type,
+        }
     }
 
     /// Look up a mapping by physical dataset, including when it has a different type.
@@ -159,6 +235,15 @@ impl GraphConfig {
         &self,
     ) -> impl ExactSizeIterator<Item = (&String, &RelationshipMapping)> {
         self.relationship_mappings.iter()
+    }
+
+    /// The lowercase relationship type names, once per type, in no particular order.
+    pub fn iter_relationship_types(&self) -> Box<dyn ExactSizeIterator<Item = &String> + '_> {
+        if self.relationship_tables.is_empty() {
+            Box::new(self.relationship_mappings.keys())
+        } else {
+            Box::new(self.relationship_tables.keys())
+        }
     }
 
     /// Validate the configuration
@@ -261,7 +346,8 @@ pub struct GraphConfigBuilder {
 
 /// Insert `mapping` under the lowercase form of `name`. A second, different registration of
 /// the same name records a conflict instead of replacing the first; an identical one, after
-/// `respell` gives its names the first one's spelling, changes nothing.
+/// `respell` gives its names the first one's spelling, changes nothing. `hint` ends the
+/// conflict's message.
 fn register<M: Clone + PartialEq + std::fmt::Debug>(
     mappings: &mut HashMap<String, M>,
     conflict: &mut Option<String>,
@@ -269,6 +355,7 @@ fn register<M: Clone + PartialEq + std::fmt::Debug>(
     name: String,
     mapping: M,
     respell: fn(&mut M, &M),
+    hint: fn(&M, &M) -> &'static str,
 ) {
     let key = name.to_lowercase();
     let Some(first) = mappings.get(&key) else {
@@ -281,7 +368,8 @@ fn register<M: Clone + PartialEq + std::fmt::Debug>(
         conflict.get_or_insert_with(|| {
             format!(
                 "{kind} '{name}' is registered twice with different mappings \
-                 (names are case-insensitive): first {first:?}, then {mapping:?}"
+                 (names are case-insensitive): first {first:?}, then {mapping:?}{}",
+                hint(&same_case, first)
             )
         });
     }
@@ -305,8 +393,9 @@ impl GraphConfigBuilder {
     /// A relationship table: edges of type `rel_type` from `from_table` nodes to
     /// `to_table` nodes, one per row of the dataset of the same name, with the source
     /// node's key in column `src` and the target node's key in column `dst`. Both node
-    /// tables must be defined by the time [`Self::build`] runs. Registering a type again
-    /// with a different mapping makes [`Self::build`] fail.
+    /// tables must be defined by the time [`Self::build`] runs. A type that connects several
+    /// pairs of node tables is registered once per pair, each with its own dataset: see
+    /// [`Self::rel_table_with_table`].
     pub fn rel_table<S: Into<String>>(
         self,
         rel_type: S,
@@ -315,9 +404,25 @@ impl GraphConfigBuilder {
         src: S,
         dst: S,
     ) -> Self {
+        self.rel_table_with_table(rel_type, from_table, to_table, src, dst, None)
+    }
+
+    /// [`Self::rel_table`] reading the dataset `table`, or the one named after the type when
+    /// `None`. A type may be registered for several pairs of node tables, each with its own
+    /// dataset, at most one of them the dataset named after the type. Registering the same pair of
+    /// a type twice makes [`Self::build`] fail.
+    pub fn rel_table_with_table<S: Into<String>>(
+        self,
+        rel_type: S,
+        from_table: S,
+        to_table: S,
+        src: S,
+        dst: S,
+        table: Option<String>,
+    ) -> Self {
         self.with_relationship_mapping(RelationshipMapping {
             relationship_type: rel_type.into(), // Keep original case for display
-            table: None,
+            table,
             source_id_field: src.into(),
             target_id_field: dst.into(),
             type_field: None,
@@ -338,13 +443,41 @@ impl GraphConfigBuilder {
             mapping.label.clone(),
             mapping,
             |m, first| m.label.clone_from(&first.label),
+            |_, _| "",
         );
         self
     }
 
     /// Add a relationship mapping with additional configuration. A different mapping for a
-    /// type or dataset already registered makes [`Self::build`] fail.
+    /// dataset already registered, or for a pair of node labels the type already connects,
+    /// makes [`Self::build`] fail.
     pub fn with_relationship_mapping(mut self, mapping: RelationshipMapping) -> Self {
+        // A declared endpoint pair may be registered only once.
+        let dataset = mapping.table_name();
+        if let (Some(source), Some(target), Some(first)) = (
+            &mapping.source_label,
+            &mapping.target_label,
+            self.relationship_mappings.get(&dataset.to_lowercase()),
+        ) {
+            if first
+                .relationship_type
+                .eq_ignore_case(&mapping.relationship_type)
+                && first
+                    .source_label
+                    .as_ref()
+                    .is_some_and(|s| s.eq_ignore_case(source))
+                && first
+                    .target_label
+                    .as_ref()
+                    .is_some_and(|t| t.eq_ignore_case(target))
+            {
+                self.conflict.get_or_insert_with(|| format!(
+                    "Relationship type '{}' is registered twice for the same pair of node tables, '{}' and '{}', in dataset '{}'",
+                    mapping.relationship_type, source, target, dataset
+                ));
+                return self;
+            }
+        }
         let kind = match mapping.table {
             Some(_) => "Relationship table",
             None => "Relationship type",
@@ -365,6 +498,17 @@ impl GraphConfigBuilder {
                     }
                 }
             },
+            |m, first| {
+                if m.relationship_type == first.relationship_type
+                    && (m.source_label != first.source_label
+                        || m.target_label != first.target_label)
+                {
+                    ". Both would read the same dataset: give the second pair its own \
+                     dataset with table="
+                } else {
+                    ""
+                }
+            },
         );
         self
     }
@@ -382,32 +526,46 @@ impl GraphConfigBuilder {
     }
 
     /// Build the GraphConfig
-    pub fn build(self) -> Result<GraphConfig> {
+    pub fn build(mut self) -> Result<GraphConfig> {
         if let Some(message) = self.conflict {
-            return Err(GraphError::ConfigError {
-                message,
-                location: snafu::Location::new(file!(), line!(), column!()),
-            });
+            return Err(config_error(message));
         }
-        let mut relationship_tables = HashMap::new();
+        // Kept in dataset order, so nothing depends on the registration order.
+        let mut relationship_tables: HashMap<String, Vec<String>> = HashMap::new();
         if self
             .relationship_mappings
             .values()
             .any(|m| m.table.is_some())
         {
             for (table, mapping) in &self.relationship_mappings {
-                let kind = mapping.relationship_type.to_lowercase();
-                if let Some(other) = relationship_tables.insert(kind, table.clone()) {
-                    let mut tables = [other.as_str(), table];
-                    tables.sort_unstable();
-                    return Err(GraphError::ConfigError {
-                        message: format!(
-                            "Relationship type '{}' is registered twice with different mappings \
-                             (names are case-insensitive): tables '{}' and '{}'",
-                            mapping.relationship_type, tables[0], tables[1]
-                        ),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    });
+                relationship_tables
+                    .entry(mapping.relationship_type.to_lowercase())
+                    .or_default()
+                    .push(table.clone());
+            }
+        }
+        for tables in relationship_tables.values_mut() {
+            tables.sort_unstable();
+        }
+        let mut relationship_branches = BTreeMap::new();
+        let mut several: Vec<_> = relationship_tables
+            .iter()
+            .filter(|(_, tables)| tables.len() > 1)
+            .collect();
+        several.sort_unstable();
+        let mut taken: HashSet<String> = relationship_tables.keys().cloned().collect();
+        for (_, tables) in several {
+            let spelling = check_pairs(&self.relationship_mappings, tables)?;
+            let mut names = 1..;
+            for table in tables {
+                let name = names
+                    .by_ref()
+                    .map(|n| format!("{spelling}_pair{n}"))
+                    .find(|name| taken.insert(name.to_lowercase()))
+                    .ok_or_else(|| GraphError::internal("an unused pair name"))?;
+                relationship_branches.insert(table.clone(), name);
+                if let Some(mapping) = self.relationship_mappings.get_mut(table) {
+                    mapping.relationship_type.clone_from(&spelling);
                 }
             }
         }
@@ -415,6 +573,7 @@ impl GraphConfigBuilder {
             node_mappings: self.node_mappings,
             relationship_mappings: self.relationship_mappings,
             relationship_tables,
+            relationship_branches,
             default_node_id_field: self
                 .default_node_id_field
                 .unwrap_or_else(|| "id".to_string()),
@@ -426,6 +585,62 @@ impl GraphConfigBuilder {
         config.validate()?;
         Ok(config)
     }
+}
+
+fn config_error(message: String) -> GraphError {
+    GraphError::ConfigError {
+        message,
+        location: snafu::Location::new(file!(), line!(), column!()),
+    }
+}
+
+/// Check the mappings in `tables` as the pairs of one relationship type: each has both
+/// endpoint labels, and no two have the same ones. Returns the spelling of the type they
+/// share, that of the mapping whose dataset is named after it when there is one.
+fn check_pairs(
+    mappings: &HashMap<String, RelationshipMapping>,
+    tables: &[String],
+) -> Result<String> {
+    let mut pairs: HashMap<(String, String), &str> = HashMap::new();
+    let mut spelling: Option<&RelationshipMapping> = None;
+    for (key, mapping) in tables.iter().filter_map(|t| mappings.get_key_value(t)) {
+        let kind = &mapping.relationship_type;
+        if mapping.table_name().to_lowercase() != *key {
+            return Err(config_error(format!(
+                "Relationship mapping key '{key}' does not match its table '{}'",
+                mapping.table_name()
+            )));
+        }
+        let Some((source, target)) = mapping
+            .source_label
+            .as_ref()
+            .zip(mapping.target_label.as_ref())
+        else {
+            return Err(config_error(format!(
+                "Relationship type '{kind}' is registered twice with different mappings (tables \
+                 {}), so each needs the node tables it connects; table '{key}' has none",
+                tables
+                    .iter()
+                    .map(|t| format!("'{t}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        };
+        let pair = (source.to_lowercase(), target.to_lowercase());
+        if let Some(other) = pairs.insert(pair, key.as_str()) {
+            return Err(config_error(format!(
+                "Relationship type '{kind}' is registered twice for the same pair of node \
+                 tables, '{source}' and '{target}' (names are case-insensitive): tables \
+                 '{other}' and '{key}'"
+            )));
+        }
+        if spelling.is_none() || mapping.table.is_none() {
+            spelling = Some(mapping);
+        }
+    }
+    spelling
+        .map(|m| m.relationship_type.clone())
+        .ok_or_else(|| GraphError::internal("a relationship type with mappings"))
 }
 
 impl TryFrom<GraphConfigBuilder> for GraphConfig {
@@ -572,7 +787,136 @@ mod tests {
         assert!(build(implicit.clone(), implicit).is_ok());
         let mut other_case = explicit.clone();
         other_case.table = Some("FRIEND.EDGES".into());
+        // Low-level mappings without a declared pair retain their idempotent registration.
         assert!(build(explicit, other_case).is_ok());
+    }
+
+    type Pair<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+
+    fn pairs(registrations: &[Pair]) -> Result<GraphConfig> {
+        let mut builder = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Company", "id")
+            .node_table("City", "id");
+        for &(kind, from, to, table) in registrations {
+            builder = builder.rel_table_with_table(
+                kind,
+                from,
+                to,
+                "src",
+                "dst",
+                table.map(str::to_owned),
+            );
+        }
+        builder.build()
+    }
+
+    const PERSON: Pair = ("LOCATED_IN", "Person", "City", Some("Person_Located_In"));
+    const COMPANY: Pair = ("LOCATED_IN", "Company", "City", Some("company_located_in"));
+
+    #[test]
+    fn one_type_connects_several_pairs_whatever_the_registration_order() {
+        for order in [[PERSON, COMPANY], [COMPANY, PERSON]] {
+            let config = pairs(&order).unwrap();
+            assert!(config.has_multi_pair_relationships());
+            let tables: Vec<_> = config
+                .relationship_mappings_for_type("located_in")
+                .into_iter()
+                .map(|m| (m.table_name(), config.relationship_plan_type(m)))
+                .collect();
+            assert_eq!(
+                tables,
+                [
+                    ("company_located_in", "LOCATED_IN_pair1"),
+                    ("Person_Located_In", "LOCATED_IN_pair2"),
+                ]
+            );
+            // No single mapping, and no dataset or planning name is a type.
+            for name in ["LOCATED_IN", "person_located_in", "LOCATED_IN_pair1"] {
+                assert!(config.get_relationship_mapping(name).is_none(), "{name}");
+            }
+            assert!(config
+                .relationship_mappings_for_type("person_located_in")
+                .is_empty());
+            let view = config.planning_view().unwrap();
+            assert!(view.relationship_mappings_for_type("LOCATED_IN").is_empty());
+            assert_eq!(view.table_for_type("located_in_PAIR2"), "Person_Located_In");
+
+            let json = serde_json::to_string(&config).unwrap();
+            let restored: GraphConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                restored.relationship_mappings_for_type("LOCATED_IN").len(),
+                2
+            );
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&json).unwrap()
+            );
+        }
+        let single = pairs(&[PERSON]).unwrap();
+        assert!(!single.has_multi_pair_relationships());
+        assert!(single.planning_view().is_none());
+        assert_eq!(single.relationship_mappings_for_type("LOCATED_IN").len(), 1);
+    }
+
+    #[test]
+    fn one_pair_may_keep_the_dataset_named_after_the_type() {
+        let default = ("Located_In", "Person", "City", None);
+        for order in [[default, COMPANY], [COMPANY, default]] {
+            let config = pairs(&order).unwrap();
+            let mappings = config.relationship_mappings_for_type("LOCATED_IN");
+            assert_eq!(mappings.len(), 2);
+            // One spelling for the type; the default dataset keeps its name.
+            assert!(mappings.iter().all(|m| m.relationship_type == "Located_In"));
+            assert!(config.get_relationship_mapping("located_in").is_none());
+            let view = config.planning_view().unwrap();
+            let branch = config.relationship_plan_type(mappings[1]);
+            assert_eq!(view.table_for_type(branch), "Located_In");
+        }
+    }
+
+    #[test]
+    fn planning_names_avoid_the_configured_types() {
+        let config = pairs(&[
+            PERSON,
+            COMPANY,
+            ("located_in_PAIR1", "Person", "Person", None),
+        ])
+        .unwrap();
+        let names: Vec<_> = config
+            .relationship_mappings_for_type("LOCATED_IN")
+            .into_iter()
+            .map(|m| config.relationship_plan_type(m))
+            .collect();
+        assert_eq!(names, ["LOCATED_IN_pair2", "LOCATED_IN_pair3"]);
+        assert!(config
+            .get_relationship_mapping("LOCATED_IN_pair1")
+            .is_some());
+    }
+
+    #[test]
+    fn pairs_of_a_type_must_differ_in_nodes_and_dataset() {
+        let error = |registrations: &[Pair]| pairs(registrations).unwrap_err().to_string();
+        let message = error(&[
+            ("LOCATED_IN", "Person", "City", None),
+            ("LOCATED_IN", "Company", "City", None),
+        ]);
+        assert!(message.contains("registered twice"), "{message}");
+        assert!(message.contains("table="), "{message}");
+        for registrations in [
+            [PERSON, PERSON],
+            [PERSON, ("located_in", "PERSON", "city", Some("other"))],
+            [("LOCATED_IN", "Person", "City", None), PERSON],
+        ] {
+            let message = error(&registrations);
+            assert!(message.contains("same pair"), "{message}");
+        }
+        // Two pairs, one dataset.
+        let message = error(&[
+            PERSON,
+            ("LOCATED_IN", "Company", "City", Some("person_located_in")),
+        ]);
+        assert!(message.contains("table="), "{message}");
     }
 
     #[test]
@@ -786,12 +1130,11 @@ mod tests {
         assert!(err.contains("'CITED_IN'"), "{err}");
         assert!(err.contains("Entity") && err.contains("Conflict"), "{err}");
 
-        // The same mapping twice, even in another case, is kept once.
+        // The same node mapping twice, even in another case, is kept once.
         let config = GraphConfig::builder()
             .node_table("Person", "id")
             .node_table("PERSON", "id")
             .rel_table("KNOWS", "Person", "Person", "src", "dst")
-            .rel_table("knows", "Person", "Person", "src", "dst")
             .build()
             .unwrap();
         assert_eq!(config.iter_node_mappings().len(), 1);

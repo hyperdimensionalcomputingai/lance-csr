@@ -1157,9 +1157,22 @@ impl SemanticAnalyzer {
                                     continue 'prop_rel;
                                 }
                             }
+                            // Several pairs of one type are that type once.
+                            let mut types: Vec<&str> = Vec::new();
+                            for label in &var_info.labels {
+                                let name = match self.config.get_relationship_mapping(label) {
+                                    Some(m) if self.config.is_relationship_branch(label) => {
+                                        m.relationship_type.as_str()
+                                    }
+                                    _ => label,
+                                };
+                                if !types.contains(&name) {
+                                    types.push(name);
+                                }
+                            }
                             errors.push(format!(
                                 "Property '{}' not found on relationship types {:?}",
-                                prop, var_info.labels
+                                prop, types
                             ));
                         }
                     }

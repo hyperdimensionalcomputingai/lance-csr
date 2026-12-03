@@ -42,6 +42,14 @@ def test_every_query_runs_and_phrasings_agree(graph, mode):
     assert results["both_hubs_10"]["answer"] == shapes.RING_PATHS
     assert results["predicate_100"]["answer"] == shapes.TRIANGLES
 
+    # Every key divisible by the document count has one citation in each source table.
+    per_pair = len(range(0, meta["accounts"], meta["citation_documents"]))
+    assert (
+        results["citation_pairs"]["rows"]
+        == results["citation_union"]["rows"]
+        == 2 * per_pair
+    )
+
     # Both type(r) phrasings can agree on the same wrong label. Get the labels from
     # the individual edge tables and compare the full rows, including duplicates.
     reference = " UNION ALL ".join(

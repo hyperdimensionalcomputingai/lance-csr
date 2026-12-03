@@ -27,6 +27,31 @@ pub(crate) fn relationship_type_column(variable: &str) -> String {
     format!("{RELATIONSHIP_TYPE_PREFIX}{}", variable.to_lowercase())
 }
 
+/// Reserved prefixes for the table a variable's row comes from, carried beside a node or
+/// relationship that MATCH alternatives read from different tables. Ids repeat across
+/// tables, so a row is identified by both.
+const NODE_TABLE_PREFIX: &str = "__lance_csr_node__";
+const EDGE_TABLE_PREFIX: &str = "__lance_csr_edge__";
+
+pub(crate) fn node_table_column(variable: &str) -> String {
+    format!("{NODE_TABLE_PREFIX}{}", variable.to_lowercase())
+}
+
+pub(crate) fn edge_table_column(variable: &str) -> String {
+    format!("{EDGE_TABLE_PREFIX}{}", variable.to_lowercase())
+}
+
+/// Whether a column is carried for planning alone, and never a result.
+pub(crate) fn is_internal_column(name: &str) -> bool {
+    [
+        RELATIONSHIP_TYPE_PREFIX,
+        NODE_TABLE_PREFIX,
+        EDGE_TABLE_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
 pub(crate) fn entity_kind(data_type: &DataType) -> Option<&str> {
     let DataType::Struct(fields) = data_type else {
         return None;

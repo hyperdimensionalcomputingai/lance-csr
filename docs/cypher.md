@@ -166,6 +166,8 @@ RETURN length(p), nodes(p)
   endpoint labels. With CSR and node indexes on every participating type and label, variable-length alternation
   stays in one iterative operator. Standalone bounded undirected alternation (`[:KNOWS|WORKS_WITH*1..3]-`) can
   change direction at each hop (including in `OPTIONAL MATCH`) when endpoints have known labels and integer keys.
+- **A type with [several node table pairs](graph-schema.md#several-pairs)** runs like an alternation over its pairs,
+  and `type(r)` returns the one type name.
 - **Untyped relationships** (`(a)-[]-(b)` or `path = (a)-[]-(b)`) range over all configured relationship types
   without mixing identities across node tables. Undirected matches include both orientations, self-loops appear
   once, and parallel edges stay distinct. Whole-node and path returns include the union of participating fields

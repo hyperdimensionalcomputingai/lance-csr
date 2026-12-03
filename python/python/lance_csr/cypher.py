@@ -82,7 +82,8 @@ class CypherEngine:
         [Datasets](#datasets)). Lance datasets are pinned to the version passed in and
         not read here. A [`DirNamespace`][lance_csr.DirNamespace] opens
         `<base_uri>/<name>.lance` at its latest version for each label and relationship
-        type, spelled as in `config`.
+        type, spelled as in `config`. A relationship registered with `table` uses that
+        name in place of its type.
     use_csr : bool
         Build the experimental [CSR index](csr.md) for relationship types with integer
         endpoints, and node indexes for labels with unique integer keys. With either
@@ -401,8 +402,10 @@ class CypherEngine:
         -------
         dict[str, CsrStats]
             Per relationship type with a CSR, empty without `use_csr=True`. A type
-            whose endpoints aren't integers is absent, and the engine warned about it
-            when it was built:
+            with several node table pairs has one entry per pair, keyed
+            `"TYPE (dataset)"`, with a numbered suffix if the name is taken.
+            A type whose endpoints aren't integers is absent, and
+            the engine warned about it when it was built:
 
             - `edges`: live indexed edges (null endpoints are skipped).
             - `delta_edges`, `tombstones`: edges appended and removed since the last

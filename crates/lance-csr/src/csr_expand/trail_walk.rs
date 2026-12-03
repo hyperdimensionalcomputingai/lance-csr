@@ -153,11 +153,12 @@ impl TrailWalk {
                     continue;
                 }
                 let mapping = config.get_relationship_mapping(name)?;
-                let kind = &mapping.relationship_type;
-                let rel = match types.iter().position(|t| t.eq_ignore_ascii_case(kind)) {
+                // Edge rows are numbered per dataset, and pairs of one type have their own.
+                let table = mapping.table_name();
+                let rel = match types.iter().position(|t| t.eq_ignore_ascii_case(table)) {
                     Some(rel) => rel,
                     None => {
-                        types.push(kind.clone());
+                        types.push(table.to_owned());
                         types.len() - 1
                     }
                 };

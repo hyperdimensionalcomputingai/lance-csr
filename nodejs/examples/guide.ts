@@ -48,6 +48,32 @@ console.log(String(ids.schema.fields[0]?.type));
 // Int64
 // --8<-- [end:types]
 
+// --8<-- [start:several-pairs]
+const places = GraphConfig.builder()
+  .nodeTable("Person", "id")
+  .nodeTable("Company", "id")
+  .nodeTable("City", "id")
+  .relTable("LOCATED_IN", "Person", "City", "src", "dst", { table: "person_located_in" })
+  .relTable("LOCATED_IN", "Company", "City", "src", "dst", { table: "company_located_in" })
+  .build();
+console.log(places.relationshipTypes());
+// [ 'located_in' ]
+
+const one = BigInt64Array.from([1n]);
+const placesEngine = await CypherEngine.create(places, {
+  Person: tableFromArrays({ id: one, name: ["Alice"] }),
+  Company: tableFromArrays({ id: one, name: ["Acme"] }),
+  City: tableFromArrays({ id: one, name: ["Paris"] }),
+  person_located_in: tableFromArrays({ src: one, dst: one }),
+  company_located_in: tableFromArrays({ src: one, dst: one }),
+});
+const inParis = await placesEngine.execute(
+  "MATCH (x)-[:LOCATED_IN]->(:City {name: 'Paris'}) RETURN x.name AS name ORDER BY name",
+);
+console.log(inParis.getChild("name")?.toArray());
+// [ 'Acme', 'Alice' ]
+// --8<-- [end:several-pairs]
+
 // --8<-- [start:stream]
 const stream = await engine.executeBatches("MATCH (p:Person) RETURN p.name");
 let rows = 0;

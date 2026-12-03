@@ -22,7 +22,7 @@ keyword-only:
 
 | Parameter | Default | What it controls |
 | --- | --- | --- |
-| `rel_types` | `None` | Relationship types to include (default: all types with integer endpoints); nodes come from their endpoint labels. |
+| `rel_types` | `None` | Relationship types to include (default: all types with integer endpoints); nodes come from their endpoint labels. A type with [several node table pairs](graph-schema.md#several-pairs) includes every pair. |
 | `directed` | `True` | `True` returns out-edge and in-edge arrays; `False` returns one undirected array set listing each edge both ways. |
 | `weight` | `None` | A column name, or `{rel_type: column}` dict, exported as `float64` edge weights. |
 | `combine_edges` | `"sum"` | How duplicate edges combine weights: `"sum"`, `"min"` or `"max"`. |

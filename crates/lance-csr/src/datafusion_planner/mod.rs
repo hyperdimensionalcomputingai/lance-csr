@@ -105,12 +105,13 @@ impl GraphPhysicalPlanner for DataFusionPlanner {
 }
 
 impl DataFusionPlanner {
-    /// `plan` without the relationship type columns (see `with_relationship_type`) that a
-    /// returned relationship carries along with its properties: they are not results.
+    /// `plan` without the relationship type columns (see `with_relationship_type`) and table
+    /// columns (see `with_tables`) that a returned variable carries along with its
+    /// properties: they are not results.
     pub(crate) fn drop_relationship_types(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
         use datafusion::common::Column;
         use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
-        let internal = |name: &str| name.starts_with(crate::path_value::RELATIONSHIP_TYPE_PREFIX);
+        let internal = crate::path_value::is_internal_column;
         if !plan.schema().fields().iter().any(|f| internal(f.name())) {
             return Ok(plan);
         }

@@ -986,6 +986,17 @@ impl<'a> LogicalPlanner<'a> {
                 planner.plan_match_clause_with_base(base, match_clause, filter)
             });
         }
+        while crate::pattern_alternatives::prune_pairs(
+            &mut inferred.patterns,
+            self.config,
+            &self.variables,
+        ) {
+            inferred.patterns = crate::pattern_alternatives::infer_labels(
+                &inferred.patterns,
+                self.config,
+                &self.variables,
+            );
+        }
         crate::pattern_alternatives::orient_undirected(
             &mut inferred.patterns,
             self.config,
@@ -1445,7 +1456,7 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     /// `(start, hops, end)` when a pattern predicate is one path from a bound node through
-    /// anonymous nodes, over anonymous relationships of one type each, ending at an
+    /// anonymous nodes, over anonymous relationships of one type (and pair) each, ending at an
     /// anonymous or bound node, with endpoint labels that chain. Hops have distinct types,
     /// so no two can bind the same relationship.
     #[allow(clippy::type_complexity)]
@@ -1480,7 +1491,36 @@ impl<'a> LogicalPlanner<'a> {
         let mut end = None;
         for (i, segment) in path.segments.iter().enumerate() {
             let rel = &segment.relationship;
-            let [rel_type] = rel.types.as_slice() else {
+            // Of a type's pairs, only those that can join the two nodes; a type written in
+            // the query is kept.
+            let end_node = &segment.end_node;
+            let usable = |kind: &str| {
+                if !self.config.is_relationship_branch(kind) {
+                    return true;
+                }
+                let Some((source, target)) = self
+                    .config
+                    .get_relationship_mapping(kind)
+                    .and_then(|m| m.source_label.as_deref().zip(m.target_label.as_deref()))
+                else {
+                    return true;
+                };
+                let joins = |from: &str, to: &str| {
+                    let bound_end = end_node.variable.as_deref().and_then(bound_label);
+                    from.eq_ignore_case(&label)
+                        && end_node.labels.iter().all(|l| l.eq_ignore_case(to))
+                        && bound_end.is_none_or(|l| l.eq_ignore_case(to))
+                };
+                match rel.direction {
+                    RelationshipDirection::Outgoing => joins(source, target),
+                    RelationshipDirection::Incoming => joins(target, source),
+                    RelationshipDirection::Undirected => {
+                        joins(source, target) || joins(target, source)
+                    }
+                }
+            };
+            let mut kinds = rel.types.iter().filter(|kind| usable(kind));
+            let (Some(rel_type), None) = (kinds.next(), kinds.next()) else {
                 return None;
             };
             if rel.variable.is_some()

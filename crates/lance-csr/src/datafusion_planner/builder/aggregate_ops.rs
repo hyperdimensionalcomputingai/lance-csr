@@ -112,6 +112,68 @@ fn count_values_without_ids(
 }
 
 impl DataFusionPlanner {
+    /// `count(v)` of a variable whose rows come from several tables (see `with_tables`): its
+    /// rows are identified by their table and, for a node, its key in that table. Two tables
+    /// can have equal ids, or keys of different names.
+    fn count_rows_of_several_tables(
+        &self,
+        args: &mut [Expr],
+        distinct: bool,
+        schema: &datafusion::common::DFSchema,
+    ) {
+        use crate::case_insensitive::EqIgnoreCase;
+        use datafusion::logical_expr::{lit, when};
+        for arg in args {
+            let Expr::Column(column) = arg else {
+                continue;
+            };
+            let Some(variable) = column.name.strip_suffix("__id") else {
+                continue;
+            };
+            if schema.has_column_with_unqualified_name(variable) {
+                continue; // a value, not a flat node or relationship
+            }
+            let node = crate::path_value::node_table_column(variable);
+            let edge = crate::path_value::edge_table_column(variable);
+            let (table, is_node) = if schema.has_column_with_unqualified_name(&node) {
+                (node, true)
+            } else if schema.has_column_with_unqualified_name(&edge) {
+                (edge, false)
+            } else {
+                continue;
+            };
+            let table = col(Column::new_unqualified(table));
+            if !distinct {
+                *arg = table;
+                continue;
+            }
+            let prefix = format!("{variable}__");
+            let is_key = |name: &str| {
+                self.config
+                    .iter_node_mappings()
+                    .any(|(_, mapping)| mapping.id_field.eq_ignore_case(name))
+            };
+            let identity = schema
+                .iter()
+                .filter_map(|(q, f)| {
+                    let name = f.name().strip_prefix(&prefix)?;
+                    (!is_node || is_key(name))
+                        .then(|| [lit(name.to_owned()), Expr::Column((q, f).into())])
+                })
+                .flatten();
+            let value = datafusion::functions::core::expr_fn::named_struct(
+                [lit("__table"), table.clone()]
+                    .into_iter()
+                    .chain(identity)
+                    .collect(),
+            );
+            // Building a CASE can only fail on an empty WHEN list.
+            *arg = when(table.is_not_null(), value)
+                .end()
+                .expect("CASE with one WHEN");
+        }
+    }
+
     /// For `WITH b, ...` grouped by a node, or `RETURN b.id, b.name, ...` grouped by its
     /// id and other properties: when `b`'s label has a node index (unique integer ids),
     /// group by the id alone and look the other columns up afterwards, once per node.
@@ -135,6 +197,14 @@ impl DataFusionPlanner {
         var: &str,
         names: impl IntoIterator<Item = &'a str>,
     ) -> Option<LateNode> {
+        // Rows from several tables share ids, and no one table has all their columns.
+        if self.config.has_multi_pair_relationships()
+            && input
+                .schema()
+                .has_column_with_unqualified_name(&crate::path_value::node_table_column(var))
+        {
+            return None;
+        }
         let label = ctx.analysis.var_to_label.get(var)?;
         let rows = self.adjacency.as_ref()?.nodes(label)?.clone();
         let id = self.id_column(ctx, var)?;
@@ -270,6 +340,13 @@ impl DataFusionPlanner {
                 let first = aggregates.len();
                 split_aggregates(&mut rewritten, &mut aggregates);
                 for (column, aggregate) in &aggregates[first..] {
+                    // `count(x)` and `count(x.id)` lower to the same column.
+                    let counts_variable = self.config.has_multi_pair_relationships()
+                        && matches!(
+                            aggregate,
+                            ValueExpression::AggregateFunction { args, .. }
+                                if matches!(args.as_slice(), [ValueExpression::Variable(_)])
+                        );
                     let mut aggregate = self.value_expr(aggregate, &schema)?;
                     if let datafusion::logical_expr::Expr::AggregateFunction(f) = &mut aggregate {
                         // collect() gathers in the order of a preceding `WITH ... ORDER BY`.
@@ -278,6 +355,13 @@ impl DataFusionPlanner {
                         }
                         if f.func.name() == "count" {
                             let distinct = f.params.distinct;
+                            if counts_variable {
+                                self.count_rows_of_several_tables(
+                                    &mut f.params.args,
+                                    distinct,
+                                    &schema,
+                                );
+                            }
                             count_values_without_ids(&mut f.params.args, distinct, &schema);
                         }
                     }

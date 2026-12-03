@@ -224,11 +224,7 @@ impl GraphConfig {
     }
 
     fn relationship_types(&self) -> Vec<String> {
-        // Extract from the config's relationship mappings
-        self.inner
-            .iter_relationship_mappings()
-            .map(|(_, mapping)| mapping.relationship_type.to_lowercase())
-            .collect()
+        self.inner.iter_relationship_types().cloned().collect()
     }
 
     fn __repr__(&self) -> String {
@@ -265,6 +261,7 @@ impl GraphConfigBuilder {
         }
     }
 
+    #[pyo3(signature = (rel_type, from_table, to_table, src, dst, *, table=None))]
     fn rel_table(
         &self,
         rel_type: &str,
@@ -272,12 +269,13 @@ impl GraphConfigBuilder {
         to_table: &str,
         src: &str,
         dst: &str,
+        table: Option<String>,
     ) -> Self {
         Self {
             inner: self
                 .inner
                 .clone()
-                .rel_table(rel_type, from_table, to_table, src, dst),
+                .rel_table_with_table(rel_type, from_table, to_table, src, dst, table),
         }
     }
 
@@ -1488,7 +1486,7 @@ impl CypherEngine {
         format!(
             "CypherEngine(nodes={}, relationships={})",
             config.iter_node_mappings().len(),
-            config.iter_relationship_mappings().len()
+            config.iter_relationship_types().len()
         )
     }
 }

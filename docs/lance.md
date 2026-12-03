@@ -247,7 +247,8 @@ graph/                 the namespace
 lance-csr implements this kind as `DirNamespace`. When your tables are named after your node labels and
 relationship types, as above, pass a `DirNamespace` to `CypherEngine` in place of the `datasets` dict. The
 engine then asks it for one table per label and relationship type in the config, spelled as written there
-(`Person` looks for `Person.lance`), and opens each at its latest version:
+(`Person` looks for `Person.lance`), and opens each at its latest version. A relationship registered with
+`table=` looks for that name instead of its type's:
 
 ```python
 from lance_csr import CypherEngine, CypherQuery, DirNamespace
@@ -282,8 +283,8 @@ namespace = DirNamespace(
 engine = CypherEngine(config, namespace, use_csr=True)
 ```
 
-`DirNamespace` is the only namespace the Python and TypeScript packages accept. Tables whose names don't match
-your labels and relationship types still need the `datasets` dict, and so do tables that don't sit in one
+`DirNamespace` is the only namespace the Python and TypeScript packages accept. Node tables whose names don't match
+your labels still need the `datasets` dict, and so do tables that don't sit in one
 directory, such as those of a LanceDB Cloud database (`db://...`), which live behind LanceDB's service rather
 than at a path in a bucket. The Rust crate accepts any Lance namespace; see
 [Graph mappings and pinned snapshots](rust.md#graph-mappings-and-pinned-snapshots).

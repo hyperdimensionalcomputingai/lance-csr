@@ -59,6 +59,9 @@ impl DataFusionPlanner {
             // Branches consume distinct relationship instances, in analysis order.
             ctx.relationship_instance_idx = branch.relationship_instance_idx;
         }
+        if self.config.has_multi_pair_relationships() {
+            plans = self.with_tables(inputs, plans)?;
+        }
         let mut columns: Vec<arrow_schema::FieldRef> = Vec::new();
         for plan in &plans {
             for field in plan.schema().fields() {
@@ -113,6 +116,90 @@ impl DataFusionPlanner {
             })?
             .build()
             .map_err(|e| self.plan_error("Failed to build UNION", e))
+    }
+
+    /// The branch `plans` of `inputs`, each with the table of every variable that branches
+    /// read from different tables, as a literal column. Ids can repeat across the tables, so
+    /// DISTINCT and grouping by such a variable need it to tell its rows apart.
+    fn with_tables(
+        &self,
+        inputs: &[LogicalOperator],
+        plans: Vec<LogicalPlan>,
+    ) -> Result<Vec<LogicalPlan>> {
+        use crate::path_value::{edge_table_column, node_table_column};
+        use datafusion::common::Column;
+        use datafusion::logical_expr::{lit, Expr};
+        use std::collections::BTreeMap;
+
+        // Per branch: table column name -> (the variable's column prefix, its table).
+        let mut branches: Vec<BTreeMap<String, (String, String)>> =
+            Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let analysis = crate::datafusion_planner::analysis::analyze(input)?;
+            let nodes = analysis
+                .var_to_label
+                .iter()
+                .map(|(variable, label)| (node_table_column(variable), variable, label));
+            let edges = analysis
+                .relationship_instances
+                .iter()
+                .map(|r| (edge_table_column(&r.alias), &r.alias, &r.rel_type));
+            branches.push(
+                nodes
+                    .chain(edges)
+                    .map(|(column, variable, table)| {
+                        let prefix = format!("{}__", variable.to_lowercase());
+                        (column, (prefix, table.to_lowercase()))
+                    })
+                    .collect(),
+            );
+        }
+        let has =
+            |plan: &LogicalPlan, name: &str| plan.schema().has_column_with_unqualified_name(name);
+        let mut differ = std::collections::BTreeSet::new();
+        let mut first_table = BTreeMap::new();
+        for (name, (_, table)) in branches.iter().flatten() {
+            if *first_table.entry(name).or_insert(table) != table {
+                differ.insert(name.clone());
+            }
+        }
+        // A nested union may already carry a table column.
+        for field in plans.iter().flat_map(|plan| plan.schema().fields()) {
+            if first_table.contains_key(field.name()) {
+                differ.insert(field.name().clone());
+            }
+        }
+        plans
+            .into_iter()
+            .zip(&branches)
+            .map(|(plan, tables)| {
+                let added: Vec<Expr> = differ
+                    .iter()
+                    .filter(|name| !has(&plan, name))
+                    .filter_map(|name| tables.get(name).map(|table| (name, table)))
+                    .filter(|(_, (prefix, _))| {
+                        plan.schema()
+                            .fields()
+                            .iter()
+                            .any(|f| f.name().starts_with(prefix.as_str()))
+                    })
+                    .map(|(name, (_, table))| lit(table.clone()).alias(name))
+                    .collect();
+                if added.is_empty() {
+                    return Ok(plan);
+                }
+                let exprs: Vec<Expr> = plan
+                    .schema()
+                    .iter()
+                    .map(|(qualifier, f)| Expr::Column(Column::new(qualifier.cloned(), f.name())))
+                    .chain(added)
+                    .collect();
+                LogicalPlanBuilder::from(plan)
+                    .project(exprs)
+                    .and_then(|b| b.build())
+                    .map_err(|e| self.plan_error("Failed to add a branch's tables", e))
+            })
+            .collect()
     }
 
     /// Language-level UNION validates the positional output contract before concatenation.
@@ -285,11 +372,17 @@ impl DataFusionPlanner {
         if columns.is_empty() {
             return None;
         }
-        // A relationship's type column travels with its properties, renamed with them.
-        let kind = crate::path_value::relationship_type_column(&var);
-        if let Some((qualifier, f)) = schema.iter().find(|(_, f)| f.name() == &kind) {
-            let name = crate::path_value::relationship_type_column(alias.unwrap_or(&var));
-            columns.push(column(qualifier, f.name()).alias(name));
+        // Its type and table columns travel with its properties, renamed with them.
+        for internal in [
+            crate::path_value::relationship_type_column,
+            crate::path_value::node_table_column,
+            crate::path_value::edge_table_column,
+        ] {
+            let name = internal(&var);
+            if let Some((qualifier, f)) = schema.iter().find(|(_, f)| f.name() == &name) {
+                let name = internal(alias.unwrap_or(&var));
+                columns.push(column(qualifier, f.name()).alias(name));
+            }
         }
         Some(columns)
     }

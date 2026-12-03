@@ -48,10 +48,7 @@ pub fn build_graph_config(spec: GraphConfigSpec) -> napi::Result<GraphConfigInfo
             .iter_node_mappings()
             .map(|(name, _)| name.clone())
             .collect(),
-        relationship_types: config
-            .iter_relationship_mappings()
-            .map(|(_, mapping)| mapping.relationship_type.to_lowercase())
-            .collect(),
+        relationship_types: config.iter_relationship_types().cloned().collect(),
     })
 }
 

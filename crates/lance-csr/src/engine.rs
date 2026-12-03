@@ -46,7 +46,7 @@ use lance::dataset::Dataset;
 use serde_json::Value as JsonValue;
 
 use crate::case_insensitive::EqIgnoreCase;
-use crate::config::GraphConfig;
+use crate::config::{GraphConfig, RelationshipMapping};
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
     CountCsrDegrees, CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns,
@@ -315,7 +315,7 @@ impl EngineSource {
     }
 }
 
-/// CSR adjacency statistics for one relationship type; see [`CypherEngine::csr_stats`].
+/// CSR adjacency statistics for one relationship dataset; see [`CypherEngine::csr_stats`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsrStats {
     /// Live indexed edges (null endpoints are skipped).
@@ -435,7 +435,8 @@ fn configured_query(
 ) -> Result<CypherQuery> {
     let query = CypherQuery::new(text)?
         .with_config(config.clone())
-        .with_fan_out(state.fan_out());
+        .with_fan_out(state.fan_out())
+        .with_checked_sources();
     Ok(if use_csr {
         query.with_adjacency(state.adjacency_catalog())
     } else {
@@ -462,7 +463,7 @@ struct NodeIndexEntry {
     build_ms: f64,
 }
 
-/// Both-direction adjacencies for one relationship type, plus the source they came from.
+/// Both-direction adjacencies for one relationship dataset, plus the source they came from.
 #[derive(Clone)]
 struct CsrEntry {
     /// Dataset the adjacencies reflect; reused while it is the same snapshot.
@@ -699,7 +700,8 @@ fn same_lance_snapshot(a: &Dataset, b: &Dataset) -> bool {
         && a.manifest().timestamp_nanos == b.manifest().timestamp_nanos
 }
 
-/// Check that every configured id/endpoint column exists in its dataset.
+/// Check that every configured id/endpoint column exists in its dataset, and that the
+/// datasets of one relationship type have the same property columns.
 ///
 /// Labels and columns compare case-insensitively, matching the planner. Mappings
 /// without a dataset are left for query time, as before, so unused labels stay legal.
@@ -732,7 +734,95 @@ fn validate_sources(config: &GraphConfig, schemas: &HashMap<String, SchemaRef>) 
         check(mapping.table_name(), &mapping.source_id_field)?;
         check(mapping.table_name(), &mapping.target_id_field)?;
     }
+    check_pair_properties(config, |table| schema_for(table).cloned())
+}
+
+/// Check that the datasets of each relationship type with several pairs have the same
+/// property columns. Datasets `schema_for` has no schema for are not checked. Costs
+/// nothing when no type has several pairs.
+fn check_pair_properties(
+    config: &GraphConfig,
+    schema_for: impl Fn(&str) -> Option<SchemaRef>,
+) -> Result<()> {
+    if !config.has_multi_pair_relationships() {
+        return Ok(());
+    }
+    for rel_type in config.iter_relationship_types() {
+        let mappings = config.relationship_mappings_for_type(rel_type);
+        if mappings.len() < 2 {
+            continue;
+        }
+        let mut first: Option<(&RelationshipMapping, SchemaRef)> = None;
+        for mapping in mappings {
+            let Some(schema) = schema_for(mapping.table_name()) else {
+                continue;
+            };
+            match &first {
+                None => first = Some((mapping, schema)),
+                Some((other, other_schema)) => {
+                    check_same_properties((*other, other_schema), (mapping, &schema))?
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// [`check_pair_properties`] for a query that runs without an engine. A dataset the catalog
+/// has no source for, or gives no columns for, is not checked: its schema is unknown.
+pub(crate) fn check_catalog_pair_properties(
+    config: &GraphConfig,
+    catalog: &dyn GraphSourceCatalog,
+) -> Result<()> {
+    check_pair_properties(config, |table| {
+        let schema = catalog.relationship_source(table)?.schema();
+        (!schema.fields().is_empty()).then_some(schema)
+    })
+}
+
+/// Check that two datasets of one relationship type have the same property columns: every
+/// column but each one's own endpoints, in any order, with the same names
+/// (case-insensitive) and Arrow types. Nullability may differ.
+fn check_same_properties(
+    (a, a_schema): (&RelationshipMapping, &SchemaRef),
+    (b, b_schema): (&RelationshipMapping, &SchemaRef),
+) -> Result<()> {
+    let properties = |mapping: &RelationshipMapping, schema: &SchemaRef| {
+        let mut columns: Vec<_> = schema
+            .fields()
+            .iter()
+            .filter(|f| {
+                !f.name().eq_ignore_case(&mapping.source_id_field)
+                    && !f.name().eq_ignore_case(&mapping.target_id_field)
+            })
+            // Unicode lowercase, as plans name columns; see `qualify_column`.
+            .map(|f| (f.name().to_lowercase(), f.data_type().clone()))
+            .collect();
+        columns.sort_by(|x, y| x.0.cmp(&y.0));
+        columns
+    };
+    let (left, right) = (properties(a, a_schema), properties(b, b_schema));
+    let same = left.len() == right.len()
+        && left
+            .iter()
+            .zip(&right)
+            .all(|(x, y)| x.0 == y.0 && x.1.equals_datatype(&y.1));
+    if same {
+        return Ok(());
+    }
+    let describe = |columns: &[(String, arrow_schema::DataType)]| {
+        let columns: Vec<_> = columns.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        columns.join(", ")
+    };
+    Err(config_error(format!(
+        "All datasets of relationship type '{}' must have the same property columns, but '{}' \
+         has [{}] and '{}' has [{}]",
+        a.relationship_type,
+        a.table_name(),
+        describe(&left),
+        b.table_name(),
+        describe(&right),
+    )))
 }
 
 /// Resolve `table_name` through `namespace` and open its dataset; returns the location, the
@@ -1002,7 +1092,7 @@ async fn build_key_statistics(
                 continue;
             };
             endpoints = Some((
-                mapping.relationship_type.to_lowercase(),
+                config.relationship_plan_type(mapping).to_lowercase(),
                 src.name().clone(),
                 dst.name().clone(),
             ));
@@ -1281,9 +1371,9 @@ impl CypherEngine {
     /// node index.
     ///
     /// # Errors
-    /// [`GraphError::ConfigError`] if `sources` is empty or a configured id/endpoint
-    /// column is missing; [`GraphError::ExecutionError`] if a dataset cannot be
-    /// registered or scanned.
+    /// [`GraphError::ConfigError`] if `sources` is empty, a configured id/endpoint column is
+    /// missing, or the datasets of one relationship type have different property columns;
+    /// [`GraphError::ExecutionError`] if a dataset cannot be registered or scanned.
     pub async fn new(
         config: GraphConfig,
         sources: HashMap<String, EngineSource>,
@@ -1714,14 +1804,50 @@ impl CypherEngine {
         Ok(deleted)
     }
 
+    /// The name `csr_stats` and `csr_skipped` report each relationship dataset under, by its
+    /// key in the config: its type, plus the dataset name when the type has several. A type
+    /// may be spelled like such a name (types and datasets can hold any characters); it keeps
+    /// the name, and the pair gets ` #2`, ` #3` and so on, in dataset order.
+    fn csr_names(&self) -> HashMap<&str, String> {
+        let mut names = HashMap::new();
+        let mut taken = HashSet::new();
+        let mut pairs = Vec::new();
+        for (key, mapping) in self.config.iter_relationship_mappings() {
+            let rel_type = &mapping.relationship_type;
+            if self.config.relationship_plan_type(mapping) != rel_type {
+                pairs.push((key.as_str(), mapping));
+            } else {
+                taken.insert(rel_type.clone());
+                names.insert(key.as_str(), rel_type.clone());
+            }
+        }
+        pairs.sort_unstable_by_key(|(key, _)| *key);
+        for (key, mapping) in pairs {
+            let base = format!("{} ({})", mapping.relationship_type, mapping.table_name());
+            let mut name = base.clone();
+            let mut n = 2;
+            while !taken.insert(name.clone()) {
+                name = format!("{base} #{n}");
+                n += 1;
+            }
+            names.insert(key, name);
+        }
+        names
+    }
+
     /// CSR adjacency statistics per relationship type (experimental, `use_csr`).
+    ///
+    /// A type that connects several pairs of node tables has one entry per pair, keyed
+    /// `TYPE (dataset)`, since each pair has its own dataset, CSR and version. If that is
+    /// also another entry's name, ` #2` (or the next free number) follows it.
     ///
     /// An identical map after `checkout_latest()` means the snapshot itself was unchanged.
     pub fn csr_stats(&self) -> HashMap<String, CsrStats> {
         let state = self.snapshot();
+        let mut names = self.csr_names();
         self.config
             .iter_relationship_mappings()
-            .filter_map(|(_, mapping)| {
+            .filter_map(|(key, mapping)| {
                 let entry = state.csr.get(mapping.table_name())?;
                 let stats = CsrStats {
                     edges: entry.outgoing.num_edges(),
@@ -1734,23 +1860,25 @@ impl CypherEngine {
                     build_ms: entry.build_ms,
                     store_error: entry.store_error.clone(),
                 };
-                Some((mapping.relationship_type.clone(), stats))
+                Some((names.remove(key.as_str())?, stats))
             })
             .collect()
     }
 
     /// Relationship types that `use_csr` left without a CSR, each with a message that names
-    /// its endpoint column types. Their hops use hash joins. Empty without `use_csr`.
+    /// its endpoint column types. Their hops use hash joins. Empty without `use_csr`. Keyed as
+    /// [`csr_stats`](Self::csr_stats) is, so one pair of a type can be listed here and another there.
     pub fn csr_skipped(&self) -> HashMap<String, String> {
         if !self.options.use_csr {
             return HashMap::new();
         }
         let state = self.snapshot();
+        let mut names = self.csr_names();
         self.config
             .iter_relationship_mappings()
             .filter(|(_, mapping)| !state.csr.contains_key(mapping.table_name()))
-            .filter_map(|(_, mapping)| {
-                let rel_type = &mapping.relationship_type;
+            .filter_map(|(key, mapping)| {
+                let rel_type = names.remove(key.as_str())?;
                 let (_, source) = state
                     .sources
                     .iter()
@@ -1771,7 +1899,7 @@ impl CypherEngine {
                     endpoint(&mapping.source_id_field),
                     endpoint(&mapping.target_id_field),
                 );
-                Some((rel_type.clone(), message))
+                Some((rel_type, message))
             })
             .collect()
     }

@@ -124,10 +124,14 @@ let config = GraphConfig::builder()
 `GraphConfig`'s mapping fields are private, so mappings are built only through `GraphConfigBuilder`,
 which normalizes keys. Use `get_node_mapping(label)` and `get_relationship_mapping(type_name)` for
 case-insensitive lookups. The iterators yield read-only `(normalized_key, mapping)` pairs in
-unspecified order. For a relationship, the key is its dataset name. A Rust caller can set
+unspecified order. For a relationship, the key is its dataset name. To name the dataset yourself,
+use `rel_table_with_table`, which takes the name as an extra `Option<String>`, or set
 `knows.table = Some("friend_edges".into())` on a mutable mapping before registration.
 Supply the edges under `friend_edges` and query them as `[:KNOWS]`. Omitting `table` uses
 the type name as the dataset name, including when reading an older serialized configuration.
+
+Register a type once per pair of node tables to connect several pairs. Each pair reads its own
+dataset, so at most one of them can leave out `table`.
 
 ## Executing Cypher Queries
 

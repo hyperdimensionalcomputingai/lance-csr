@@ -22,7 +22,10 @@ new snapshot with an empty cache.
 
 The relationship mapping supplies two names. Cypher resolves a pattern and evaluates
 `type(r)` using the relationship type. Dataset scans, namespace opens and the stored
-CSR use `RelationshipMapping::table_name()`, which defaults to the type name.
+CSR use `RelationshipMapping::table_name()`, which defaults to the type name. A type can
+have several mappings, one per pair of node tables, and each has its own dataset name. The
+[planner reads such a type as alternatives](optimizer.md#alternation-and-multi-label-nodes-become-branches)
+over its datasets.
 
 ## Cooperative deadlines
 
