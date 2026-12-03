@@ -11,11 +11,16 @@
 //! itself. A column's use is decided at the node that reads it, so a column of the same
 //! name elsewhere in the plan (a lookup's `b__name` above an aggregate that drops the
 //! hop's `b__name`) no longer keeps it alive.
+//!
+//! A top-k sort (`ORDER BY ... LIMIT`) above the hops also moves the wide target
+//! columns (strings, lists) that only the RETURN or WITH projection reads: the hops
+//! fetch ids, and a [`NodeLookupNode`] after the sort fetches those columns for the
+//! rows it keeps (see [`late_lookup`]).
 
 use super::*;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::JoinType;
-use datafusion::logical_expr::Distinct;
+use datafusion::logical_expr::{Distinct, Projection, Sort, SortExpr};
 
 type DFResult<T> = datafusion::common::Result<T>;
 
@@ -62,7 +67,204 @@ fn prune(plan: LogicalPlan, required: &[usize]) -> DFResult<Transformed<LogicalP
         Some(Pruned::Narrowed(node, required)) => {
             Ok(Transformed::yes(prune_inputs(node, &required)?.data))
         }
-        None => prune_inputs(plan, required),
+        None => match late_lookup(&plan)? {
+            Some(plan) => Ok(Transformed::yes(plan)),
+            None => prune_inputs(plan, required),
+        },
+    }
+}
+
+/// `plan`, a top-k sort (`ORDER BY ... LIMIT`) of a projection, as RETURN and WITH plan
+/// it, with the wide target columns the projection reads, and the sort doesn't,
+/// fetched after the sort instead of by the CSR hops below it. The hops then carry
+/// only ids through every later expansion, and a [`NodeLookupNode`] per node reads the
+/// kept rows. The projection moves above the sort and runs on the kept rows too, so
+/// its sort keys must rename input columns (`d__id AS d.id`). `None` when no column
+/// moves.
+fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
+    let LogicalPlan::Sort(sort) = plan else {
+        return Ok(None);
+    };
+    let (Some(_), LogicalPlan::Projection(projection)) = (sort.fetch, sort.input.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(keys) = keys_below_projection(sort, projection)? else {
+        return Ok(None);
+    };
+    let input = projection.input.as_ref();
+    let schema = input.schema();
+    let (mut reads, mut sorted) = (Vec::new(), Vec::new());
+    for expr in &projection.expr {
+        add_columns(expr, schema, &mut reads)?;
+    }
+    for key in &keys {
+        add_columns(&key.expr, schema, &mut sorted)?;
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    let mut wide = HashMap::new();
+    hop_wide_columns(input, &mut wide);
+    let moved: Vec<(usize, &LateColumn)> = reads
+        .iter()
+        .filter(|i| !sorted.contains(i))
+        .filter_map(|&i| Some((i, wide.get(schema.field(i).name())?.as_ref()?)))
+        .filter(|(_, late)| schema.index_of_column_by_name(None, &late.key).is_some())
+        .collect();
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    // The sort keys, the columns that stay and the lookups' keys.
+    let mut needed: Vec<usize> = reads
+        .iter()
+        .chain(&sorted)
+        .copied()
+        .filter(|i| !moved.iter().any(|(m, _)| m == i))
+        .chain(
+            moved
+                .iter()
+                .filter_map(|(_, late)| schema.index_of_column_by_name(None, &late.key)),
+        )
+        .collect();
+    needed.sort_unstable();
+    needed.dedup();
+    let mut plan = LogicalPlan::Sort(Sort {
+        expr: keys,
+        input: Arc::new(prune(input.clone(), &needed)?.data),
+        fetch: sort.fetch,
+    });
+    // One lookup per node; a column still present is read below the sort.
+    let mut lookups: Vec<Vec<&LateColumn>> = Vec::new();
+    for (i, late) in moved {
+        if plan
+            .schema()
+            .index_of_column_by_name(None, schema.field(i).name())
+            .is_some()
+        {
+            continue;
+        }
+        match lookups.iter_mut().find(|node| node[0].key == late.key) {
+            Some(node) => node.push(late),
+            None => lookups.push(vec![late]),
+        }
+    }
+    if lookups.is_empty() {
+        return Ok(None);
+    }
+    for mut columns in lookups {
+        columns.sort_unstable_by_key(|c| c.column);
+        let lookup = NodeLookupNode::with_fields(
+            plan,
+            columns[0].key.clone(),
+            columns[0].variable.clone(),
+            columns[0].rows.clone(),
+            columns.iter().map(|c| c.field.clone()).collect(),
+            columns.iter().map(|c| c.column).collect(),
+        )
+        .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))?;
+        plan = extension(lookup);
+    }
+    let projection = Projection::try_new(projection.expr.clone(), Arc::new(plan))?;
+    Ok(Some(LogicalPlan::Projection(projection)))
+}
+
+/// `sort`'s keys over `projection`'s input: each column a key names must be one the
+/// projection only renames. `None` when a key reads a computed output.
+fn keys_below_projection(sort: &Sort, projection: &Projection) -> DFResult<Option<Vec<SortExpr>>> {
+    let mut keys = Vec::with_capacity(sort.expr.len());
+    for key in &sort.expr {
+        let mut renamed = true;
+        let expr = key.expr.clone().transform(|e| {
+            let Expr::Column(column) = &e else {
+                return Ok(Transformed::no(e));
+            };
+            match &projection.expr[projection.schema.index_of_column(column)?] {
+                Expr::Column(source) => Ok(Transformed::yes(Expr::Column(source.clone()))),
+                Expr::Alias(alias) if matches!(alias.expr.as_ref(), Expr::Column(_)) => {
+                    Ok(Transformed::yes(alias.expr.as_ref().clone()))
+                }
+                _ => {
+                    renamed = false;
+                    Ok(Transformed::no(e))
+                }
+            }
+        })?;
+        if !renamed {
+            return Ok(None);
+        }
+        keys.push(SortExpr {
+            expr: expr.data,
+            ..key.clone()
+        });
+    }
+    Ok(Some(keys))
+}
+
+/// A wide target column a CSR hop fetches, as a lookup after a top-k sort would fetch
+/// it instead.
+struct LateColumn {
+    variable: String,
+    rows: Arc<NodeRows>,
+    /// The hop's output field (`d__note`), whose nullability the lookup keeps, and its
+    /// column index in `rows`.
+    field: Field,
+    column: usize,
+    /// The target's id column (`d__id`), the lookup's key.
+    key: String,
+}
+
+/// Worth fetching late: values without a fixed width (strings, binaries, lists) and
+/// fixed-size lists. Copying a number through a hop costs about as much as looking it
+/// up again.
+fn wide(data_type: &DataType) -> bool {
+    !(data_type.is_primitive() || matches!(data_type, DataType::Boolean | DataType::Null))
+}
+
+/// Add to `found` the wide target columns the CSR hops in `plan` fetch, by output name
+/// (`d__note`); `None` for a name two nodes add. A variable bound again after WITH
+/// reuses its column names, so `b__name` may come from a scan or lookup of another
+/// label rather than from the hop.
+#[recursive::recursive]
+fn hop_wide_columns(plan: &LogicalPlan, found: &mut HashMap<String, Option<LateColumn>>) {
+    let hop = match plan {
+        LogicalPlan::Extension(ext) => ext.node.as_any().downcast_ref::<CsrExpandNode>(),
+        _ => None,
+    };
+    match hop.and_then(|h| h.target.as_ref().filter(|_| h.degrees.is_none())) {
+        None => {
+            for field in plan.schema().fields() {
+                let name = field.name();
+                if !plan
+                    .inputs()
+                    .iter()
+                    .any(|i| i.schema().fields().iter().any(|f| f.name() == name))
+                {
+                    found.insert(name.clone(), None);
+                }
+            }
+        }
+        Some(target) => {
+            let rows = &target.rows;
+            let key = qualify_column(&target.variable, rows.schema.field(rows.id_index).name());
+            for (&c, field) in target.columns.iter().zip(&target.fields) {
+                if c == rows.id_index || !wide(field.data_type()) {
+                    continue;
+                }
+                let late = LateColumn {
+                    variable: target.variable.clone(),
+                    rows: rows.clone(),
+                    field: field.clone(),
+                    column: c,
+                    key: key.clone(),
+                };
+                found
+                    .entry(field.name().clone())
+                    .and_modify(|seen| *seen = None)
+                    .or_insert(Some(late));
+            }
+        }
+    }
+    for input in plan.inputs() {
+        hop_wide_columns(input, found);
     }
 }
 
@@ -258,7 +460,7 @@ mod tests {
     use super::*;
     use arrow::array::StringArray;
     use datafusion::logical_expr::{exists, out_ref_col, Projection};
-    use datafusion::prelude::{col, lit};
+    use datafusion::prelude::{col, ident, lit};
 
     fn people() -> Arc<NodeRows> {
         let batch = RecordBatch::try_from_iter([
@@ -353,6 +555,92 @@ mod tests {
             let mut expected = vec!["a__id"];
             expected.extend(outputs.into_iter().filter(|name| *name != "a__id"));
             assert_eq!(plan.inputs()[0].schema().field_names(), expected);
+        }
+    }
+
+    /// A hop from `a` to `b` that fetches every column of [`people`] for `b`.
+    async fn hop_to_b() -> LogicalPlan {
+        let edges = super::super::tests::edge_stream(vec![Some(10)], vec![Some(20)]);
+        let adjacency = Adjacency::build(edges, "src", "dst").await.unwrap();
+        let rows = people();
+        let fields = rows
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_name(format!("b__{}", f.name())))
+            .collect();
+        extension(
+            CsrExpandNode::try_new(
+                ids("a"),
+                "a__id".into(),
+                Field::new("r__src", DataType::Int64, true),
+                Field::new("r__dst", DataType::Int64, true),
+                Neighbors::directed(Arc::new(adjacency)),
+                Some(TargetLookup::new("b".into(), rows, fields)),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// `RETURN b.name, b.id ORDER BY <key> [LIMIT <limit>]` over `input`, as the
+    /// planner builds it.
+    fn return_sorted(input: LogicalPlan, key: &str, limit: Option<usize>) -> LogicalPlan {
+        LogicalPlanBuilder::from(input)
+            .project(vec![
+                col("b__name").alias("b.name"),
+                col("b__id").alias("b.id"),
+            ])
+            .unwrap()
+            .sort_with_limit(vec![ident(key).sort(true, false)], limit)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// The columns the hops in `plan` add.
+    fn hop_columns(plan: &LogicalPlan) -> Vec<String> {
+        let mut found = vec![];
+        plan.apply(|node| {
+            if let LogicalPlan::Extension(ext) = node {
+                if let Some(hop) = ext.node.as_any().downcast_ref::<CsrExpandNode>() {
+                    found.extend(hop.added_columns().cloned());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found
+    }
+
+    #[tokio::test]
+    async fn a_top_k_sort_looks_wide_columns_up_after_it() {
+        let plan = pruned(return_sorted(hop_to_b().await, "b.id", Some(1)));
+        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
+        assert_eq!(hop_columns(&plan), ["b__id"]);
+        let LogicalPlan::Projection(top) = &plan else {
+            panic!("the projection moves above the sort")
+        };
+        assert!(matches!(top.input.as_ref(), LogicalPlan::Extension(_)));
+    }
+
+    #[tokio::test]
+    async fn columns_the_sort_or_a_filter_below_it_reads_stay_with_the_hop() {
+        let hop = hop_to_b().await;
+        let filtered = LogicalPlanBuilder::from(hop.clone())
+            .filter(col("b__name").eq(lit("a")))
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [
+            return_sorted(hop.clone(), "b.name", Some(1)),
+            // A sort without a limit keeps every row.
+            return_sorted(hop, "b.id", None),
+            return_sorted(filtered, "b.id", Some(1)),
+        ] {
+            let plan = pruned(plan);
+            assert!(lookups(&plan).is_empty());
+            assert!(hop_columns(&plan).contains(&"b__name".to_string()));
         }
     }
 

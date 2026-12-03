@@ -35,6 +35,34 @@ A `NodeLookup` fetches only the properties needed above that lookup. For example
 requested properties disappears. A shortest path whose caller reads only its length emits one length per
 matching path, including ties, and skips building the list of node ids.
 
+A top-k sort (`ORDER BY ... LIMIT n`) keeps only `n` rows, but each hop below it copies every column it carries into
+each row it emits. A string fetched by the first hop is copied again by every later hop, and by the sort, for rows
+the sort then discards. When the RETURN or WITH projection under such a sort reads wide target properties (strings,
+binaries and lists) that the sort keys don't, the rule drops them from their hops and adds a `NodeLookup` per node
+after the sort, which fetches them by id for the `n` rows kept. The projection moves above the sort, so it runs on
+those rows too. Numbers and booleans stay with their hop, since copying one costs about as much as looking it up:
+
+```text
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) RETURN b.name, c.name ORDER BY c.id DESC LIMIT 2
+
+ProjectionExec: expr=[b__name@2 as b.name, c__name@3 as c.name]
+  NodeLookupExec: key=c__id, take=c[c__name]
+    NodeLookupExec: key=b__id, take=b[b__name]
+      SortPreservingMergeExec: [c__id@1 DESC], fetch=2
+        SortExec: TopK(fetch=2), expr=[c__id@1 DESC], preserve_partitioning=[true]
+          FilterExec: b__id@1 != a__id@0 OR c__id@2 != b__id@1, projection=[b__id@1, c__id@2]
+            CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
+              RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+                CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
+                  ...
+```
+
+A property stays with its hop when the sort or an operator below it reads it, when a sort key is computed
+(`ORDER BY count(*)`) rather than a renamed column, or when another operator below adds a column of the same name, as
+the branches of a `UNION` do, or a variable bound again after `WITH` to a node of another label. Only a top-k sort moves properties. A filter can keep almost every row: the filter that
+keeps a pattern's relationships distinct sits above every multi-hop pattern and removes almost none, so a lookup after
+it would read nearly the same rows the hop did.
+
 Pruning stops at an operator that doesn't report which input columns it reads (through
 `necessary_children_exprs`): everything below it keeps all its columns. `ShortestPath` and `PathMatch` don't
 report them yet, so a hop under a shortest path still fetches every property of its target, even when the

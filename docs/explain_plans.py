@@ -133,6 +133,12 @@ def main() -> None:
         "MATCH (a:Person {id: 1})-[:KNOWS*1..3]->(b:Person) RETURN b.name",
     )
     show(
+        "optimizer.md: wide columns looked up after a top-k sort",
+        csr,
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) "
+        "RETURN b.name, c.name ORDER BY c.id DESC LIMIT 2",
+    )
+    show(
         "operators.md: NodeLookup",
         csr,
         "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH b, count(*) AS n RETURN b.name, n",
