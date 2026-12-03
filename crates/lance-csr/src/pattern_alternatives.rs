@@ -39,22 +39,13 @@ fn zero_hop(rel: &RelationshipPattern) -> bool {
         .is_some_and(|r| r.min == Some(0) && r.max == Some(0))
 }
 
-/// `label` as its node table spells it.
-fn registered<'a>(config: &'a GraphConfig, label: &'a str) -> &'a str {
-    config
-        .get_node_mapping(label)
-        .map_or(label, |mapping| mapping.label.as_str())
-}
-
-/// The configured endpoint labels of a relationship type, when it has both, spelled as
-/// their node tables are.
+/// The configured endpoint labels of a relationship type, when it has both.
 fn endpoints<'a>(config: &'a GraphConfig, kind: &str) -> Option<(&'a str, &'a str)> {
     let mapping = config.get_relationship_mapping(kind)?;
-    let (source, target) = mapping
+    mapping
         .source_label
         .as_deref()
-        .zip(mapping.target_label.as_deref())?;
-    Some((registered(config, source), registered(config, target)))
+        .zip(mapping.target_label.as_deref())
 }
 
 /// Hop range of one segment; a shortest path without an upper bound has none.
@@ -310,14 +301,11 @@ pub fn infer_labels(
     let end_label = |rel: &RelationshipPattern, source: bool| -> Option<String> {
         let mut labels = rel.types.iter().map(|t| {
             let m = config.get_relationship_mapping(t)?;
-            let label = if source {
-                &m.source_label
+            if source {
+                m.source_label.clone()
             } else {
-                &m.target_label
-            };
-            label
-                .as_deref()
-                .map(|label| registered(config, label).to_string())
+                m.target_label.clone()
+            }
         });
         let first = labels.next()??;
         labels.all(|l| l.as_ref() == Some(&first)).then_some(first)

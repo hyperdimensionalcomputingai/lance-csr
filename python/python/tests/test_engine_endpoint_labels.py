@@ -196,10 +196,15 @@ def test_whole_node_projection_uses_the_actual_branch_tables(use_csr):
     for kind, source, target in [
         ("R", "Person", "Com|pany"),
         ("S", "Com|pany", "City"),
+        ("T", "Com|pany|City", "Person"),
     ]:
         config = config.rel_table(kind, source, target, "src", "dst")
         tables[kind] = pa.table({"src": [1], "dst": [1]})
     engine = CypherEngine(config.build(), tables, use_csr=use_csr)
+
+    # `b` is never in the unrelated table, so a later hop must not read it.
+    with pytest.raises(ValueError, match="no combination"):
+        engine.execute("MATCH (a)-[:R|S]->(b) MATCH (b)-[:T]->(c) RETURN c.pid")
 
     path = "(a)-[:R|S]->(b)"
     matched = engine.execute("MATCH (a:Person)-[:R|S]->(b)-[:R|S]->(c) RETURN b")

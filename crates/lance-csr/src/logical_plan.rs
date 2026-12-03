@@ -2084,22 +2084,13 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     /// The one label, or a name for several that is neither a node label nor the name of
-    /// other labels. Labels that are combined names themselves count as their members.
-    /// Schema-only and live bindings never share a name.
+    /// other labels. Schema-only and live bindings never share a name.
     fn combined_label(&mut self, mut labels: Vec<String>, schema_only: bool) -> String {
         if labels.len() == 1 {
             return labels.remove(0);
         }
-        let mut members: Vec<String> = Vec::new();
-        for label in &labels {
-            for member in self.member_labels(label) {
-                if !members.contains(member) {
-                    members.push(member.clone());
-                }
-            }
-        }
-        let mut name = members.join("|");
-        let entry = (members, schema_only);
+        let mut name = labels.join("|");
+        let entry = (labels, schema_only);
         while self.config.get_node_mapping(&name).is_some()
             || self
                 .combined_labels
