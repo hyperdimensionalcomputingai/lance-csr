@@ -7,7 +7,7 @@
 //! parallel edges distinguish a hop from earlier hops of the same type.
 
 use crate::ast::{PropertyValue, RelationshipDirection};
-use crate::case_insensitive::qualify_column;
+use crate::case_insensitive::{qualify_column, EqIgnoreCase};
 use crate::datafusion_planner::analysis::RelationshipInstance;
 use crate::datafusion_planner::join_ops::{SourceJoinParams, TargetJoinParams};
 use crate::datafusion_planner::scan_ops::TrailIdentity;
@@ -60,7 +60,7 @@ impl DataFusionPlanner {
         for segment in segments {
             // A single-segment alternation counts only positive lengths toward its cap.
             let identity =
-                single && segment.range[0] == 0 && from.eq_ignore_ascii_case(segment.end_label);
+                single && segment.range[0] == 0 && from.eq_ignore_case(segment.end_label);
             let enumerated = segment_sequences(
                 &self.config,
                 segment.types,
@@ -80,16 +80,6 @@ impl DataFusionPlanner {
                 _ => return Ok(None),
             };
             if sequences.is_empty() {
-                if single
-                    && segment.types.len() > 1
-                    && segment.range[0] > 0
-                    && *segment.direction != RelationshipDirection::Undirected
-                {
-                    return Err(GraphError::PlanError {
-                        message: "no sequence of relationship types in the variable-length pattern chains its endpoint labels".into(),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    });
-                }
                 return self.trail_no_match(input, start, segments).map(Some);
             }
             branches *= sequences.len();

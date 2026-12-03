@@ -58,8 +58,9 @@ pub struct RelationshipMapping {
     /// Optional filter conditions for this relationship type
     pub filter_conditions: Option<String>,
     /// Node labels at the source and target end, like `FROM Post TO Person` in a Kuzu
-    /// REL table. Only needed to plan relationship-type alternation (`[:A|B]`) or
-    /// multi-label nodes, where they decide which label goes with which type.
+    /// REL table. A pattern whose node labels differ from them matches nothing, and they
+    /// decide which label goes with which type for relationship-type alternation
+    /// (`[:A|B]`) or multi-label nodes. Without both, neither can be checked.
     #[serde(default)]
     pub source_label: Option<String>,
     #[serde(default)]

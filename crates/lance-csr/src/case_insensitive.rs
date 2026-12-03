@@ -9,6 +9,20 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+/// Compares labels and relationship types as [`GraphConfig`](crate::config::GraphConfig)
+/// keys them: by their Unicode lowercase form. ASCII names are compared without allocating.
+pub(crate) trait EqIgnoreCase {
+    fn eq_ignore_case(&self, other: &str) -> bool;
+}
+
+impl EqIgnoreCase for str {
+    fn eq_ignore_case(&self, other: &str) -> bool {
+        self.eq_ignore_ascii_case(other)
+            || (!(self.is_ascii() && other.is_ascii())
+                && self.to_lowercase() == other.to_lowercase())
+    }
+}
+
 /// A string wrapper that performs case-insensitive comparisons and hashing.
 ///
 /// Internally stores the lowercase version for efficient comparison.

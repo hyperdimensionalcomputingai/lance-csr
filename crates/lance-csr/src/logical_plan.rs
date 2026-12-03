@@ -8,7 +8,7 @@
 //!
 //! Logical plans describe WHAT operations to perform, not HOW to perform them.
 
-use crate::case_insensitive::qualify_column;
+use crate::case_insensitive::{qualify_column, EqIgnoreCase};
 use crate::error::{GraphError, Result};
 use crate::{ast::*, GraphConfig};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,13 @@ use std::collections::{HashMap, HashSet};
 pub enum LogicalOperator {
     /// One row with no bound variables, for queries without reading clauses.
     SingleRow,
+    /// No rows, with the columns of `input`, which is never run: a MATCH whose node labels
+    /// cannot match its relationships' endpoint labels.
+    Empty {
+        input: Box<LogicalOperator>,
+        /// Node bindings in scope on entry, including aliases introduced by WITH.
+        bound_labels: HashMap<String, String>,
+    },
     /// Language-level UNION; unlike pattern alternation, branches must share output schema.
     QueryUnion {
         left: Box<LogicalOperator>,
@@ -275,6 +282,11 @@ pub struct LogicalPlanner<'a> {
     /// lacks is a missing column in that branch's scan, so their conditions stay above
     /// the union, where it is null.
     mixed_labels: HashSet<String>,
+    /// The labels behind each combined name that [`Self::combined_label`] made, and whether
+    /// it only gives the columns of a pattern that matches nothing.
+    combined_labels: HashMap<String, (Vec<String>, bool)>,
+    /// Planning a clause already known to match nothing, for its columns only.
+    unmatchable: bool,
 }
 
 impl<'a> LogicalPlanner<'a> {
@@ -293,6 +305,8 @@ impl<'a> LogicalPlanner<'a> {
             wildcard_relationships: false,
             seed_source: None,
             mixed_labels: HashSet::new(),
+            combined_labels: HashMap::new(),
+            unmatchable: false,
         }
     }
 
@@ -427,6 +441,13 @@ impl<'a> LogicalPlanner<'a> {
                 let (Some(first), Some(last)) = (starts.first(), ends.first()) else {
                     return false;
                 };
+                // A previous UNION can bind a variable to several tables. The trail operator
+                // requires a concrete table at each end; expansion reports unresolved labels.
+                if self.config.get_node_mapping(first).is_none()
+                    || self.config.get_node_mapping(last).is_none()
+                {
+                    return false;
+                }
                 let [min, max] = rel.hop_range();
                 let csr = max <= crate::MAX_VARIABLE_LENGTH_HOPS
                     && rel.properties.is_empty()
@@ -946,7 +967,7 @@ impl<'a> LogicalPlanner<'a> {
             });
         }
         let typed = self.reuse_relationship_types(&match_clause.patterns)?;
-        let inferred = MatchClause {
+        let mut inferred = MatchClause {
             patterns: crate::pattern_alternatives::infer_labels(
                 &typed,
                 self.config,
@@ -954,6 +975,22 @@ impl<'a> LogicalPlanner<'a> {
             ),
             ..match_clause.clone()
         };
+        if !self.unmatchable
+            && !crate::pattern_alternatives::can_match(
+                &inferred.patterns,
+                self.config,
+                &self.variables,
+            )
+        {
+            return self.plan_unmatchable(|planner| {
+                planner.plan_match_clause_with_base(base, match_clause, filter)
+            });
+        }
+        crate::pattern_alternatives::orient_undirected(
+            &mut inferred.patterns,
+            self.config,
+            &self.variables,
+        );
         if let Some(branches) = crate::pattern_alternatives::trail_label_branches(
             &inferred.patterns,
             self.config,
@@ -984,12 +1021,18 @@ impl<'a> LogicalPlanner<'a> {
                 self.config,
             )
         {
-            let branches = crate::pattern_alternatives::expand(
+            let expansion = crate::pattern_alternatives::expand(
                 &match_clause.patterns,
                 self.config,
                 &self.variables,
                 retain_variable,
             )?;
+            let branches = expansion.branches;
+            if !expansion.matchable {
+                return self.plan_unmatchable(|planner| {
+                    planner.plan_match_branches(base, branches, filter)
+                });
+            }
             return self.plan_match_branches(base, branches, filter);
         }
 
@@ -1096,6 +1139,27 @@ impl<'a> LogicalPlanner<'a> {
             Some((_, predicate)) => self.filter(plan, &predicate),
             None => Ok(plan),
         }
+    }
+
+    /// The plan of a clause that matches nothing: what `plan` would give, without its rows.
+    /// Planning it as usual binds its variables and still reports anything unsupported.
+    fn plan_unmatchable(
+        &mut self,
+        plan: impl FnOnce(&mut Self) -> Result<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        let bound_labels = self
+            .variables
+            .iter()
+            .filter(|(_, label)| self.config.get_node_mapping(label).is_some())
+            .map(|(name, label)| (name.clone(), label.clone()))
+            .collect();
+        let outer = std::mem::replace(&mut self.unmatchable, true);
+        let planned = plan(self);
+        self.unmatchable = outer;
+        Ok(LogicalOperator::Empty {
+            input: Box::new(planned?),
+            bound_labels,
+        })
     }
 
     /// A relationship variable written again without a type (`(c)-[r]->(d)`) takes the types
@@ -1227,7 +1291,7 @@ impl<'a> LogicalPlanner<'a> {
         // Endpoints of different labels are never the same node.
         let eq = |a: &String, b: &String| {
             let (la, lb) = (labels.get(a)?, labels.get(b)?);
-            la.eq_ignore_ascii_case(lb)
+            la.eq_ignore_case(lb)
                 .then(|| BooleanExpression::Comparison {
                     left: ValueExpression::Variable(a.clone()),
                     operator: ComparisonOperator::Equal,
@@ -1400,12 +1464,12 @@ impl<'a> LogicalPlanner<'a> {
         let bound_label = |variable: &str| {
             self.variables
                 .get(variable)
-                .filter(|label| !label.contains('|'))
+                .filter(|label| !self.combined_labels.contains_key(*label))
         };
         let fits = |node: &NodePattern, label: &str| {
             node.properties.is_empty()
                 && node.labels.len() <= 1
-                && node.labels.iter().all(|l| l.eq_ignore_ascii_case(label))
+                && node.labels.iter().all(|l| l.eq_ignore_case(label))
         };
         let start = path.start_node.variable.clone()?;
         let mut label = bound_label(&start)?.clone();
@@ -1436,12 +1500,12 @@ impl<'a> LogicalPlanner<'a> {
             let (from, to) = match rel.direction {
                 RelationshipDirection::Outgoing => (source, target),
                 RelationshipDirection::Incoming => (target, source),
-                RelationshipDirection::Undirected if source.eq_ignore_ascii_case(target) => {
+                RelationshipDirection::Undirected if source.eq_ignore_case(target) => {
                     (source, target)
                 }
                 RelationshipDirection::Undirected => return None,
             };
-            if !from.eq_ignore_ascii_case(&label) || !fits(&segment.end_node, to) {
+            if !from.eq_ignore_case(&label) || !fits(&segment.end_node, to) {
                 return None;
             }
             label = to.to_string();
@@ -1449,7 +1513,7 @@ impl<'a> LogicalPlanner<'a> {
             if let Some(variable) = &segment.end_node.variable {
                 // Only the last node may be bound, and an unbound one would be new.
                 let last = i + 1 == path.segments.len();
-                if !last || !bound_label(variable)?.eq_ignore_ascii_case(to) {
+                if !last || !bound_label(variable)?.eq_ignore_case(to) {
                     return None;
                 }
                 end = Some(variable.clone());
@@ -1467,7 +1531,7 @@ impl<'a> LogicalPlanner<'a> {
         match expr {
             ValueExpression::ScalarFunction { name, args }
                 if name.eq_ignore_ascii_case("labels")
-                    && matches!(args.as_slice(), [ValueExpression::Variable(var)] if self.variables.get(var).is_some_and(|label| label.contains('|'))) =>
+                    && matches!(args.as_slice(), [ValueExpression::Variable(var)] if self.variables.get(var).is_some_and(|label| self.combined_labels.contains_key(label))) =>
             {
                 Err(GraphError::UnsupportedFeature {
                     feature: "labels() on a mixed-label binding is not supported".to_string(),
@@ -1810,6 +1874,35 @@ impl<'a> LogicalPlanner<'a> {
                 reversed: false,
             });
         }
+        // The search compares ids alone, so it must not leave a node of a label the type
+        // does not connect: only the zero-hop path can match there.
+        let max_hops = length.and_then(|l| l.max).unwrap_or(u32::MAX);
+        let max_hops = if length.is_some_and(|l| l.min == Some(0))
+            && max_hops > 0
+            && crate::pattern_alternatives::possible_labels(
+                &path.start_node,
+                self.config,
+                &self.variables,
+            )
+            .zip(crate::pattern_alternatives::possible_labels(
+                &segment.end_node,
+                self.config,
+                &self.variables,
+            ))
+            .is_some_and(|(starts, finishes)| {
+                !crate::pattern_alternatives::can_connect(
+                    self.config,
+                    &rel.types,
+                    &rel.direction,
+                    [1, max_hops],
+                    &starts,
+                    &finishes,
+                )
+            }) {
+            0
+        } else {
+            max_hops
+        };
         Ok(LogicalOperator::ShortestPath {
             input: Box::new(plan.ok_or_else(|| GraphError::internal("both ends planned"))?),
             source_variable: ends[0].clone(),
@@ -1817,7 +1910,7 @@ impl<'a> LogicalPlanner<'a> {
             relationship_type: rel_type.clone(),
             direction: rel.direction.clone(),
             min_hops: length.and_then(|l| l.min).unwrap_or(1),
-            max_hops: length.and_then(|l| l.max).unwrap_or(u32::MAX),
+            max_hops,
             all: spec.all,
             path_variable,
         })
@@ -1971,16 +2064,52 @@ impl<'a> LogicalPlanner<'a> {
             }
         }
         self.mixed_labels = outer;
-        // A variable with different labels per branch gets a combined name that matches no
-        // node mapping, so a later clause expanding from it fails instead of guessing.
+        fn empty_branch(input: &LogicalOperator) -> bool {
+            match input {
+                LogicalOperator::Empty { .. } => true,
+                LogicalOperator::Union { inputs } => inputs.iter().all(empty_branch),
+                _ => false,
+            }
+        }
+        let schema_only = self.unmatchable || inputs.iter().all(empty_branch);
+        // A combined name matches no node mapping, so later traversals cannot guess a table.
         self.variables = labels
             .into_iter()
-            .map(|(var, labels)| (var, labels.join("|")))
+            .map(|(var, labels)| (var, self.combined_label(labels, schema_only)))
             .collect();
         Ok(match <[_; 1]>::try_from(inputs) {
             Ok([only]) => only,
             Err(inputs) => LogicalOperator::Union { inputs },
         })
+    }
+
+    /// The one label, or a name for several that is neither a node label nor the name of
+    /// other labels. Schema-only and live bindings never share a name.
+    fn combined_label(&mut self, mut labels: Vec<String>, schema_only: bool) -> String {
+        if labels.len() == 1 {
+            return labels.remove(0);
+        }
+        let mut name = labels.join("|");
+        let entry = (labels, schema_only);
+        while self.config.get_node_mapping(&name).is_some()
+            || self
+                .combined_labels
+                .get(&name)
+                .is_some_and(|other| *other != entry)
+        {
+            name.push('|');
+        }
+        self.combined_labels.insert(name.clone(), entry);
+        name
+    }
+
+    /// The labels of a combined name, or the label itself.
+    fn member_labels<'l>(&'l self, label: &'l String) -> &'l [String] {
+        self.combined_labels
+            .get(label)
+            .map_or(std::slice::from_ref(label), |(members, _)| {
+                members.as_slice()
+            })
     }
 
     /// Plan a node scan (ScanByLabel)
@@ -2017,7 +2146,7 @@ impl<'a> LogicalPlanner<'a> {
     fn validate_variable_label(&self, variable: &str, ast_labels: &[String]) -> Result<()> {
         if let Some(existing_label) = self.variables.get(variable) {
             if let Some(ast_label) = ast_labels.first() {
-                if ast_label != existing_label {
+                if !ast_label.eq_ignore_case(existing_label) {
                     return Err(GraphError::PlanError {
                         message: format!(
                             "Variable '{}' already has label '{}', cannot redefine as '{}'",
@@ -2243,7 +2372,9 @@ impl<'a> LogicalPlanner<'a> {
             LogicalOperator::VariableLengthExpand {
                 target_variable, ..
             } => Ok(target_variable.clone()),
-            LogicalOperator::Filter { input, .. } => self.extract_variable_from_plan(input),
+            LogicalOperator::Filter { input, .. } | LogicalOperator::Empty { input, .. } => {
+                self.extract_variable_from_plan(input)
+            }
             LogicalOperator::Project { input, .. } => self.extract_variable_from_plan(input),
             LogicalOperator::Distinct { input } => self.extract_variable_from_plan(input),
             LogicalOperator::Sort { input, .. } => self.extract_variable_from_plan(input),
@@ -2321,31 +2452,46 @@ impl<'a> LogicalPlanner<'a> {
                         }
                         // if it is a node variable, expand to all properties
                         Some(label) if label != "Unwound" && label != "Path" => {
-                            let mapping = self.config.get_node_mapping(label).ok_or_else(|| {
-                                GraphError::PlanError {
-                                    message: crate::error::unknown_node_label_message(label),
+                            // Flat columns would lose which table each row's node is from.
+                            if let Some((_, false)) = self.combined_labels.get(label) {
+                                return Err(GraphError::UnsupportedFeature {
+                                    feature: format!(
+                                        "RETURN of whole node '{var}', whose label is ambiguous; \
+                                         return its properties instead"
+                                    ),
                                     location: Location::new(file!(), line!(), column!()),
-                                }
-                            })?;
-
-                            projections.push(ProjectionItem {
-                                expression: ValueExpression::Property(PropertyRef {
-                                    variable: var.clone(),
-                                    property: mapping.id_field.clone(),
-                                }),
-                                alias: alias
-                                    .clone()
-                                    .map(|name| format!("{}.{}", name, mapping.id_field)),
-                            });
-
-                            for prop in &mapping.property_fields {
-                                projections.push(ProjectionItem {
-                                    expression: ValueExpression::Property(PropertyRef {
-                                        variable: var.clone(),
-                                        property: prop.clone(),
-                                    }),
-                                    alias: alias.clone().map(|name| format!("{}.{}", name, prop)),
                                 });
+                            }
+                            let members = self.member_labels(label);
+                            // Several labels only give columns, and share those they have
+                            // in common.
+                            let mut seen = HashSet::new();
+                            for member in members {
+                                let mapping =
+                                    self.config.get_node_mapping(member).ok_or_else(|| {
+                                        GraphError::PlanError {
+                                            message: crate::error::unknown_node_label_message(
+                                                label,
+                                            ),
+                                            location: Location::new(file!(), line!(), column!()),
+                                        }
+                                    })?;
+                                for prop in std::iter::once(&mapping.id_field)
+                                    .chain(&mapping.property_fields)
+                                {
+                                    if members.len() > 1 && !seen.insert(prop.to_lowercase()) {
+                                        continue;
+                                    }
+                                    projections.push(ProjectionItem {
+                                        expression: ValueExpression::Property(PropertyRef {
+                                            variable: var.clone(),
+                                            property: prop.clone(),
+                                        }),
+                                        alias: alias
+                                            .clone()
+                                            .map(|name| format!("{}.{}", name, prop)),
+                                    });
+                                }
                             }
                         }
                         _ => {
@@ -3559,6 +3705,49 @@ mod tests {
                 }
             }
             _ => panic!("Expected second Expand (shared->b)"),
+        }
+    }
+
+    #[test]
+    fn mismatched_endpoint_labels_plan_as_empty() {
+        let works_at = |labelled: bool| {
+            let mapping =
+                crate::config::RelationshipMapping::new("WORKS_AT", "person_id", "company_id");
+            GraphConfig::builder()
+                .node_table("Person", "id")
+                .node_table("Company", "id")
+                .node_table("City", "id")
+                .with_relationship_mapping(if labelled {
+                    mapping.with_endpoints("Person", "Company")
+                } else {
+                    mapping
+                })
+                .build()
+                .unwrap()
+        };
+        for (pattern, empty) in [
+            ("(x:City)-[:WORKS_AT]->(c:Company)", true),
+            ("(x:Person)-[:WORKS_AT]->(c:City)", true),
+            ("(x:Company)<-[:WORKS_AT]-(c:City)", true),
+            ("(x:City)-[:WORKS_AT]-(c:Company)", true),
+            ("(x:City)-[:WORKS_AT*1..2]->(c:Company)", true),
+            ("(x:City)-[:WORKS_AT*0..2]->(c:City)", false),
+            ("(x:Person)-[:WORKS_AT]->(c:Company)", false),
+        ] {
+            let query = parse_cypher_query(&format!("MATCH {pattern} RETURN x.name, c.name"));
+            let query = query.unwrap();
+            for labelled in [true, false] {
+                let config = works_at(labelled);
+                let plan = LogicalPlanner::new(&config).plan(&query).unwrap();
+                let LogicalOperator::Project { input, .. } = plan else {
+                    panic!("expected projection");
+                };
+                assert_eq!(
+                    matches!(*input, LogicalOperator::Empty { .. }),
+                    empty && labelled,
+                    "{pattern}, endpoint labels: {labelled}"
+                );
+            }
         }
     }
 

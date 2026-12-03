@@ -31,7 +31,7 @@ impl DataFusionPlanner {
                 vars.push(variable.clone());
             }
             // Unary operators: recurse into input
-            LogicalOperator::Filter { input, .. } => {
+            LogicalOperator::Filter { input, .. } | LogicalOperator::Empty { input, .. } => {
                 Self::collect_variables(input, vars);
             }
             LogicalOperator::Project { input, .. } => {
@@ -160,6 +160,7 @@ impl DataFusionPlanner {
                 labels.insert(target_variable.clone(), label);
             }
             LogicalOperator::Filter { input, .. }
+            | LogicalOperator::Empty { input, .. }
             | LogicalOperator::Project { input, .. }
             | LogicalOperator::Sort { input, .. }
             | LogicalOperator::Limit { input, .. }

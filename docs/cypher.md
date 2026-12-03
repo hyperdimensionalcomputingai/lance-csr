@@ -68,6 +68,17 @@ unlabeled standalone node such as `MATCH (n) RETURN n` raises `ValueError`:
 Query planning error: A node pattern has no label and no relationship to infer one from: add a label, e.g. `(n:Person)`
 ```
 
+An explicit label restricts which relationships can match. If `WORKS_AT` goes from `Person` to `Company`,
+`MATCH (:City)-[:WORKS_AT]->(:Company)` returns no rows, even when a city and a person share the same key.
+An `OPTIONAL MATCH` with that pattern keeps the outer row with nulls for new variables, and an
+`EXISTS` check returns false.
+Endpoint labels use the same case-insensitive lookup as the table registry. For example, a pattern
+can refer to a registered `Ä` table as `ä`, including when it uses a variable from an earlier `MATCH`.
+If no combination of relationship types can complete a pattern, returning a whole node from it
+produces zero rows with columns for the possible tables' primary keys and configured properties.
+For a pattern that can match several node tables, project the properties you need (for example,
+`RETURN b.id`). A whole-node projection needs to identify the table each result belongs to.
+
 ### `UNION` and `UNION ALL`
 
 `UNION` removes duplicate rows; `UNION ALL` keeps them. Each branch has its own variable scope, `ORDER BY`,
@@ -188,8 +199,10 @@ RETURN length(p), nodes(p)
   `(a)-[r]->(b)<-[:T*1..2]-(c)` also keeps track of the edge bound to `r` when returning `type(r)` or `labels(r)`.
 - **Reusing a relationship variable:** writing a bound variable again (such as `(a)-[r:KNOWS]->(b), (c)-[r]->(d)`,
   in a later `MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type may be omitted; a
-  conflicting type matches nothing. Undirected reuse matches both orientations; if the first binding was
-  undirected, a later directed reuse follows the traversed direction. Reusing a relationship variable inside a
+  conflicting type matches nothing. Undirected reuse can match either orientation allowed by the labels.
+  When the two node tables differ, directed reuse follows the relationship's
+  registered direction. Within a single node table, a directed reuse after an undirected first match follows
+  the traversed direction. Reusing a relationship variable inside a
   variable-length segment is unsupported.
 - **`count(r)`:** counts rows where `r` matched (an unmatched `OPTIONAL MATCH` counts `0`). `count(DISTINCT r)`
   compares all of `r`'s columns, so identical parallel edges count once.

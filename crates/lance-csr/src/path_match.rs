@@ -36,8 +36,8 @@ use crate::csr_expand::{
     cooperative_yield, mask_after, Adjacency, CompiledFilter, EdgeFilterState, EdgeRows, Neighbors,
 };
 use crate::path_inventory::{
-    id_column, properties, property_fields, relationship_identity, EdgeSource, Inventory,
-    NodeSource, SourceBatches,
+    first_property_fields, id_column, properties, property_fields, relationship_identity,
+    EdgeSource, Inventory, NodeSource, SourceBatches,
 };
 use crate::path_value::{entity_type, path_type, paths_array, PathRows};
 
@@ -139,13 +139,31 @@ impl fmt::Debug for PathMatchNode {
     }
 }
 
+/// The properties of records from `tables`, whose types must agree. An `unmatchable` path
+/// has no records to unify: a property takes its type from the `own` tables if they have it.
+fn record_fields(
+    tables: &[&arrow_schema::Fields],
+    own: &[usize],
+    unmatchable: bool,
+) -> Result<arrow_schema::Fields> {
+    let all = tables.iter().copied();
+    if unmatchable {
+        let own = own.iter().map(|&table| tables[table]);
+        Ok(first_property_fields(own.chain(all)))
+    } else {
+        property_fields(all)
+    }
+}
+
 impl PathMatchNode {
+    /// `unmatchable`: only the node's columns are wanted, and it never runs.
     pub fn try_new<'a>(
         inputs: Vec<LogicalPlan>,
         spec: PathSpec,
         sources: SourceBatches,
         properties: impl IntoIterator<Item = &'a HashMap<String, PropertyValue>>,
         relationship_condition: Option<Expr>,
+        unmatchable: bool,
     ) -> Result<Self> {
         let filters = properties
             .into_iter()
@@ -161,8 +179,10 @@ impl PathMatchNode {
                     .collect()
             })
             .collect();
-        let node_fields = property_fields(spec.nodes.iter().map(|s| s.schema.fields()))?;
-        let edge_fields = property_fields(spec.edges.iter().map(|s| s.schema.fields()))?;
+        let node_tables: Vec<_> = spec.nodes.iter().map(|s| s.schema.fields()).collect();
+        let edge_tables: Vec<_> = spec.edges.iter().map(|s| s.schema.fields()).collect();
+        let node_fields = record_fields(&node_tables, &[], unmatchable)?;
+        let edge_fields = record_fields(&edge_tables, &[], unmatchable)?;
         let node_type = entity_type(node_fields.clone(), "node", None);
         let edge_type = entity_type(edge_fields.clone(), "relationship", Some(&node_type));
         let mut fields = Vec::new();
@@ -204,9 +224,16 @@ impl PathMatchNode {
                 if s.min != 1 || s.max != 1 {
                     return datafusion::common::plan_err!("a relationship variable in a named variable-length path is not supported; use relationships(path)");
                 }
-                fields.push(Field::new(variable.to_lowercase(), edge_type.clone(), true));
+                let (own, own_type) = if unmatchable {
+                    let props = record_fields(&edge_tables, &s.types, true)?;
+                    let ty = entity_type(props.clone(), "relationship", Some(&node_type));
+                    (props, ty)
+                } else {
+                    (edge_fields.clone(), edge_type.clone())
+                };
+                fields.push(Field::new(variable.to_lowercase(), own_type, true));
                 outputs.push(Output::RelationshipValue { step });
-                for field in &edge_fields {
+                for field in &own {
                     fields.push(
                         field
                             .as_ref()

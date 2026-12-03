@@ -5,7 +5,7 @@ use super::trail_joins::ChainSegment;
 use crate::ast::{
     BooleanExpression, NodePattern, PathPattern, PropertyValue, RelationshipDirection,
 };
-use crate::case_insensitive::qualify_column;
+use crate::case_insensitive::{qualify_column, EqIgnoreCase};
 use crate::csr_expand::{
     AdjacencyCatalog, Neighbors, Tie, TrailWalk, TrailWalkNode, WalkSegmentSpec,
 };
@@ -285,7 +285,7 @@ impl DataFusionPlanner {
                 return Err(error("named paths need explicit relationship types".into()));
             }
             for kind in &segment.relationship.types {
-                if edge_labels.iter().any(|t| t.eq_ignore_ascii_case(kind)) {
+                if edge_labels.iter().any(|t| t.eq_ignore_case(kind)) {
                     continue;
                 }
                 let mapping = self.get_relationship_mapping(kind)?;
@@ -293,11 +293,26 @@ impl DataFusionPlanner {
                     let label = label.as_ref().ok_or_else(|| {
                         error("named paths need configured endpoint labels".into())
                     })?;
-                    if !node_labels.iter().any(|l| l.eq_ignore_ascii_case(label)) {
+                    if !node_labels.iter().any(|l| l.eq_ignore_case(label)) {
                         node_labels.push(label.clone());
                     }
                 }
                 edge_labels.push(mapping.relationship_type.clone());
+            }
+        }
+        // A boundary label no type connects is still a node: it matches zero hops and no edge.
+        for node in
+            std::iter::once(&path.start_node).chain(path.segments.iter().map(|s| &s.end_node))
+        {
+            let label = node
+                .variable
+                .as_ref()
+                .and_then(|variable| ctx.analysis.var_to_label.get(variable))
+                .or_else(|| node.labels.first());
+            if let Some(label) = label {
+                if !node_labels.iter().any(|l| l.eq_ignore_case(label)) {
+                    node_labels.push(label.clone());
+                }
             }
         }
         let mut plans = vec![input];
@@ -316,7 +331,8 @@ impl DataFusionPlanner {
                 .iter()
                 .find(|f| f.name().eq_ignore_ascii_case(&mapping.id_field))
                 .ok_or_else(|| error(format!("missing node ID {}", mapping.id_field)))?;
-            if !crate::csr_expand::is_supported_id_type(field.data_type()) {
+            // A path that cannot match is planned for its columns: no ID is ever compared.
+            if !ctx.unmatchable && !crate::csr_expand::is_supported_id_type(field.data_type()) {
                 return Err(error(format!(
                     "path node ID '{}' has unsupported type {}",
                     field.name(),
@@ -348,7 +364,7 @@ impl DataFusionPlanner {
                     .iter()
                     .find(|f| f.name().eq_ignore_ascii_case(id))
                     .ok_or_else(|| error(format!("missing relationship ID {id}")))?;
-                if !crate::csr_expand::is_supported_id_type(field.data_type()) {
+                if !ctx.unmatchable && !crate::csr_expand::is_supported_id_type(field.data_type()) {
                     return Err(error(format!(
                         "path relationship ID '{id}' has unsupported type {}",
                         field.data_type()
@@ -359,7 +375,7 @@ impl DataFusionPlanner {
             let endpoint = |label: &Option<String>| {
                 node_labels
                     .iter()
-                    .position(|l| label.as_ref().is_some_and(|s| l.eq_ignore_ascii_case(s)))
+                    .position(|l| label.as_ref().is_some_and(|s| l.eq_ignore_case(s)))
                     .ok_or_else(|| error(format!("missing endpoint label for {label:?}")))
             };
             edges.push(EdgeSource {
@@ -401,7 +417,7 @@ impl DataFusionPlanner {
                 })?;
             let label = node_labels
                 .iter()
-                .position(|l| l.eq_ignore_ascii_case(label))
+                .position(|l| l.eq_ignore_case(label))
                 .ok_or_else(|| {
                     error(format!(
                         "path label '{label}' is incompatible with its relationship types"
@@ -439,7 +455,7 @@ impl DataFusionPlanner {
                     .map(|t| {
                         edge_labels
                             .iter()
-                            .position(|l| l.eq_ignore_ascii_case(t))
+                            .position(|l| l.eq_ignore_case(t))
                             .ok_or_else(|| error(format!("unknown relationship type {t}")))
                     })
                     .collect::<Result<_>>()?,
@@ -492,6 +508,7 @@ impl DataFusionPlanner {
                         .map(|segment| &segment.relationship.properties),
                 ),
             relationship_condition.map(crate::datafusion_planner::expression::to_df_boolean_expr),
+            ctx.unmatchable,
         )
         .map_err(|e| self.plan_error("Failed to plan path value", e))?;
         Ok(LogicalPlan::Extension(Extension {

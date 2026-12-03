@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::ast::RelationshipDirection;
+use crate::case_insensitive::EqIgnoreCase;
 
 /// A segment end that must equal a value known before the walk reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,8 +47,8 @@ impl WalkSegmentSpec<'_> {
         let mut steps = Vec::new();
         for (i, name) in self.types.iter().enumerate() {
             let mapping = config.get_relationship_mapping(name)?;
-            let src = mapping.source_label.as_deref()?.to_ascii_lowercase();
-            let dst = mapping.target_label.as_deref()?.to_ascii_lowercase();
+            let src = mapping.source_label.as_deref()?.to_lowercase();
+            let dst = mapping.target_label.as_deref()?.to_lowercase();
             if *self.direction != RelationshipDirection::Incoming {
                 steps.push((src.clone(), dst.clone(), i));
             }
@@ -57,8 +58,8 @@ impl WalkSegmentSpec<'_> {
                 steps.push((dst, src, i));
             }
         }
-        let start = start.to_ascii_lowercase();
-        let end = self.end_label.to_ascii_lowercase();
+        let start = start.to_lowercase();
+        let end = self.end_label.to_lowercase();
         let mut frontier = HashMap::from([(start.as_str(), HashSet::new())]);
         let mut used = HashSet::new();
         for depth in 1..=self.max {
@@ -124,7 +125,7 @@ impl TrailWalk {
         let mut labels: Vec<String> = Vec::new();
         let mut nodes = Vec::new();
         let mut label = |name: &str| -> Option<usize> {
-            if let Some(index) = labels.iter().position(|l| l.eq_ignore_ascii_case(name)) {
+            if let Some(index) = labels.iter().position(|l| l.eq_ignore_case(name)) {
                 return Some(index);
             }
             nodes.push(catalog.nodes(name)?.clone());
