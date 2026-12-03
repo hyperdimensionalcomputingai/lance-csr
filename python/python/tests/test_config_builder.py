@@ -44,3 +44,36 @@ def test_rel_table_endpoints_must_be_node_tables():
     )
     with pytest.raises(Exception, match="Company"):
         builder.build()
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [
+        GraphConfig.builder().node_table("Person", "id").node_table("person", "badge"),
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .node_table("Company", "id")
+        .rel_table("WORKS_AT", "Person", "Company", "src", "dst")
+        .rel_table("WORKS_AT", "Company", "Company", "src", "dst"),
+    ],
+    ids=["node_table", "rel_table"],
+)
+def test_conflicting_registration_fails(builder):
+    with pytest.raises(ValueError, match="registered twice"):
+        builder.build()
+
+
+def test_identical_registration_is_kept_once():
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .node_table("PERSON", "id")
+        .node_table("Company", "id")
+        .rel_table("WORKS_AT", "Person", "Company", "src", "dst")
+        .rel_table("works_at", "Person", "Company", "src", "dst")
+        .build()
+    )
+    assert answer(config) == [
+        {"p.name": "a", "c.name": "c"},
+        {"p.name": "b", "c.name": "c"},
+    ]

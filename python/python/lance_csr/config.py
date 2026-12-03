@@ -136,6 +136,7 @@ class GraphConfigBuilder:
         ------
         ValueError
             If the configuration is invalid, for example when a relationship's endpoint
-            label has no node table.
+            label has no node table, or when a label or relationship type is added twice
+            with different arguments (names compare case-insensitively).
         """
         return GraphConfig._from_inner(self._inner.build())

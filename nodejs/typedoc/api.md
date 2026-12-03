@@ -940,7 +940,9 @@ Validate the tables and return the config.
 ###### Throws
 
 [LanceCsrError](#lancecsrerror) with code `InvalidArgument` if the configuration is
-invalid, for example when a relationship's endpoint label has no node table.
+invalid, for example when a relationship's endpoint label has no node table, or
+when a label or relationship type is added twice with different arguments (names
+compare case-insensitively).
 
 <a id="nodetable"></a>
 
