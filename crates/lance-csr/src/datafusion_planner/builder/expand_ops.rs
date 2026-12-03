@@ -149,7 +149,7 @@ impl DataFusionPlanner {
             return Ok(left_plan);
         };
 
-        let Some(rel_source) = cat.relationship_source(&rel_map.relationship_type) else {
+        let Some(rel_source) = cat.relationship_source(rel_map.table_name()) else {
             return Ok(left_plan);
         };
 
@@ -225,7 +225,6 @@ impl DataFusionPlanner {
             self.try_build_csr_expand(
                 &left_plan,
                 &rel_instance.alias,
-                rel_type,
                 rel_map,
                 &qualify_column(source_variable, &node_map.id_field),
                 &rel_source.schema(),
@@ -378,7 +377,6 @@ impl DataFusionPlanner {
         &self,
         left_plan: &LogicalPlan,
         rel_alias: &str,
-        rel_type: &str,
         rel_map: &crate::config::RelationshipMapping,
         key_column: &str,
         rel_schema: &arrow_schema::SchemaRef,
@@ -392,20 +390,22 @@ impl DataFusionPlanner {
         let Some(catalog) = self.adjacency.as_ref() else {
             return Ok(None);
         };
+        let table = rel_map.table_name();
         // A directed hop keeps the other direction too, for a closing edge to read the
         // shorter end's list.
         let directed = |outgoing: bool| {
-            catalog.get(rel_type, outgoing).cloned().map(|a| {
-                Neighbors::directed(a).with_back(catalog.get(rel_type, !outgoing).cloned())
-            })
+            catalog
+                .get(table, outgoing)
+                .cloned()
+                .map(|a| Neighbors::directed(a).with_back(catalog.get(table, !outgoing).cloned()))
         };
         let adjacency = match direction {
             RelationshipDirection::Outgoing => directed(true),
             RelationshipDirection::Incoming => directed(false),
             // Outgoing endpoint names, as the reversed-edge scan of the join path uses.
             RelationshipDirection::Undirected => catalog
-                .get(rel_type, true)
-                .zip(catalog.get(rel_type, false))
+                .get(table, true)
+                .zip(catalog.get(table, false))
                 .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
         };
         let Some(adjacency) = adjacency else {
@@ -445,7 +445,7 @@ impl DataFusionPlanner {
                 .iter()
                 .map(|f| f.name().as_str())
                 .collect();
-            let edge = catalog.edges(rel_type).and_then(|rows| {
+            let edge = catalog.edges(table).and_then(|rows| {
                 EdgeLookup::new(
                     rel_alias,
                     rows.clone(),
@@ -499,19 +499,19 @@ impl DataFusionPlanner {
         let neighbors: Option<Vec<Hop>> = self.adjacency.as_ref().and_then(|catalog| {
             hops.iter()
                 .map(|(rel_type, direction, label)| {
+                    let table = self.config.table_for_type(rel_type);
                     // With the other direction too, for a last hop to a bound end.
                     let directed = |outgoing: bool| {
-                        catalog.get(rel_type, outgoing).cloned().map(|a| {
-                            Neighbors::directed(a)
-                                .with_back(catalog.get(rel_type, !outgoing).cloned())
+                        catalog.get(table, outgoing).cloned().map(|a| {
+                            Neighbors::directed(a).with_back(catalog.get(table, !outgoing).cloned())
                         })
                     };
                     let neighbors = match direction {
                         RelationshipDirection::Outgoing => directed(true),
                         RelationshipDirection::Incoming => directed(false),
                         RelationshipDirection::Undirected => catalog
-                            .get(rel_type, true)
-                            .zip(catalog.get(rel_type, false))
+                            .get(table, true)
+                            .zip(catalog.get(table, false))
                             .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
                     };
                     let nodes = catalog.nodes(label).cloned();
@@ -624,6 +624,7 @@ impl DataFusionPlanner {
 
         let input_plan = self.build_operator(ctx, input)?;
         let rel_map = self.get_relationship_mapping(rel_type)?;
+        let table = rel_map.table_name();
         let (_, source_map) = self.get_target_node_mapping(ctx, source_variable)?;
         let (_, target_map) = self.get_target_node_mapping(ctx, target_variable)?;
         let search = match direction {
@@ -632,11 +633,11 @@ impl DataFusionPlanner {
             RelationshipDirection::Undirected => SearchDirection::Undirected,
         };
         let adjacency = self.adjacency.as_ref().and_then(|cat| match search {
-            SearchDirection::Outgoing => cat.get(rel_type, true).cloned().map(Neighbors::directed),
-            SearchDirection::Incoming => cat.get(rel_type, false).cloned().map(Neighbors::directed),
+            SearchDirection::Outgoing => cat.get(table, true).cloned().map(Neighbors::directed),
+            SearchDirection::Incoming => cat.get(table, false).cloned().map(Neighbors::directed),
             SearchDirection::Undirected => cat
-                .get(rel_type, true)
-                .zip(cat.get(rel_type, false))
+                .get(table, true)
+                .zip(cat.get(table, false))
                 .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
         });
         let reverse_adjacency = self
@@ -645,16 +646,14 @@ impl DataFusionPlanner {
             .filter(|_| adjacency.is_some())
             .and_then(|cat| match search {
                 SearchDirection::Outgoing => {
-                    cat.get(rel_type, false).cloned().map(Neighbors::directed)
+                    cat.get(table, false).cloned().map(Neighbors::directed)
                 }
-                SearchDirection::Incoming => {
-                    cat.get(rel_type, true).cloned().map(Neighbors::directed)
-                }
+                SearchDirection::Incoming => cat.get(table, true).cloned().map(Neighbors::directed),
                 SearchDirection::Undirected => None, // Forward neighbours already visit both ends.
             });
         let source = self
             .get_catalog()?
-            .relationship_source(&rel_map.relationship_type)
+            .relationship_source(table)
             .ok_or_else(|| crate::error::GraphError::ConfigError {
                 message: format!("No table source found for relationship: {rel_type}"),
                 location: snafu::Location::new(file!(), line!(), column!()),
@@ -677,9 +676,13 @@ impl DataFusionPlanner {
         let edges = match adjacency {
             Some(_) => None,
             None => Some(
-                LogicalPlanBuilder::scan(rel_type.to_lowercase(), source, Some(vec![src, dst]))
-                    .and_then(|b| b.build())
-                    .map_err(|e| self.plan_error("Failed to scan edges for shortestPath", e))?,
+                LogicalPlanBuilder::scan(
+                    self.config.dataset_reference(&table.to_lowercase()),
+                    source,
+                    Some(vec![src, dst]),
+                )
+                .and_then(|b| b.build())
+                .map_err(|e| self.plan_error("Failed to scan edges for shortestPath", e))?,
             ),
         };
         let spec = ShortestPathSpec {

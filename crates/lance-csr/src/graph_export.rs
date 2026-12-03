@@ -33,6 +33,7 @@ use arrow::datatypes::{DataType, Float64Type, Int64Type};
 use futures::StreamExt;
 use rayon::prelude::*;
 
+use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
 use crate::csr_expand::is_supported_id_type;
 use crate::engine::EngineSource;
@@ -162,7 +163,7 @@ pub(crate) async fn export_graph(
     let find_source = |name: &str| {
         sources
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .find(|(key, _)| key.eq_ignore_case(name))
             .map(|(_, source)| source)
     };
     let mappings = match rel_types {
@@ -179,7 +180,7 @@ pub(crate) async fn export_graph(
                 .iter_relationship_mappings()
                 .map(|(_, m)| m)
                 .filter(|m| {
-                    find_source(&m.relationship_type).is_some_and(|s| {
+                    find_source(m.table_name()).is_some_and(|s| {
                         let schema = s.schema();
                         [&m.source_id_field, &m.target_id_field].iter().all(|c| {
                             field_type(&schema, c).is_some_and(|t| is_supported_id_type(&t))
@@ -230,8 +231,9 @@ pub(crate) async fn export_graph(
     let mut rels = Vec::with_capacity(mappings.len());
     for (m, (src_label, dst_label)) in mappings.iter().zip(&ends) {
         let rel = &m.relationship_type;
-        let source = find_source(rel)
-            .ok_or_else(|| config_error(format!("No dataset registered for '{rel}'")))?;
+        let table = m.table_name();
+        let source = find_source(table)
+            .ok_or_else(|| config_error(format!("No dataset registered for '{table}'")))?;
         let schema = source.schema();
         let column = |name: &str| -> Result<String> {
             let field = schema

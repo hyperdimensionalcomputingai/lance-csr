@@ -165,7 +165,7 @@ impl TrailWalk {
                     label(mapping.source_label.as_deref()?)?,
                     label(mapping.target_label.as_deref()?)?,
                 );
-                let get = |outgoing| catalog.get(name, outgoing).cloned();
+                let get = |outgoing| catalog.get(mapping.table_name(), outgoing).cloned();
                 let step = |from, to, neighbors| WalkStep {
                     from,
                     to,

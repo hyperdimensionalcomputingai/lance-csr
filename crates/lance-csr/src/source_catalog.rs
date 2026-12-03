@@ -16,18 +16,21 @@ use crate::error::Result;
 /// A relationship table with an extra occurrence ID column, and the name of that column.
 pub type RelationshipOccurrenceTable = (Arc<dyn TableSource>, String);
 
-/// A minimal catalog to resolve node labels and relationship types to logical table sources.
+/// A minimal catalog to resolve node labels and relationship tables to logical table sources.
+///
+/// Relationships are looked up by [`crate::RelationshipMapping::table_name`], which is the
+/// relationship type unless the mapping names another table.
 pub trait GraphSourceCatalog: Send + Sync {
     fn node_source(&self, label: &str) -> Option<Arc<dyn TableSource>>;
-    fn relationship_source(&self, rel_type: &str) -> Option<Arc<dyn TableSource>>;
+    fn relationship_source(&self, table: &str) -> Option<Arc<dyn TableSource>>;
 
-    /// An alternate source for `rel_type` with one extra `UInt64` column that identifies each
+    /// An alternate source for `table` with one extra `UInt64` column that identifies each
     /// stored edge occurrence (unique and stable within the pinned snapshot), plus that
     /// column's name. `None` (the default) means the catalog cannot supply one, and callers
     /// fall back to numbering parallel edges with a window.
     fn relationship_occurrence_source(
         &self,
-        _rel_type: &str,
+        _table: &str,
     ) -> Result<Option<RelationshipOccurrenceTable>> {
         Ok(None)
     }

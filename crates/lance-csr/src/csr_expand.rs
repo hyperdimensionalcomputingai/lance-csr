@@ -1863,8 +1863,8 @@ impl TargetLookup {
 
 /// Adjacencies and node indexes available to the planner.
 ///
-/// Adjacencies are keyed by lowercase relationship type and direction; node indexes
-/// by lowercase node label.
+/// Adjacencies are keyed by direction and lowercase relationship table name
+/// ([`crate::RelationshipMapping::table_name`]); node indexes by lowercase node label.
 #[derive(Debug, Clone, Default)]
 pub struct AdjacencyCatalog {
     entries: HashMap<(String, bool), Arc<Adjacency>>,
@@ -1873,22 +1873,22 @@ pub struct AdjacencyCatalog {
 }
 
 impl AdjacencyCatalog {
-    /// Rows of `rel_type`'s table, matching the edge rows of its adjacencies.
-    pub fn insert_edges(&mut self, rel_type: &str, rows: Arc<EdgeRows>) {
-        self.edges.insert(rel_type.to_lowercase(), rows);
+    /// Rows of `table`, matching the edge rows of its adjacencies.
+    pub fn insert_edges(&mut self, table: &str, rows: Arc<EdgeRows>) {
+        self.edges.insert(table.to_lowercase(), rows);
     }
 
-    pub fn edges(&self, rel_type: &str) -> Option<&Arc<EdgeRows>> {
-        self.edges.get(&rel_type.to_lowercase())
+    pub fn edges(&self, table: &str) -> Option<&Arc<EdgeRows>> {
+        self.edges.get(&table.to_lowercase())
     }
 
-    pub fn insert(&mut self, rel_type: &str, outgoing: bool, adjacency: Arc<Adjacency>) {
+    pub fn insert(&mut self, table: &str, outgoing: bool, adjacency: Arc<Adjacency>) {
         self.entries
-            .insert((rel_type.to_lowercase(), outgoing), adjacency);
+            .insert((table.to_lowercase(), outgoing), adjacency);
     }
 
-    pub fn get(&self, rel_type: &str, outgoing: bool) -> Option<&Arc<Adjacency>> {
-        self.entries.get(&(rel_type.to_lowercase(), outgoing))
+    pub fn get(&self, table: &str, outgoing: bool) -> Option<&Arc<Adjacency>> {
+        self.entries.get(&(table.to_lowercase(), outgoing))
     }
 
     pub fn insert_nodes(&mut self, label: &str, rows: Arc<NodeRows>) {

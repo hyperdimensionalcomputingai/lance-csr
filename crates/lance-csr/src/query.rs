@@ -736,7 +736,7 @@ impl CypherQuery {
     /// # Note
     /// The catalog is built by querying the SessionContext for schemas of tables
     /// mentioned in the GraphConfig. Table names must match between GraphConfig
-    /// (node labels/relationship types) and SessionContext (registered table names).
+    /// (node labels/relationship tables) and SessionContext (registered table names).
     pub async fn execute_with_context(
         &self,
         ctx: datafusion::execution::context::SessionContext,
@@ -768,20 +768,20 @@ impl CypherQuery {
         }
 
         // Register relationship sources
-        for (rel_type, _) in config.iter_relationship_mappings() {
-            let table_provider =
-                ctx.table_provider(rel_type)
-                    .await
-                    .map_err(|e| GraphError::ConfigError {
-                        message: format!(
-                            "Relationship type '{}' not found in SessionContext: {}",
-                            rel_type, e
-                        ),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    })?;
+        for (table, _) in config.iter_relationship_mappings() {
+            let table_provider = ctx
+                .table_provider(config.dataset_reference(table))
+                .await
+                .map_err(|e| GraphError::ConfigError {
+                    message: format!(
+                        "Relationship table '{}' not found in SessionContext: {}",
+                        table, e
+                    ),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                })?;
 
             let table_source = Arc::new(DefaultTableSource::new(table_provider));
-            catalog = catalog.with_relationship_source(rel_type, table_source);
+            catalog = catalog.with_relationship_source(table, table_source);
         }
 
         // Execute using the built catalog
@@ -981,7 +981,11 @@ impl CypherQuery {
             let normalized_name = name.to_lowercase();
 
             // Register in session context for execution
-            ctx.register_table(&normalized_name, mem_table.clone())
+            let table = self.config.as_ref().map_or_else(
+                || normalized_name.as_str().into(),
+                |cfg| cfg.dataset_reference(&normalized_name),
+            );
+            ctx.register_table(table, mem_table.clone())
                 .map_err(|e| GraphError::PlanError {
                     message: format!("Failed to register table {}: {}", name, e),
                     location: snafu::Location::new(file!(), line!(), column!()),
@@ -996,7 +1000,7 @@ impl CypherQuery {
                 .with_relationship_source(name, table_source);
             if self
                 .require_config()?
-                .get_relationship_mapping(name)
+                .relationship_mapping_of_table(name)
                 .is_some()
             {
                 catalog = catalog.with_relationship_engine_source(
@@ -1027,7 +1031,7 @@ impl CypherQuery {
         let config = self.require_config()?;
 
         let mut required_tables: HashSet<String> = HashSet::new();
-        // Use original label/type names (not lowercase keys) for namespace resolution
+        // Use original label/table names (not lowercase keys) for namespace resolution
         // The namespace needs the original casing to find files on disk
         required_tables.extend(
             config
@@ -1037,7 +1041,7 @@ impl CypherQuery {
         required_tables.extend(
             config
                 .iter_relationship_mappings()
-                .map(|(_, mapping)| mapping.relationship_type.clone()),
+                .map(|(_, mapping)| mapping.table_name().to_string()),
         );
 
         if required_tables.is_empty() {
@@ -1068,14 +1072,17 @@ impl CypherQuery {
 
             // Register with lowercase table name for case-insensitive behavior
             let normalized_table_name = table_name.to_lowercase();
-            ctx.register_table(&normalized_table_name, provider.clone())
-                .map_err(|e| GraphError::PlanError {
-                    message: format!(
-                        "Failed to register table '{}' in SessionContext: {}",
-                        table_name, e
-                    ),
-                    location: snafu::Location::new(file!(), line!(), column!()),
-                })?;
+            ctx.register_table(
+                config.dataset_reference(&normalized_table_name),
+                provider.clone(),
+            )
+            .map_err(|e| GraphError::PlanError {
+                message: format!(
+                    "Failed to register table '{}' in SessionContext: {}",
+                    table_name, e
+                ),
+                location: snafu::Location::new(file!(), line!(), column!()),
+            })?;
 
             // Store provider with normalized (lowercase) key for consistent lookup
             let has_physical_address = !dataset
@@ -1101,25 +1108,23 @@ impl CypherQuery {
             catalog = catalog.with_node_source(label, table_source);
         }
 
-        for (rel_type, _) in config.iter_relationship_mappings() {
+        for (table, _) in config.iter_relationship_mappings() {
             let (provider, has_physical_address) =
                 providers
-                    .get(rel_type)
+                    .get(table)
                     .ok_or_else(|| GraphError::ConfigError {
                         message: format!(
-                            "Namespace did not resolve dataset for relationship type '{}'",
-                            rel_type
+                            "Namespace did not resolve relationship table '{}'",
+                            table
                         ),
                         location: snafu::Location::new(file!(), line!(), column!()),
                     })?;
 
             let table_source = Arc::new(DefaultTableSource::new(provider.clone()));
-            catalog = catalog.with_relationship_source(rel_type, table_source.clone());
+            catalog = catalog.with_relationship_source(table, table_source.clone());
             if *has_physical_address {
-                catalog = catalog.with_relationship_occurrence_table(
-                    rel_type,
-                    (table_source, "_rowaddr".into()),
-                );
+                catalog = catalog
+                    .with_relationship_occurrence_table(table, (table_source, "_rowaddr".into()));
             }
         }
 

@@ -70,6 +70,126 @@ async fn write(batch: RecordBatch, uri: &str, mode: WriteMode) {
 const TWO_HOPS: &str =
     "MATCH (a:Person {name: 'Alice'})-[:KNOWS]->()-[:KNOWS]->(c:Person) RETURN c.name AS name ORDER BY name";
 
+fn friendship_config(table: &str) -> GraphConfig {
+    let mut mapping = lance_csr::RelationshipMapping::new("KNOWS", "src_id", "dst_id")
+        .with_endpoints("Person", "Person");
+    mapping.table = Some(table.into());
+    GraphConfig::builder()
+        .node_table("Person", "id")
+        .with_relationship_mapping(mapping)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn relationship_dataset_can_differ_from_its_cypher_type() {
+    // Source maps use the same case-insensitive names as the configuration.
+    let config = friendship_config("Frïend_edges");
+    for use_csr in [false, true] {
+        let sources = HashMap::from([
+            ("Person".to_string(), EngineSource::Arrow(people())),
+            (
+                "FRÏEND_EDGES".to_string(),
+                EngineSource::Arrow(knows(&[(1, 2), (2, 3)])),
+            ),
+        ]);
+        let engine = CypherEngine::new(config.clone(), sources, use_csr)
+            .await
+            .unwrap();
+        for query in [
+            "MATCH (:Person {id: 1})-[r:knows]->(p:Person) RETURN type(r) AS name",
+            "MATCH (:Person {id: 1})-[r]->(p:Person) RETURN type(r) AS name",
+        ] {
+            assert_eq!(
+                names(&engine.execute(query, HashMap::new()).await.unwrap()),
+                ["KNOWS"]
+            );
+        }
+        assert_eq!(
+            names(&engine.execute(TWO_HOPS, HashMap::new()).await.unwrap()),
+            ["Carol"]
+        );
+        for (query, expected) in [
+            ("MATCH (:Person {id: 1})-[:KNOWS*1..2]->(b:Person) RETURN b.name AS name ORDER BY name", vec!["Bob", "Carol"]),
+            ("MATCH p=(:Person {id: 1})-[:KNOWS*1..2]->(b:Person) WHERE length(p) = 2 RETURN b.name AS name", vec!["Carol"]),
+            ("MATCH p=shortestPath((a:Person {id: 1})-[:KNOWS*1..3]->(b:Person {id: 3})) RETURN b.name AS name", vec!["Carol"]),
+            ("MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(:Person) } RETURN a.name AS name ORDER BY name", vec!["Alice", "Bob"]),
+        ] {
+            assert_eq!(names(&engine.execute(query, HashMap::new()).await.unwrap()), expected, "{query}");
+        }
+        if use_csr {
+            assert_eq!(engine.csr_stats()["KNOWS"].edges, 2);
+            let plan = engine.explain(TWO_HOPS, HashMap::new()).await.unwrap();
+            assert!(plan.contains("CsrExpandExec"), "{plan}");
+        }
+        let types = ["KNOWS".into()];
+        for selection in [None, Some(types.as_slice())] {
+            let graph = engine.export_graph(selection, true, None).await.unwrap();
+            assert_eq!(graph.out_indices.values(), &[1, 2]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn alias_opens_the_physical_namespace_table_and_persists_csr_there() {
+    use lance_csr::engine::EngineOptions;
+    use lance_csr::{CypherQuery, DirNamespace, PersistCsr};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, batch) in [
+        ("Person", people()),
+        ("friend.edges", knows(&[(1, 2), (2, 3)])),
+    ] {
+        let path = dir.path().join(format!("{name}.lance"));
+        write(batch, path.to_str().unwrap(), WriteMode::Create).await;
+    }
+    let ns = DirNamespace::new(dir.path().to_str().unwrap().to_owned());
+    let config = friendship_config("friend.edges");
+    let query = CypherQuery::new(TWO_HOPS)
+        .unwrap()
+        .with_config(config.clone());
+    let rows = query
+        .execute_with_namespace(ns.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Carol"]);
+
+    let sources = EngineSource::open_namespace(&ns, &config).await.unwrap();
+    let options = EngineOptions {
+        use_csr: true,
+        persist_csr: PersistCsr::LoadAndStore,
+        ..Default::default()
+    };
+    let engine = CypherEngine::with_options(config, sources, options)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&engine.execute(TWO_HOPS, HashMap::new()).await.unwrap()),
+        ["Carol"]
+    );
+    assert_eq!(engine.dataset_versions()["friend.edges"], 1);
+    assert_eq!(engine.delete_stored_csr().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn to_sql_quotes_the_physical_relationship_dataset() {
+    let query =
+        lance_csr::CypherQuery::new("MATCH (:Person {id: 1})-[:KNOWS]->(b:Person) RETURN b.name")
+            .unwrap()
+            .with_config(friendship_config("friend.edges"));
+    let sql = query
+        .to_sql(
+            HashMap::from([
+                ("Person".into(), people()),
+                ("friend.edges".into(), knows(&[(1, 2), (2, 3)])),
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(sql.contains("\"friend.edges\""), "{sql}");
+}
+
 #[tokio::test]
 async fn arrow_input_with_csr() {
     let sources = HashMap::from([

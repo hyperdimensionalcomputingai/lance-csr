@@ -144,14 +144,18 @@ impl DataFusionPlanner {
         identity: Option<TrailIdentity<'_>>,
     ) -> Result<LogicalPlan> {
         let rel_schema = rel_source.schema();
-        let normalized_rel_type = rel_instance.rel_type.to_lowercase();
-        let mut rel_builder = LogicalPlanBuilder::scan(&normalized_rel_type, rel_source, None)
-            .map_err(|e| {
-                self.plan_error(
-                    &format!("Failed to scan relationship '{}'", rel_instance.rel_type),
-                    e,
-                )
-            })?;
+        let normalized_table = rel_map.table_name().to_lowercase();
+        let mut rel_builder = LogicalPlanBuilder::scan(
+            self.config.dataset_reference(&normalized_table),
+            rel_source,
+            None,
+        )
+        .map_err(|e| {
+            self.plan_error(
+                &format!("Failed to scan relationship '{}'", rel_instance.rel_type),
+                e,
+            )
+        })?;
 
         let occurrence = match &identity {
             Some(id) if id.stored.is_none() => {

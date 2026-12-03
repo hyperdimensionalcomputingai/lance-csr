@@ -45,6 +45,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::Dataset;
 use serde_json::Value as JsonValue;
 
+use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
@@ -96,7 +97,7 @@ impl EngineSource {
         })
     }
 
-    /// Open every node label and relationship type of `config` through `namespace`, keyed by
+    /// Open every node label and relationship table of `config` through `namespace`, keyed by
     /// the name as written in the config, at the version and with the storage options
     /// `describe_table` returns (the latest version when it returns none).
     ///
@@ -107,13 +108,13 @@ impl EngineSource {
         namespace: &dyn lance_namespace::LanceNamespace,
         config: &GraphConfig,
     ) -> Result<HashMap<String, Self>> {
-        let names: HashSet<&String> = config
+        let names: HashSet<&str> = config
             .iter_node_mappings()
-            .map(|(_, mapping)| &mapping.label)
+            .map(|(_, mapping)| mapping.label.as_str())
             .chain(
                 config
                     .iter_relationship_mappings()
-                    .map(|(_, mapping)| &mapping.relationship_type),
+                    .map(|(_, mapping)| mapping.table_name()),
             )
             .collect();
         // Opened concurrently: each open is a few object-store round trips.
@@ -124,7 +125,7 @@ impl EngineSource {
                 storage_options,
                 dataset: Arc::new(dataset),
             };
-            Ok((name.clone(), source))
+            Ok((name.to_string(), source))
         }))
         .await
         .map(|sources| sources.into_iter().collect())
@@ -378,7 +379,8 @@ struct EngineState {
     sql_plans: Mutex<VecDeque<CachedSql>>,
     catalog: Arc<dyn GraphSourceCatalog>,
     context: SessionContext,
-    /// CSR adjacencies by relationship type; empty unless the engine uses CSR.
+    /// CSR adjacencies by relationship table name, as written in the config; empty unless the
+    /// engine uses CSR.
     csr: HashMap<String, CsrEntry>,
     /// Node id -> row indexes by node label, for the fused target lookup; same lifecycle.
     node_index: HashMap<String, NodeIndexEntry>,
@@ -615,10 +617,10 @@ impl EngineState {
 
     fn adjacency_catalog(&self) -> AdjacencyCatalog {
         let mut catalog = AdjacencyCatalog::default();
-        for (rel_type, entry) in &self.csr {
-            catalog.insert(rel_type, true, entry.outgoing.clone());
-            catalog.insert(rel_type, false, entry.incoming.clone());
-            catalog.insert_edges(rel_type, entry.edges.clone());
+        for (table, entry) in &self.csr {
+            catalog.insert(table, true, entry.outgoing.clone());
+            catalog.insert(table, false, entry.incoming.clone());
+            catalog.insert_edges(table, entry.edges.clone());
         }
         for (label, entry) in &self.node_index {
             catalog.insert_nodes(label, entry.rows.clone());
@@ -705,7 +707,7 @@ fn validate_sources(config: &GraphConfig, schemas: &HashMap<String, SchemaRef>) 
     let schema_for = |label: &str| {
         schemas
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(label))
+            .find(|(name, _)| name.eq_ignore_case(label))
             .map(|(_, schema)| schema)
     };
     let check = |label: &str, column: &str| -> Result<()> {
@@ -727,8 +729,8 @@ fn validate_sources(config: &GraphConfig, schemas: &HashMap<String, SchemaRef>) 
         check(&mapping.label, &mapping.id_field)?;
     }
     for (_, mapping) in config.iter_relationship_mappings() {
-        check(&mapping.relationship_type, &mapping.source_id_field)?;
-        check(&mapping.relationship_type, &mapping.target_id_field)?;
+        check(mapping.table_name(), &mapping.source_id_field)?;
+        check(mapping.table_name(), &mapping.target_id_field)?;
     }
     Ok(())
 }
@@ -804,8 +806,11 @@ async fn build_engine_state(
         let provider = source.table_provider(name)?;
         schemas.insert(name.clone(), provider.schema());
         // Registered unwrapped first: the CSR and key-statistics builds below scan it.
-        ctx.register_table(name.to_lowercase(), provider.clone())
-            .map_err(|e| exec_error(format!("Failed to register table {}: {}", name, e)))?;
+        ctx.register_table(
+            config.dataset_reference(&name.to_lowercase()),
+            provider.clone(),
+        )
+        .map_err(|e| exec_error(format!("Failed to register table {}: {}", name, e)))?;
         providers.insert(name.clone(), provider);
     }
 
@@ -831,7 +836,7 @@ async fn build_engine_state(
     let mut catalog = InMemoryCatalog::new();
     for (name, provider) in providers {
         let engine_source = config
-            .get_relationship_mapping(&name)
+            .relationship_mapping_of_table(&name)
             .and_then(|_| sources.get(&name))
             .cloned();
         // Re-register with join-key statistics, so plans see them; see `key_statistics`.
@@ -839,9 +844,9 @@ async fn build_engine_state(
             Some(entry) => Arc::new(KeyStatisticsProvider::new(provider, entry.distinct.clone())),
             None => provider,
         };
-        let table = name.to_lowercase();
-        ctx.deregister_table(table.as_str())
-            .and_then(|_| ctx.register_table(table.as_str(), provider.clone()))
+        let table = config.dataset_reference(&name.to_lowercase());
+        ctx.deregister_table(table.clone())
+            .and_then(|_| ctx.register_table(table, provider.clone()))
             .map_err(|e| exec_error(format!("Failed to register table {}: {}", name, e)))?;
 
         // Every dataset is registered as both a node and a relationship source; the
@@ -987,7 +992,7 @@ async fn build_key_statistics(
             }
         }
         for (_, mapping) in config.iter_relationship_mappings() {
-            if !mapping.relationship_type.eq_ignore_ascii_case(name) {
+            if !mapping.table_name().eq_ignore_case(name) {
                 continue;
             }
             let (Some(src), Some(dst)) = (
@@ -1001,7 +1006,7 @@ async fn build_key_statistics(
                 src.name().clone(),
                 dst.name().clone(),
             ));
-            match csr.get(&mapping.relationship_type) {
+            match csr.get(mapping.table_name()) {
                 // Built from this same snapshot in this `checkout_latest()`, so its counts are current.
                 Some(entry) => {
                     distinct.insert(src.name().clone(), entry.outgoing.num_sources());
@@ -1017,9 +1022,9 @@ async fn build_key_statistics(
         }
         to_count.retain(|c| !distinct.contains_key(c));
         if !to_count.is_empty() {
-            let table = name.to_lowercase();
+            let table = config.dataset_reference(&name.to_lowercase());
             let counts = async {
-                let df = ctx.table(table.as_str()).await?;
+                let df = ctx.table(table).await?;
                 let names: Vec<&str> = to_count.iter().map(String::as_str).collect();
                 let mut stream = df.select_columns(&names)?.execute_stream().await?;
                 let mut seen: Vec<HashSet<i64>> = vec![Default::default(); names.len()];
@@ -1107,17 +1112,15 @@ async fn build_csr_entries(
     let entries: Vec<_> = config
         .iter_relationship_mappings()
         .map(|(_, mapping)| async move {
-            let rel_type = &mapping.relationship_type;
-            let Some((name, source)) = sources
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(rel_type))
+            let table = mapping.table_name();
+            let Some((name, source)) = sources.iter().find(|(name, _)| name.eq_ignore_case(table))
             else {
                 return Ok(None);
             };
-            if let Some(old) = previous.and_then(|p| p.csr.get(rel_type)) {
+            if let Some(old) = previous.and_then(|p| p.csr.get(table)) {
                 let delta = old.outgoing.delta_edges() + old.outgoing.tombstones() > 0;
                 if old.source.same_data(source) && !(rebuild_deltas && delta) {
-                    return Ok(Some((rel_type.clone(), old.clone())));
+                    return Ok(Some((table.to_string(), old.clone())));
                 }
             }
             let field = |column: &str| {
@@ -1137,10 +1140,10 @@ async fn build_csr_entries(
                 return Ok(None);
             }
 
-            let previous_entry = previous.and_then(|p| p.csr.get(rel_type));
+            let previous_entry = previous.and_then(|p| p.csr.get(table));
             if persist != PersistCsr::Off && previous_entry.is_none() {
                 if let Some(entry) = load_stored_csr(source, src.name(), dst.name()).await {
-                    return Ok(Some((rel_type.clone(), entry)));
+                    return Ok(Some((table.to_string(), entry)));
                 }
             }
 
@@ -1148,7 +1151,7 @@ async fn build_csr_entries(
             if let Some(old) = previous_entry.filter(|_| !rebuild_deltas) {
                 if let Some(entry) = try_apply_csr_delta(old, source, src.name(), dst.name()).await
                 {
-                    return Ok(Some((rel_type.clone(), entry)));
+                    return Ok(Some((table.to_string(), entry)));
                 }
             }
 
@@ -1184,12 +1187,12 @@ async fn build_csr_entries(
                 if let Err(e) =
                     csr_store::save(dataset, src.name(), dst.name(), &outgoing, &incoming).await
                 {
-                    log::warn!("Could not store the CSR of {rel_type}: {e}");
+                    log::warn!("Could not store the CSR of {table}: {e}");
                     store_error = Some(e.to_string());
                 }
             }
             Ok::<_, GraphError>(Some((
-                rel_type.clone(),
+                table.to_string(),
                 CsrEntry {
                     source: source.clone(),
                     outgoing: Arc::new(outgoing),
@@ -1703,7 +1706,7 @@ impl CypherEngine {
             let source = current
                 .sources
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(&mapping.relationship_type));
+                .find(|(name, _)| name.eq_ignore_case(mapping.table_name()));
             if let Some((_, EngineSource::Lance { dataset, .. })) = source {
                 deleted += csr_store::delete_all(dataset).await?;
             }
@@ -1715,10 +1718,11 @@ impl CypherEngine {
     ///
     /// An identical map after `checkout_latest()` means the snapshot itself was unchanged.
     pub fn csr_stats(&self) -> HashMap<String, CsrStats> {
-        self.snapshot()
-            .csr
-            .iter()
-            .map(|(rel_type, entry)| {
+        let state = self.snapshot();
+        self.config
+            .iter_relationship_mappings()
+            .filter_map(|(_, mapping)| {
+                let entry = state.csr.get(mapping.table_name())?;
                 let stats = CsrStats {
                     edges: entry.outgoing.num_edges(),
                     delta_edges: entry.outgoing.delta_edges(),
@@ -1730,7 +1734,7 @@ impl CypherEngine {
                     build_ms: entry.build_ms,
                     store_error: entry.store_error.clone(),
                 };
-                (rel_type.clone(), stats)
+                Some((mapping.relationship_type.clone(), stats))
             })
             .collect()
     }
@@ -1744,13 +1748,13 @@ impl CypherEngine {
         let state = self.snapshot();
         self.config
             .iter_relationship_mappings()
-            .filter(|(_, mapping)| !state.csr.contains_key(&mapping.relationship_type))
+            .filter(|(_, mapping)| !state.csr.contains_key(mapping.table_name()))
             .filter_map(|(_, mapping)| {
                 let rel_type = &mapping.relationship_type;
                 let (_, source) = state
                     .sources
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(rel_type))?;
+                    .find(|(name, _)| name.eq_ignore_case(mapping.table_name()))?;
                 let schema = source.schema();
                 let endpoint = |column: &str| {
                     schema

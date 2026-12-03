@@ -20,7 +20,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, RecordBatchIterator, String
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_csr::query::with_execution_deadline;
-use lance_csr::{CypherEngine, CypherQuery, EngineSource, GraphConfig};
+use lance_csr::{CypherEngine, CypherQuery, EngineSource, GraphConfig, RelationshipMapping};
 use tokio::time::{timeout_at, Instant};
 
 fn knows(src: Vec<i64>, dst: Vec<i64>) -> lance_csr::Result<RecordBatch> {
@@ -54,7 +54,7 @@ async fn write_lance(batch: RecordBatch, uri: &str, mode: WriteMode) -> lance_cs
 async fn main() -> lance_csr::Result<()> {
     let dir = tempfile::tempdir().expect("create a temporary directory");
     let person_uri = dir.path().join("person.lance").display().to_string();
-    let knows_uri = dir.path().join("knows.lance").display().to_string();
+    let knows_uri = dir.path().join("friend_edges.lance").display().to_string();
 
     let person = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -76,9 +76,12 @@ async fn main() -> lance_csr::Result<()> {
     .await?;
 
     // --8<-- [start:engine]
+    let mut mapping =
+        RelationshipMapping::new("KNOWS", "src_id", "dst_id").with_endpoints("Person", "Person");
+    mapping.table = Some("friend_edges".to_string());
     let config = GraphConfig::builder()
         .node_table("Person", "id")
-        .rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")
+        .with_relationship_mapping(mapping)
         .build()?;
     // Each dataset is pinned to the version opened here until `engine.checkout_latest()`.
     let sources = HashMap::from([
@@ -87,7 +90,7 @@ async fn main() -> lance_csr::Result<()> {
             EngineSource::open_lance(person_uri, None, HashMap::new()).await?,
         ),
         (
-            "KNOWS".to_string(),
+            "friend_edges".to_string(),
             EngineSource::open_lance(knows_uri.clone(), None, HashMap::new()).await?,
         ),
     ]);

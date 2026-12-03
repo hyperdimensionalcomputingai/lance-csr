@@ -352,10 +352,13 @@ impl DataFusionPlanner {
         }
         let mut edges = Vec::new();
         let mut edge_plans = Vec::new();
+        let mut edge_tables = Vec::with_capacity(edge_labels.len());
         for label in &edge_labels {
             let mapping = self.get_relationship_mapping(label)?;
+            let table = mapping.table_name();
+            edge_tables.push(table);
             let source = catalog
-                .relationship_source(label)
+                .relationship_source(table)
                 .ok_or_else(|| error(format!("missing relationship table {label}")))?;
             let schema = source.schema();
             for id in [&mapping.source_id_field, &mapping.target_id_field] {
@@ -388,14 +391,18 @@ impl DataFusionPlanner {
                 rows: self
                     .adjacency
                     .as_ref()
-                    .and_then(|catalog| catalog.edges(label).cloned()),
+                    .and_then(|catalog| catalog.edges(table).cloned()),
             });
             // A type with engine rows is read from them, by either route; see `EdgeSource::rows`.
             if edges.last().is_some_and(|e| e.rows.is_none()) {
                 edge_plans.push(
-                    LogicalPlanBuilder::scan(label.to_lowercase(), source, None)
-                        .and_then(|b| b.build())
-                        .map_err(|e| self.plan_error("Failed to scan path edges", e))?,
+                    LogicalPlanBuilder::scan(
+                        self.config.dataset_reference(&table.to_lowercase()),
+                        source,
+                        None,
+                    )
+                    .and_then(|b| b.build())
+                    .map_err(|e| self.plan_error("Failed to scan path edges", e))?,
                 );
             }
         }
@@ -469,7 +476,7 @@ impl DataFusionPlanner {
             .adjacency
             .as_ref()
             .filter(|_| shortest.is_none())
-            .and_then(|catalog| csr_route(catalog, &edge_labels, &edges, &steps));
+            .and_then(|catalog| csr_route(catalog, &edge_tables, &edges, &steps));
         if csr.is_none() {
             plans.extend(edge_plans);
         }
@@ -521,7 +528,7 @@ impl DataFusionPlanner {
 /// missing (the edge inventory then serves the path).
 fn csr_route(
     catalog: &AdjacencyCatalog,
-    labels: &[String],
+    tables: &[&str],
     edges: &[EdgeSource],
     steps: &[Step],
 ) -> Option<CsrRoute> {
@@ -533,7 +540,7 @@ fn csr_route(
         .map(|step| {
             let mut hops = Vec::new();
             for &kind in &step.types {
-                let (label, edge) = (&labels[kind], &edges[kind]);
+                let (table, edge) = (tables[kind], &edges[kind]);
                 let halves: &[(bool, bool)] = match step.direction {
                     RelationshipDirection::Outgoing => &[(true, false)],
                     RelationshipDirection::Incoming => &[(false, false)],
@@ -547,7 +554,7 @@ fn csr_route(
                     };
                     hops.push(CsrHop {
                         kind,
-                        neighbors: Neighbors::directed(catalog.get(label, outgoing)?.clone()),
+                        neighbors: Neighbors::directed(catalog.get(table, outgoing)?.clone()),
                         from,
                         to,
                         reversed: !outgoing,
