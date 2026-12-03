@@ -473,9 +473,12 @@ impl GraphConfigBuilder {
                 }
             },
             |m, first| {
+                let different = |a: &Option<String>, b: &Option<String>| {
+                    matches!((a, b), (Some(a), Some(b)) if !a.eq_ignore_case(b))
+                };
                 if m.relationship_type == first.relationship_type
-                    && (m.source_label != first.source_label
-                        || m.target_label != first.target_label)
+                    && (different(&m.source_label, &first.source_label)
+                        || different(&m.target_label, &first.target_label))
                 {
                     ". Both would read the same dataset: give the second pair its own \
                      dataset with table="
@@ -761,7 +764,6 @@ mod tests {
         assert!(build(implicit.clone(), implicit).is_ok());
         let mut other_case = explicit.clone();
         other_case.table = Some("FRIEND.EDGES".into());
-        // Low-level mappings without a declared pair retain their idempotent registration.
         assert!(build(explicit, other_case).is_ok());
     }
 
@@ -870,6 +872,8 @@ mod tests {
         ]);
         assert!(message.contains("registered twice"), "{message}");
         assert!(message.contains("table="), "{message}");
+        let message = error(&[PERSON, ("located_in", "PERSON", "city", PERSON.3)]);
+        assert!(!message.contains("table="), "{message}");
         for registrations in [
             [PERSON, ("located_in", "PERSON", "city", Some("other"))],
             [("LOCATED_IN", "Person", "City", None), PERSON],
@@ -1096,11 +1100,12 @@ mod tests {
         assert!(err.contains("'CITED_IN'"), "{err}");
         assert!(err.contains("Entity") && err.contains("Conflict"), "{err}");
 
-        // The same node mapping twice, even in another case, is kept once.
+        // The same mapping twice, even in another case, is kept once.
         let config = GraphConfig::builder()
             .node_table("Person", "id")
             .node_table("PERSON", "id")
             .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .rel_table("knows", "Person", "Person", "src", "dst")
             .build()
             .unwrap();
         assert_eq!(config.iter_node_mappings().len(), 1);
