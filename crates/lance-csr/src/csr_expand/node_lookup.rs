@@ -64,7 +64,8 @@ impl NodeLookupNode {
         )
     }
 
-    fn with_fields(
+    /// `fields` (output fields) pair with `columns` (their indices in `rows`, ascending).
+    pub(super) fn with_fields(
         input: LogicalPlan,
         key_column: String,
         variable: String,
@@ -251,12 +252,7 @@ pub struct NodeLookupExec {
 impl NodeLookupExec {
     fn new(node: &NodeLookupNode, input: Arc<dyn ExecutionPlan>) -> Self {
         let schema: SchemaRef = Arc::new(node.schema.as_arrow().clone());
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            input.output_partitioning().clone(),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
+        let properties = lookup_properties(schema.clone(), &input);
         Self {
             metrics: Default::default(),
             input,
@@ -317,6 +313,18 @@ impl NodeLookupExec {
     }
 }
 
+/// The input's partitioning and order: a lookup appends columns, so the input's keep
+/// their indices, and each row keeps its place. A lookup above a top-k sort then
+/// needs no second sort.
+fn lookup_properties(schema: SchemaRef, input: &Arc<dyn ExecutionPlan>) -> Arc<PlanProperties> {
+    Arc::new(PlanProperties::new(
+        EquivalenceProperties::new_with_orderings(schema, input.output_ordering().cloned()),
+        input.output_partitioning().clone(),
+        EmissionType::Incremental,
+        Boundedness::Bounded,
+    ))
+}
+
 impl DisplayAs for NodeLookupExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         let names: Vec<&str> = self.schema.fields()
@@ -347,6 +355,22 @@ impl ExecutionPlan for NodeLookupExec {
         &self.properties
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    /// One output row per input row, so a limit above the lookup applies below it: a
+    /// lookup above `ORDER BY ... SKIP s LIMIT n` then reads n rows, not s + n.
+    fn supports_limit_pushdown(&self) -> bool {
+        true
+    }
+
+    /// A lookup above a top-k sort reads a handful of rows: splitting them across
+    /// partitions would only lose their order.
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
     }
@@ -358,12 +382,7 @@ impl ExecutionPlan for NodeLookupExec {
         let input = children.into_iter().next().ok_or_else(|| {
             datafusion::common::internal_datafusion_err!("NodeLookupExec has one child")
         })?;
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(self.schema.clone()),
-            input.output_partitioning().clone(),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
+        let properties = lookup_properties(self.schema.clone(), &input);
         Ok(Arc::new(Self {
             metrics: Default::default(),
             input,

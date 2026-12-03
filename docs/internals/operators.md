@@ -178,7 +178,9 @@ them from the expansion, so the lookup replaces that per-edge fetch instead of r
 [grouping by a node](../csr.md#grouping-by-a-node). From Lance, once the looked-up rows pass 1/8 of the table, the
 lookup reads its columns in one sequential pass and gathers from memory, with the same threshold and shared state as
 `CsrExpand`'s target columns. A [list comprehension](optimizer.md#list-comprehensions-keep-each-row-once) over a list of nodes uses
-it too, to bind each element to its node.
+it too, to bind each element to its node, and so does a top-k sort, to fetch wide properties for the rows it keeps
+([`PruneCsrTargetColumns`](optimizer.md#prunecsrtargetcolumns)). The lookup emits one row per input row in the same
+order, so it keeps a sort's order and lets a `LIMIT` above it run below it.
 
 ## `PathExists`: pattern predicates walked in place
 
