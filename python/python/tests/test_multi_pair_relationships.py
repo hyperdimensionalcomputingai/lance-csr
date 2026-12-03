@@ -92,6 +92,23 @@ def test_citations_keep_their_source_and_page(datasets, use_csr, pairs):
     assert engine.execute(
         "MATCH (:Entity {k: 1})-[:CITED_IN*1..2]-(s:Conflict) RETURN s.name AS source"
     ).to_pylist() == [{"source": "Conflicting claims"}]
+    trail = engine.execute(
+        "MATCH p = (:Entity)-[:CITED_IN*2]-(:Conflict) RETURN p"
+    ).to_pylist()
+    assert len(trail) == 1
+    edges = trail[0]["p"]["relationships"]
+    assert [
+        (
+            edge["__lance_csr_start"]["__lance_csr_identity"]["label"],
+            edge["__lance_csr_end"]["__lance_csr_identity"]["label"],
+            edge["__lance_csr_identity"]["label"],
+            edge["__lance_csr_properties"]["page"],
+        )
+        for edge in edges
+    ] == [
+        ("Entity", "Document", "CITED_IN", 8),
+        ("Conflict", "Document", "CITED_IN", 17),
+    ]
 
 
 BOTH = [

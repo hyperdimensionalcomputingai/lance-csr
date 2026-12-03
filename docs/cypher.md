@@ -257,6 +257,9 @@ print(paths.to_pylist())
     - Prefer Cypher property and endpoint functions (`startNode`, `endNode`, `keys`, `labels`) rather than
       relying on internal struct fields. Relationship identities distinguish occurrences within a single query
       only; they are not persistent IDs across queries or snapshots.
+      For a type with several endpoint pairs, each dataset numbers its own rows. To distinguish
+      occurrences in returned path records, use the relationship's type and row ID together with
+      its start and end node labels, in the registered direction.
     - Rich paths require the same integer key types as the CSR (signed integers and `uint8`/`uint16`/`uint32`)
       and unique non-null node IDs per participating label (duplicates raise an error). Mixed labels may share
       compatible properties; conflicting Arrow types fail explicitly. Expanding a graph pattern from a
