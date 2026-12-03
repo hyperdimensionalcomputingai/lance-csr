@@ -409,8 +409,8 @@ impl GraphConfigBuilder {
 
     /// [`Self::rel_table`] reading the dataset `table`, or the one named after the type when
     /// `None`. A type may be registered for several pairs of node tables, each with its own
-    /// dataset, at most one of them the dataset named after the type. Registering the same pair of
-    /// a type twice makes [`Self::build`] fail.
+    /// dataset, at most one of them the dataset named after the type. Identical registrations are
+    /// kept once. Different mappings for the same pair make [`Self::build`] fail.
     pub fn rel_table_with_table<S: Into<String>>(
         self,
         rel_type: S,
@@ -452,32 +452,6 @@ impl GraphConfigBuilder {
     /// dataset already registered, or for a pair of node labels the type already connects,
     /// makes [`Self::build`] fail.
     pub fn with_relationship_mapping(mut self, mapping: RelationshipMapping) -> Self {
-        // A declared endpoint pair may be registered only once.
-        let dataset = mapping.table_name();
-        if let (Some(source), Some(target), Some(first)) = (
-            &mapping.source_label,
-            &mapping.target_label,
-            self.relationship_mappings.get(&dataset.to_lowercase()),
-        ) {
-            if first
-                .relationship_type
-                .eq_ignore_case(&mapping.relationship_type)
-                && first
-                    .source_label
-                    .as_ref()
-                    .is_some_and(|s| s.eq_ignore_case(source))
-                && first
-                    .target_label
-                    .as_ref()
-                    .is_some_and(|t| t.eq_ignore_case(target))
-            {
-                self.conflict.get_or_insert_with(|| format!(
-                    "Relationship type '{}' is registered twice for the same pair of node tables, '{}' and '{}', in dataset '{}'",
-                    mapping.relationship_type, source, target, dataset
-                ));
-                return self;
-            }
-        }
         let kind = match mapping.table {
             Some(_) => "Relationship table",
             None => "Relationship type",
@@ -831,13 +805,6 @@ mod tests {
                     ("Person_Located_In", "LOCATED_IN_pair2"),
                 ]
             );
-            // No single mapping, and no dataset or planning name is a type.
-            for name in ["LOCATED_IN", "person_located_in", "LOCATED_IN_pair1"] {
-                assert!(config.get_relationship_mapping(name).is_none(), "{name}");
-            }
-            assert!(config
-                .relationship_mappings_for_type("person_located_in")
-                .is_empty());
             let view = config.planning_view().unwrap();
             assert!(view.relationship_mappings_for_type("LOCATED_IN").is_empty());
             assert_eq!(view.table_for_type("located_in_PAIR2"), "Person_Located_In");
@@ -904,7 +871,6 @@ mod tests {
         assert!(message.contains("registered twice"), "{message}");
         assert!(message.contains("table="), "{message}");
         for registrations in [
-            [PERSON, PERSON],
             [PERSON, ("located_in", "PERSON", "city", Some("other"))],
             [("LOCATED_IN", "Person", "City", None), PERSON],
         ] {

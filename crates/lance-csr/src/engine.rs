@@ -1804,50 +1804,25 @@ impl CypherEngine {
         Ok(deleted)
     }
 
-    /// The name `csr_stats` and `csr_skipped` report each relationship dataset under, by its
-    /// key in the config: its type, plus the dataset name when the type has several. A type
-    /// may be spelled like such a name (types and datasets can hold any characters); it keeps
-    /// the name, and the pair gets ` #2`, ` #3` and so on, in dataset order.
-    fn csr_names(&self) -> HashMap<&str, String> {
-        let mut names = HashMap::new();
-        let mut taken = HashSet::new();
-        let mut pairs = Vec::new();
-        for (key, mapping) in self.config.iter_relationship_mappings() {
-            let rel_type = &mapping.relationship_type;
-            if self.config.relationship_plan_type(mapping) != rel_type {
-                pairs.push((key.as_str(), mapping));
-            } else {
-                taken.insert(rel_type.clone());
-                names.insert(key.as_str(), rel_type.clone());
-            }
+    fn csr_name(&self, mapping: &RelationshipMapping) -> String {
+        if self.config.relationship_plan_type(mapping) == mapping.relationship_type {
+            mapping.relationship_type.clone()
+        } else {
+            format!("{} ({})", mapping.relationship_type, mapping.table_name())
         }
-        pairs.sort_unstable_by_key(|(key, _)| *key);
-        for (key, mapping) in pairs {
-            let base = format!("{} ({})", mapping.relationship_type, mapping.table_name());
-            let mut name = base.clone();
-            let mut n = 2;
-            while !taken.insert(name.clone()) {
-                name = format!("{base} #{n}");
-                n += 1;
-            }
-            names.insert(key, name);
-        }
-        names
     }
 
     /// CSR adjacency statistics per relationship type (experimental, `use_csr`).
     ///
     /// A type that connects several pairs of node tables has one entry per pair, keyed
-    /// `TYPE (dataset)`, since each pair has its own dataset, CSR and version. If that is
-    /// also another entry's name, ` #2` (or the next free number) follows it.
+    /// `TYPE (dataset)`, since each pair has its own dataset, CSR and version.
     ///
     /// An identical map after `checkout_latest()` means the snapshot itself was unchanged.
     pub fn csr_stats(&self) -> HashMap<String, CsrStats> {
         let state = self.snapshot();
-        let mut names = self.csr_names();
         self.config
             .iter_relationship_mappings()
-            .filter_map(|(key, mapping)| {
+            .filter_map(|(_, mapping)| {
                 let entry = state.csr.get(mapping.table_name())?;
                 let stats = CsrStats {
                     edges: entry.outgoing.num_edges(),
@@ -1860,7 +1835,7 @@ impl CypherEngine {
                     build_ms: entry.build_ms,
                     store_error: entry.store_error.clone(),
                 };
-                Some((names.remove(key.as_str())?, stats))
+                Some((self.csr_name(mapping), stats))
             })
             .collect()
     }
@@ -1873,12 +1848,11 @@ impl CypherEngine {
             return HashMap::new();
         }
         let state = self.snapshot();
-        let mut names = self.csr_names();
         self.config
             .iter_relationship_mappings()
             .filter(|(_, mapping)| !state.csr.contains_key(mapping.table_name()))
-            .filter_map(|(key, mapping)| {
-                let rel_type = names.remove(key.as_str())?;
+            .filter_map(|(_, mapping)| {
+                let rel_type = self.csr_name(mapping);
                 let (_, source) = state
                     .sources
                     .iter()
@@ -2268,6 +2242,49 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(GraphError::ConfigError { .. })));
+        }
+    }
+
+    #[test]
+    fn pairs_need_the_same_properties() {
+        use DataType::{Int64, Utf8};
+        let schema = |endpoints: [&str; 2], properties: &[(&str, DataType)], nullable| {
+            let mut fields = endpoints
+                .map(|name| Field::new(name, Int64, false))
+                .to_vec();
+            fields.extend(
+                properties
+                    .iter()
+                    .map(|(name, ty)| Field::new(*name, ty.clone(), nullable)),
+            );
+            Arc::new(Schema::new(fields))
+        };
+        let person = RelationshipMapping::new("R", "src", "dst");
+        let company = RelationshipMapping::new("R", "company", "city");
+        let left = schema(["src", "dst"], &[("since", Int64), ("Älter", Utf8)], false);
+        let cases: &[(&str, &[(&str, DataType)], bool)] = &[
+            (
+                "case and column order",
+                &[("älter", Utf8), ("SINCE", Int64)],
+                true,
+            ),
+            ("missing", &[("since", Int64)], false),
+            (
+                "extra",
+                &[("since", Int64), ("Älter", Utf8), ("note", Utf8)],
+                false,
+            ),
+            ("wrong type", &[("since", Utf8), ("Älter", Utf8)], false),
+            (
+                "other pair's endpoint is a property",
+                &[("since", Int64), ("Älter", Utf8), ("src", Int64)],
+                false,
+            ),
+        ];
+        for &(case, properties, same) in cases {
+            let right = schema(["Company", "CITY"], properties, true);
+            let result = check_same_properties((&person, &left), (&company, &right));
+            assert_eq!(result.is_ok(), same, "{case}: {result:?}");
         }
     }
 

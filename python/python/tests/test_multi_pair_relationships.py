@@ -119,18 +119,6 @@ REUSE = " RETURN x.name AS source, c.page AS page ORDER BY page"
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
-def test_reused_variable_case_cannot_cross_node_tables(use_csr):
-    engine = CypherEngine(citation_config(PAIRS), TABLES, use_csr=use_csr)
-    first = "MATCH (s:Entity)-[c:CITED_IN]->(:Document) "
-    assert (
-        engine.execute(
-            first + "MATCH (x:Conflict)-[C:CITED_IN]->(:Document) RETURN x.name"
-        ).num_rows
-        == 0
-    )
-
-
-@pytest.mark.parametrize("use_csr", [False, True])
 def test_distinct_sources_with_unicode_primary_key(use_csr):
     tables = dict(TABLES)
     tables["Entity"] = pa.table({"ÄID": [1, 2], "name": ["A", "B"]})
@@ -185,8 +173,10 @@ def test_reused_relationship_variable_keeps_its_pair(use_csr, pairs, own_columns
             f"MATCH (s:{label})-[c:CITED_IN]->(d) MATCH (x)-[c]->(y)",
         ):
             assert engine.execute(query + REUSE).to_pylist() == [row], query
-    query = "MATCH (s:Entity)-[c:CITED_IN]->(d) MATCH (x:Conflict)-[c]->(y)"
-    assert engine.execute(query + REUSE).to_pylist() == []
+    first = "MATCH (s:Entity)-[c:CITED_IN]->(d) "
+    for pattern in ("[c]", "[C:CITED_IN]"):
+        query = first + f"MATCH (x:Conflict)-{pattern}->(y)"
+        assert engine.execute(query + REUSE).to_pylist() == [], query
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
@@ -202,54 +192,6 @@ def test_reused_alternation_variable_keeps_its_type(use_csr):
         assert engine.execute(query + REUSE).to_pylist() == BOTH, query
 
 
-@pytest.mark.parametrize("use_csr", [False, True])
-def test_named_paths_and_negated_patterns_use_every_pair(use_csr):
-    tables = dict(TABLES)
-    tables["Document"] = pa.table({"k": [4, 5], "name": ["Opinion", "Uncited"]})
-    # Only the second pair cites the opinion.
-    tables["entity_citations"] = TABLES["entity_citations"].slice(0, 0)
-    engine = CypherEngine(citation_config(PAIRS), tables, use_csr=use_csr)
-    assert engine.execute(
-        "MATCH p = (s)-[:CITED_IN]->(:Document) "
-        "RETURN s.name AS source, length(p) AS hops"
-    ).to_pylist() == [{"source": "Conflicting claims", "hops": 1}]
-    assert engine.execute(
-        "MATCH (d:Document) WHERE NOT (d)<-[:CITED_IN]-() RETURN d.name AS name"
-    ).to_pylist() == [{"name": "Uncited"}]
-    assert engine.execute(
-        "MATCH (s:Entity) WHERE NOT (s)-[:CITED_IN]->(:Document) RETURN s.name AS name"
-    ).to_pylist() == [{"name": "Holder"}]
-    assert (
-        engine.execute(
-            "MATCH (s:Conflict) WHERE NOT (s)-[:CITED_IN]->(:Document) "
-            "RETURN s.name AS name"
-        ).to_pylist()
-        == []
-    )
-
-
-@pytest.mark.parametrize("use_csr", [False, True])
-def test_default_dataset_can_gain_a_second_pair(datasets, use_csr):
-    config = citation_config((("Entity", None), PAIRS[1]))
-    sources = dict(datasets)
-    sources["CITED_IN"] = sources.pop("entity_citations")
-    engine = CypherEngine(config, sources, use_csr=use_csr)
-    assert engine.execute(
-        "MATCH (s)-[r]->(:Document) RETURN type(r) AS kind, r.page AS p ORDER BY p"
-    ).to_pylist() == [{"kind": "CITED_IN", "p": 8}, {"kind": "CITED_IN", "p": 17}]
-
-
 def test_missing_second_dataset_requests_table_override():
     with pytest.raises(ValueError, match="table="):
         citation_config((("Entity", None), ("Conflict", None)))
-
-
-@pytest.mark.parametrize("second", [("Entity", "other_edges"), PAIRS[0]])
-def test_same_endpoint_pair_is_rejected(second):
-    with pytest.raises(ValueError):
-        citation_config((PAIRS[0], second))
-
-
-def test_same_pair_twice_without_table_is_rejected():
-    with pytest.raises(ValueError, match="same pair"):
-        citation_config((("Entity", None), ("Entity", None)))

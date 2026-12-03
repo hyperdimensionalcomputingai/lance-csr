@@ -139,7 +139,7 @@ class GraphConfigBuilder:
         )
 
     def build(self) -> GraphConfig:
-        """Validate the tables and return the config.
+        """Validate the tables and return the config. Identical registrations are kept once.
 
         Returns
         -------

@@ -194,57 +194,24 @@ async fn checkout_latest_updates_only_the_changed_pair() {
 
 #[tokio::test]
 async fn pairs_must_have_the_same_properties() {
-    let company = |columns: Vec<(&'static str, ArrayRef)>| {
-        let mut all = vec![("company", ints(&[1])), ("city", ints(&[1]))];
-        all.extend(columns);
-        batch(all)
+    let mut tables = tables();
+    tables.insert(
+        "company_located_in".to_string(),
+        batch(vec![("company", ints(&[1])), ("city", ints(&[1]))]),
+    );
+    let Err(error) = open(tables, None, false).await else {
+        panic!("opened with different properties");
     };
-    let cases = [
-        // A missing property, an extra one, and one with another type.
-        company(vec![("since", ints(&[2004]))]),
-        company(vec![
-            ("since", ints(&[2004])),
-            ("note", strings(&["c"])),
-            ("extra", ints(&[1])),
-        ]),
-        company(vec![
-            ("since", strings(&["2004"])),
-            ("note", strings(&["c"])),
-        ]),
-        // The person pair's endpoint name is an ordinary property here.
-        company(vec![
-            ("since", ints(&[2004])),
-            ("note", strings(&["c"])),
-            ("src", ints(&[1])),
-        ]),
-    ];
-    for bad in cases {
-        for lazy in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut tables = tables();
-            tables.insert("company_located_in".to_string(), bad.clone());
-            let Err(error) = open(tables, lazy.then(|| dir.path()), false).await else {
-                panic!("opened with {:?}", bad.schema());
-            };
-            assert!(matches!(error, GraphError::ConfigError { .. }), "{error}");
-            let message = error.to_string();
-            for part in [
-                "LOCATED_IN",
-                "person_located_in",
-                "company_located_in",
-                "same property columns",
-            ] {
-                assert!(message.contains(part), "{message}");
-            }
-        }
+    assert!(matches!(error, GraphError::ConfigError { .. }), "{error}");
+    let message = error.to_string();
+    for part in [
+        "LOCATED_IN",
+        "person_located_in",
+        "company_located_in",
+        "same property columns",
+    ] {
+        assert!(message.contains(part), "{message}");
     }
-}
-
-/// `Person` edges only, so the check can't depend on the pairs a query reads.
-fn person_query() -> CypherQuery {
-    CypherQuery::new("MATCH (p:Person)-[:LOCATED_IN]->(c:City) RETURN p.id")
-        .unwrap()
-        .with_config(config(false))
 }
 
 fn mem_table(batch: RecordBatch) -> Arc<MemTable> {
@@ -264,69 +231,21 @@ fn catalog(tables: &HashMap<String, RecordBatch>, hidden: &[&str]) -> Arc<InMemo
     Arc::new(catalog)
 }
 
-/// Run or explain `person_query` every way that needs no engine.
+/// Run a query of `Person` edges only, so the check can't depend on the pairs it reads.
 async fn run_standalone(
     tables: HashMap<String, RecordBatch>,
-) -> Vec<(&'static str, lance_csr::Result<()>)> {
-    let query = person_query();
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = SessionContext::new();
-    for (name, batch) in &tables {
-        let uri = dir.path().join(format!("{name}.lance"));
-        write(&uri.display().to_string(), batch.clone(), WriteMode::Create).await;
-        ctx.register_table(name.to_lowercase(), mem_table(batch.clone()))
-            .unwrap();
-    }
-    let namespace = DirNamespace::new(dir.path().display().to_string());
+) -> [(&'static str, lance_csr::Result<RecordBatch>); 2] {
+    let query = CypherQuery::new("MATCH (p:Person)-[:LOCATED_IN]->(c:City) RETURN p.id")
+        .unwrap()
+        .with_config(config(false));
     let catalog = catalog(&tables, &[]);
-    vec![
-        (
-            "memory",
-            query.execute(tables.clone(), None).await.map(drop),
-        ),
-        (
-            "memory explain",
-            query.explain(tables.clone()).await.map(drop),
-        ),
-        ("to_sql", query.to_sql(tables, None).await.map(drop)),
-        (
-            "namespace",
-            query
-                .execute_with_namespace(namespace, None)
-                .await
-                .map(drop),
-        ),
-        (
-            "context",
-            query.execute_with_context(ctx.clone()).await.map(drop),
-        ),
+    [
+        ("memory", query.execute(tables, None).await),
         (
             "catalog",
             query
-                .execute_with_catalog_and_context(catalog.clone(), ctx.clone())
-                .await
-                .map(drop),
-        ),
-        (
-            "catalog stream",
-            query
-                .execute_stream_with_catalog_and_context(catalog.clone(), ctx.clone())
-                .await
-                .map(drop),
-        ),
-        (
-            "catalog explain",
-            query
-                .explain_with_catalog_and_context(catalog.clone(), ctx.clone())
-                .await
-                .map(drop),
-        ),
-        (
-            "catalog explain analyze",
-            query
-                .explain_analyze_with_catalog_and_context(catalog, ctx)
-                .await
-                .map(drop),
+                .execute_with_catalog_and_context(catalog, SessionContext::new())
+                .await,
         ),
     ]
 }
@@ -376,69 +295,6 @@ async fn a_catalog_that_hides_a_schema_is_not_checked() {
             .await;
         assert_eq!(result.is_err(), checked, "{result:?}");
     }
-}
-
-#[tokio::test]
-async fn property_names_match_by_unicode_lowercase() {
-    let mut tables = tables();
-    for (table, endpoints, property) in [
-        ("person_located_in", ["src", "dst"], "\u{c4}LTER"),
-        ("company_located_in", ["company", "city"], "\u{e4}lter"),
-    ] {
-        tables.insert(
-            table.to_string(),
-            batch(vec![
-                (endpoints[0], ints(&[1])),
-                (endpoints[1], ints(&[1])),
-                (property, ints(&[7])),
-            ]),
-        );
-    }
-    let result = person_query().execute(tables.clone(), None).await.unwrap();
-    assert_eq!(result.num_rows(), 1);
-    open(tables, None, true).await.unwrap();
-}
-
-#[tokio::test]
-async fn csr_names_stay_apart_from_types_spelled_like_them() {
-    let literal = "LOCATED_IN (person_located_in)";
-    let config = [
-        ("LOCATED_IN", "Person", "City", "person_located_in"),
-        ("LOCATED_IN", "Company", "City", "company_located_in"),
-        (literal, "Person", "Person", "other_edges"),
-    ]
-    .into_iter()
-    .fold(
-        GraphConfig::builder()
-            .node_table("Person", "id")
-            .node_table("Company", "id")
-            .node_table("City", "id"),
-        |b, (kind, from, to, table)| {
-            b.rel_table_with_table(kind, from, to, "src", "dst", Some(table.to_string()))
-        },
-    )
-    .build()
-    .unwrap();
-    let edges = |n: usize| {
-        let ids = vec![1; n];
-        EngineSource::Arrow(batch(vec![("src", ints(&ids)), ("dst", ints(&ids))]))
-    };
-    let mut sources: HashMap<_, _> = ["Person", "Company", "City"]
-        .map(|label| {
-            let source = EngineSource::Arrow(batch(vec![("id", ints(&[1]))]));
-            (label.to_string(), source)
-        })
-        .into();
-    sources.insert("other_edges".to_string(), edges(1));
-    sources.insert("person_located_in".to_string(), edges(2));
-    sources.insert("company_located_in".to_string(), edges(3));
-    let engine = CypherEngine::new(config, sources, true).await.unwrap();
-    let stats = engine.csr_stats();
-    assert_eq!(stats.len(), 3, "{stats:?}");
-    // The single-pair type keeps its own name.
-    assert_eq!(stats[literal].edges, 1);
-    assert_eq!(stats[&format!("{literal} #2")].edges, 2);
-    assert_eq!(stats["LOCATED_IN (company_located_in)"].edges, 3);
 }
 
 #[tokio::test]

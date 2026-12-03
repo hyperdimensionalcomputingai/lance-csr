@@ -423,7 +423,7 @@ export class CypherEngine {
   /**
    * Statistics for each CSR adjacency index (experimental; needs `useCsr`), keyed by
    * relationship type; empty without `useCsr`. A type with several node table pairs has one
-   * entry per pair, keyed `"TYPE (dataset)"` with a numbered suffix if the name is taken.
+   * entry per pair, keyed `"TYPE (dataset)"`.
    * A type whose endpoints aren't integers is
    * absent, and the engine warned about it when it was built. An identical result after
    * `checkoutLatest` means the snapshot itself didn't change. See

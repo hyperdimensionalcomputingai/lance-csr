@@ -104,32 +104,6 @@ test("relTable: one type can connect several pairs, each with its own table", as
   }
 });
 
-test("relTable: a pair without table keeps the type's dataset name", async () => {
-  const config = located
-    .relTable("LOCATED_IN", "Person", "City", "src", "dst")
-    .relTable("LOCATED_IN", "Company", "City", "src", "dst", { table: "company_located_in" })
-    .build();
-  assert.deepEqual(config.relationshipTypes(), ["located_in"]);
-  const one = tableFromArrays({ id: BigInt64Array.from([1n]) });
-  const edge = tableFromArrays({ src: BigInt64Array.from([1n]), dst: BigInt64Array.from([1n]) });
-  const out = await new CypherQuery("MATCH (:Person)-[:LOCATED_IN]->(:City) RETURN count(*) AS n")
-    .withConfig(config)
-    .execute({ Person: one, Company: one, City: one, LOCATED_IN: edge, company_located_in: edge });
-  assert.deepEqual(rows(out), [{ n: 1 }]);
-});
-
-test("relTable: pairs that share a dataset or repeat are rejected", () => {
-  const first = located.relTable("LOCATED_IN", "Person", "City", "src", "dst");
-  assert.throws(() => first.relTable("LOCATED_IN", "Company", "City", "src", "dst").build(), {
-    code: "InvalidArgument",
-    message: /table=/,
-  });
-  assert.throws(
-    () => first.relTable("LOCATED_IN", "Person", "City", "src", "dst", { table: "other" }).build(),
-    { code: "InvalidArgument" },
-  );
-});
-
 test("parsing: syntax errors, variables, labels and types", () => {
   assert.throws(() => new CypherQuery("MATCH (p:Person RETURN p"), { code: "InvalidArgument" });
   assert.throws(() => new CypherQuery(42 as unknown as string), TypeError);

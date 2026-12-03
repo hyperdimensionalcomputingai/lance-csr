@@ -63,13 +63,14 @@ def test_conflicting_registration_fails(builder):
         builder.build()
 
 
-def test_identical_node_registration_is_kept_once():
+def test_identical_registration_is_kept_once():
     config = (
         GraphConfig.builder()
         .node_table("Person", "id")
         .node_table("PERSON", "id")
         .node_table("Company", "id")
         .rel_table("WORKS_AT", "Person", "Company", "src", "dst")
+        .rel_table("works_at", "Person", "Company", "src", "dst")
         .build()
     )
     assert answer(config) == [

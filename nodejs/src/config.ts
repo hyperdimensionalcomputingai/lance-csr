@@ -140,7 +140,7 @@ export class GraphConfigBuilder {
   }
 
   /**
-   * Validate the tables and return the config.
+   * Validate the tables and return the config. Identical registrations are kept once.
    *
    * @throws {@link LanceCsrError} with code `InvalidArgument` if the configuration is
    * invalid, for example when a relationship's endpoint label has no node table, when a

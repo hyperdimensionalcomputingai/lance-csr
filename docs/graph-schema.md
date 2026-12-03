@@ -213,7 +213,8 @@ label picks the pairs that fit it, and an endpoint without a label matches every
 | One pair, no `table` | Reads the dataset named after the type. |
 | Several pairs, at most one without `table` | Each pair reads its own dataset. A pair without `table` reads the one named after the type. |
 | Two pairs without `table` | `build()` raises `ValueError`, because both would read the same dataset. |
-| The same endpoint pair twice for one type | `build()` raises `ValueError`. |
+| The same registration twice | Kept once. |
+| Different mappings for the same endpoint pair and type | `build()` raises `ValueError`. |
 
 The pairs of one type must have the same property columns, with the same types. The engine checks this when it
 opens the datasets.

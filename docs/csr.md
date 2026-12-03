@@ -294,8 +294,8 @@ Here expansion starts from `b` (`key=b__id`) and walks `KNOWS` incoming; results
 
 Returns one stats dict per relationship type that has a CSR. A type with
 [several node table pairs](graph-schema.md#several-pairs) has one per pair, under a key that adds the dataset name,
-such as `LOCATED_IN (person_located_in)`. If that name is already taken, the pair gets
-a numbered suffix starting at ` #2`. For a single-pair type, use its name directly:
+such as `LOCATED_IN (person_located_in)`. A type literally named `LOCATED_IN (person_located_in)` would share
+that report key. For a single-pair type, use its name directly:
 
 ```python
 print(engine.csr_stats()["KNOWS"])

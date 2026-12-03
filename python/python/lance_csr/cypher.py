@@ -403,7 +403,7 @@ class CypherEngine:
         dict[str, CsrStats]
             Per relationship type with a CSR, empty without `use_csr=True`. A type
             with several node table pairs has one entry per pair, keyed
-            `"TYPE (dataset)"`, with a numbered suffix if the name is taken.
+            `"TYPE (dataset)"`.
             A type whose endpoints aren't integers is absent, and
             the engine warned about it when it was built:
 

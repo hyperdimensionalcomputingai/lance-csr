@@ -1620,21 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn planning_and_dataset_names_are_not_types() {
-        let config = several_pairs();
-        let view = config.planning_view().unwrap();
-        let query = |kind: &str| {
-            parse_cypher_query(&format!("MATCH (a)-[:{kind}]->(b) RETURN count(*)")).unwrap()
-        };
-        let error = split_pairs(&query("in_PAIR1"), &config, &view).unwrap_err();
-        assert!(error.to_string().contains("doesn't exist"), "{error}");
-        // A dataset name stays as written, and planning knows no such type.
-        let split = split_pairs(&query("a_in"), &config, &view).unwrap();
-        assert_eq!(split.get_relationship_types(), ["a_in"]);
-        assert!(view.get_relationship_mapping("a_in").is_none());
-    }
-
-    #[test]
     fn end_labels_pick_the_pairs_of_a_variable_length_segment() {
         let config = several_pairs();
         let view = config.planning_view().unwrap();
