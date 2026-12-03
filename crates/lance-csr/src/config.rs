@@ -343,7 +343,7 @@ impl GraphConfigBuilder {
     }
 
     /// Add a relationship mapping with additional configuration. A different mapping for a
-    /// type already registered makes [`Self::build`] fail.
+    /// type or dataset already registered makes [`Self::build`] fail.
     pub fn with_relationship_mapping(mut self, mapping: RelationshipMapping) -> Self {
         let kind = match mapping.table {
             Some(_) => "Relationship table",
@@ -359,8 +359,10 @@ impl GraphConfigBuilder {
                 let lower = first.relationship_type.to_lowercase();
                 if m.relationship_type.to_lowercase() == lower {
                     m.relationship_type.clone_from(&first.relationship_type);
-                    // The shared key says both name the same table.
-                    m.table.clone_from(&first.table);
+                    // Explicit names are bare identifiers; implicit names may be qualified.
+                    if let (Some(table), Some(first_table)) = (&mut m.table, &first.table) {
+                        table.clone_from(first_table);
+                    }
                 }
             },
         );
@@ -542,6 +544,35 @@ mod tests {
             "relationship_mappings": {"a": knows, "friend_edges": other}
         });
         assert!(serde_json::from_value::<GraphConfig>(input).is_err());
+    }
+
+    #[test]
+    fn duplicate_dotted_relationship_preserves_the_table_override() {
+        let implicit = RelationshipMapping::new("friend.edges", "src", "dst");
+        let mut explicit = implicit.clone();
+        explicit.table = Some("friend.edges".into());
+
+        let build = |first, second| {
+            GraphConfig::builder()
+                .with_relationship_mapping(first)
+                .with_relationship_mapping(second)
+                .build()
+        };
+        let mixed = [
+            build(implicit.clone(), explicit.clone()),
+            build(explicit.clone(), implicit.clone()),
+        ];
+        assert!(
+            mixed
+                .iter()
+                .all(|r| matches!(r, Err(GraphError::ConfigError { .. }))),
+            "mixed registrations must conflict in both orders: {mixed:?}"
+        );
+
+        assert!(build(implicit.clone(), implicit).is_ok());
+        let mut other_case = explicit.clone();
+        other_case.table = Some("FRIEND.EDGES".into());
+        assert!(build(explicit, other_case).is_ok());
     }
 
     #[test]

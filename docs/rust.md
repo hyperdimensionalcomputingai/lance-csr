@@ -48,6 +48,12 @@ and serves many queries:
 --8<-- "crates/lance-csr/examples/embedded_query.rs:engine"
 ```
 
+Cypher queries use `[:KNOWS]` and `type(r)` returns `KNOWS`. The example sets `RelationshipMapping.table`
+to `friend_edges`, so the `sources` map supplies the edge dataset under that key.
+
+By default, `table` is `None` and the relationship type supplies the dataset name. When the names match,
+use `.rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` and supply the edges under `"KNOWS"`.
+
 Each input is an `EngineSource`:
 
 `EngineSource::open_lance(uri, version, storage_options)`
