@@ -135,9 +135,7 @@ class GraphConfigBuilder:
             A new builder with the relationship table added.
         """
         return self._from_inner(
-            self._inner.rel_table(
-                rel_type, from_table, to_table, src, dst, table=table
-            )
+            self._inner.rel_table(rel_type, from_table, to_table, src, dst, table=table)
         )
 
     def build(self) -> GraphConfig:
