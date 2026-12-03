@@ -2262,27 +2262,27 @@ mod tests {
         let person = RelationshipMapping::new("R", "src", "dst");
         let company = RelationshipMapping::new("R", "company", "city");
         let left = schema(["src", "dst"], &[("since", Int64), ("Älter", Utf8)], false);
-        let cases: &[(&str, &[(&str, DataType)], bool)] = &[
+        let cases = [
             (
                 "case and column order",
-                &[("älter", Utf8), ("SINCE", Int64)],
+                vec![("älter", Utf8), ("SINCE", Int64)],
                 true,
             ),
-            ("missing", &[("since", Int64)], false),
+            ("missing", vec![("since", Int64)], false),
             (
                 "extra",
-                &[("since", Int64), ("Älter", Utf8), ("note", Utf8)],
+                vec![("since", Int64), ("Älter", Utf8), ("note", Utf8)],
                 false,
             ),
-            ("wrong type", &[("since", Utf8), ("Älter", Utf8)], false),
+            ("wrong type", vec![("since", Utf8), ("Älter", Utf8)], false),
             (
                 "other pair's endpoint is a property",
-                &[("since", Int64), ("Älter", Utf8), ("src", Int64)],
+                vec![("since", Int64), ("Älter", Utf8), ("src", Int64)],
                 false,
             ),
         ];
-        for &(case, properties, same) in cases {
-            let right = schema(["Company", "CITY"], properties, true);
+        for (case, properties, same) in cases {
+            let right = schema(["Company", "CITY"], &properties, true);
             let result = check_same_properties((&person, &left), (&company, &right));
             assert_eq!(result.is_ok(), same, "{case}: {result:?}");
         }
