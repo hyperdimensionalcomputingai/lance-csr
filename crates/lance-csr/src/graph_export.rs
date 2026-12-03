@@ -33,6 +33,7 @@ use arrow::datatypes::{DataType, Float64Type, Int64Type};
 use futures::StreamExt;
 use rayon::prelude::*;
 
+use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
 use crate::csr_expand::is_supported_id_type;
 use crate::engine::EngineSource;
@@ -162,7 +163,7 @@ pub(crate) async fn export_graph(
     let find_source = |name: &str| {
         sources
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .find(|(key, _)| key.eq_ignore_case(name))
             .map(|(_, source)| source)
     };
     let mappings = match rel_types {

@@ -45,6 +45,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::Dataset;
 use serde_json::Value as JsonValue;
 
+use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
@@ -706,7 +707,7 @@ fn validate_sources(config: &GraphConfig, schemas: &HashMap<String, SchemaRef>) 
     let schema_for = |label: &str| {
         schemas
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(label))
+            .find(|(name, _)| name.eq_ignore_case(label))
             .map(|(_, schema)| schema)
     };
     let check = |label: &str, column: &str| -> Result<()> {
@@ -991,7 +992,7 @@ async fn build_key_statistics(
             }
         }
         for (_, mapping) in config.iter_relationship_mappings() {
-            if !mapping.table_name().eq_ignore_ascii_case(name) {
+            if !mapping.table_name().eq_ignore_case(name) {
                 continue;
             }
             let (Some(src), Some(dst)) = (
@@ -1112,9 +1113,7 @@ async fn build_csr_entries(
         .iter_relationship_mappings()
         .map(|(_, mapping)| async move {
             let table = mapping.table_name();
-            let Some((name, source)) = sources
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(table))
+            let Some((name, source)) = sources.iter().find(|(name, _)| name.eq_ignore_case(table))
             else {
                 return Ok(None);
             };
@@ -1707,7 +1706,7 @@ impl CypherEngine {
             let source = current
                 .sources
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(mapping.table_name()));
+                .find(|(name, _)| name.eq_ignore_case(mapping.table_name()));
             if let Some((_, EngineSource::Lance { dataset, .. })) = source {
                 deleted += csr_store::delete_all(dataset).await?;
             }
@@ -1755,7 +1754,7 @@ impl CypherEngine {
                 let (_, source) = state
                     .sources
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(mapping.table_name()))?;
+                    .find(|(name, _)| name.eq_ignore_case(mapping.table_name()))?;
                 let schema = source.schema();
                 let endpoint = |column: &str| {
                     schema

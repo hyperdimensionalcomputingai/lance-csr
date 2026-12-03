@@ -83,12 +83,13 @@ fn friendship_config(table: &str) -> GraphConfig {
 
 #[tokio::test]
 async fn relationship_dataset_can_differ_from_its_cypher_type() {
-    let config = friendship_config("friend_edges");
+    // Source maps use the same case-insensitive names as the configuration.
+    let config = friendship_config("Frïend_edges");
     for use_csr in [false, true] {
         let sources = HashMap::from([
             ("Person".to_string(), EngineSource::Arrow(people())),
             (
-                "friend_edges".to_string(),
+                "FRÏEND_EDGES".to_string(),
                 EngineSource::Arrow(knows(&[(1, 2), (2, 3)])),
             ),
         ]);
