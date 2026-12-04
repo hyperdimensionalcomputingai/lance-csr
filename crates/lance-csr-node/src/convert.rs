@@ -62,6 +62,7 @@ pub struct RelTableSpec {
     pub to_table: String,
     pub src: String,
     pub dst: String,
+    pub table: Option<String>,
 }
 
 /// What `GraphConfigBuilder` recorded, replayed into the Rust builder.
@@ -77,12 +78,13 @@ pub(crate) fn graph_config(spec: &GraphConfigSpec) -> napi::Result<RustGraphConf
         builder = builder.node_table(&node.label, &node.primary_key);
     }
     for rel in &spec.relationships {
-        builder = builder.rel_table(
+        builder = builder.rel_table_with_table(
             &rel.rel_type,
             &rel.from_table,
             &rel.to_table,
             &rel.src,
             &rel.dst,
+            rel.table.clone(),
         );
     }
     builder.build().map_err(graph_error)

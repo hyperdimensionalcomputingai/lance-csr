@@ -6,6 +6,7 @@
 //! Assigns unique IDs to relationship instances and collects variable-to-label mappings
 
 use crate::ast::RelationshipDirection;
+use crate::case_insensitive::EqIgnoreCase;
 use crate::error::Result;
 use crate::logical_plan::*;
 use std::collections::{HashMap, HashSet};
@@ -151,13 +152,30 @@ pub(crate) fn analyze_with_types(
     let mut analysis = QueryAnalysis::default();
     let mut rel_counter: HashMap<String, usize> = HashMap::new();
 
-    analyze_operator(logical_plan, &mut analysis, &mut rel_counter, types)?;
+    let mut demand = TypeDemand {
+        requested: std::mem::take(types),
+        hops_above: Vec::new(),
+    };
+    analyze_operator(logical_plan, &mut analysis, &mut rel_counter, &mut demand)?;
+    *types = demand.requested;
     Ok(analysis)
+}
+
+/// Which relationship variables need a type column, gathered from the root down.
+struct TypeDemand {
+    requested: HashSet<String>,
+    /// Relationship variables of the hops above the visited operator, in lowercase and
+    /// under the names they have there (WITH can rename or drop them).
+    hops_above: Vec<String>,
 }
 
 /// Record consumers before visiting their input, so each WITH rename can carry
 /// demand back to the original hop in the existing analysis walk.
-fn note_relationship_types(op: &LogicalOperator, requested: &mut HashSet<String>) {
+fn note_relationship_types(op: &LogicalOperator, demand: &mut TypeDemand) {
+    let TypeDemand {
+        requested,
+        hops_above,
+    } = demand;
     use crate::ast::{transform_boolean_values, transform_value, ValueExpression as V};
     let mut note = |value: &mut V| {
         if let V::ScalarFunction { name, args } = value {
@@ -190,6 +208,32 @@ fn note_relationship_types(op: &LogicalOperator, requested: &mut HashSet<String>
                     }
                 }
             }
+            if !hops_above.is_empty() {
+                let above = std::mem::take(hops_above);
+                for item in projections {
+                    if let V::Variable(from) = &item.expression {
+                        if above.contains(&item.alias.as_ref().unwrap_or(from).to_lowercase()) {
+                            hops_above.push(from.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        LogicalOperator::Expand {
+            relationship_variable: Some(variable),
+            ..
+        } => {
+            hops_above.push(variable.to_lowercase());
+        }
+        // Only a union gives a variable several types. A hop above that meets such a
+        // variable again compares each row's own type.
+        LogicalOperator::Union { .. } => {
+            for variable in hops_above.iter() {
+                if !requested.contains(variable) && bound_relationship_types(op, variable).len() > 1
+                {
+                    requested.insert(variable.clone());
+                }
+            }
         }
         LogicalOperator::Unwind { expression, .. } => {
             transform_value(&mut expression.clone(), &mut note)
@@ -207,13 +251,98 @@ fn note_relationship_types(op: &LogicalOperator, requested: &mut HashSet<String>
     }
 }
 
+/// The relationship types that `op` may already have bound `variable` to, following WITH
+/// renames. A hop that meets the variable again does not bind it, so the first hop decides.
+/// Empty when no hop binds it.
+pub(crate) fn bound_relationship_types(op: &LogicalOperator, variable: &str) -> Vec<String> {
+    use crate::ast::ValueExpression;
+    let found = match op {
+        LogicalOperator::Expand {
+            input,
+            relationship_types,
+            relationship_variable,
+            ..
+        } => {
+            let earlier = bound_relationship_types(input, variable);
+            if earlier.is_empty()
+                && relationship_variable
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_case(variable))
+            {
+                relationship_types.clone()
+            } else {
+                earlier
+            }
+        }
+        LogicalOperator::Project { input, projections } => projections
+            .iter()
+            .find_map(|item| match &item.expression {
+                ValueExpression::Variable(from)
+                    if item.alias.as_ref().unwrap_or(from).eq_ignore_case(variable) =>
+                {
+                    Some(bound_relationship_types(input, from))
+                }
+                _ => None,
+            })
+            .unwrap_or_default(),
+        LogicalOperator::Union { inputs } => inputs
+            .iter()
+            .flat_map(|input| bound_relationship_types(input, variable))
+            .collect(),
+        LogicalOperator::Join { left, right, .. }
+        | LogicalOperator::QueryUnion { left, right, .. } => [left, right]
+            .into_iter()
+            .flat_map(|side| bound_relationship_types(side, variable))
+            .collect(),
+        LogicalOperator::OptionalMatch {
+            input, optional, ..
+        } => {
+            let earlier = bound_relationship_types(input, variable);
+            if earlier.is_empty() {
+                bound_relationship_types(optional, variable)
+            } else {
+                earlier
+            }
+        }
+        LogicalOperator::Unwind { input, .. } => input
+            .as_ref()
+            .map(|input| bound_relationship_types(input, variable))
+            .unwrap_or_default(),
+        LogicalOperator::Filter { input, .. }
+        | LogicalOperator::Empty { input, .. }
+        | LogicalOperator::Sort { input, .. }
+        | LogicalOperator::Limit { input, .. }
+        | LogicalOperator::Offset { input, .. }
+        | LogicalOperator::Distinct { input }
+        | LogicalOperator::VariableLengthExpand { input, .. }
+        | LogicalOperator::PathMatch { input, .. }
+        | LogicalOperator::ShortestPath { input, .. }
+        | LogicalOperator::ListComprehension { input, .. }
+        | LogicalOperator::PathExists { input, .. } => bound_relationship_types(input, variable),
+        LogicalOperator::ScanByLabel { .. }
+        | LogicalOperator::ComprehensionElement
+        | LogicalOperator::SingleRow => Vec::new(),
+    };
+    let mut types: Vec<String> = Vec::new();
+    for kind in found {
+        if !types.iter().any(|t| t.eq_ignore_case(&kind)) {
+            types.push(kind);
+        }
+    }
+    types
+}
+
 /// Recursively analyze operators to build QueryAnalysis
 fn analyze_operator(
     op: &LogicalOperator,
     analysis: &mut QueryAnalysis,
     rel_counter: &mut HashMap<String, usize>,
-    types: &mut HashSet<String>,
+    types: &mut TypeDemand,
 ) -> Result<()> {
+    // Sibling inputs each start from the hops above their own parent.
+    let depth = types.hops_above.len();
+    // Expands only push a name. Only a projection can rename or drop inherited names.
+    let projected = matches!(op, LogicalOperator::Project { .. }).then(|| types.hops_above.clone());
     note_relationship_types(op, types);
     match op {
         LogicalOperator::ScanByLabel {
@@ -388,6 +517,11 @@ fn analyze_operator(
         }
         LogicalOperator::ComprehensionElement | LogicalOperator::SingleRow => {}
     }
+    if let Some(inherited) = projected {
+        types.hops_above = inherited;
+    } else {
+        types.hops_above.truncate(depth);
+    }
     Ok(())
 }
 
@@ -487,6 +621,51 @@ mod tests {
         assert_eq!(analysis.relationship_instances[1].rel_type, "KNOWS");
         assert_eq!(analysis.relationship_instances[0].id, 1);
         assert_eq!(analysis.relationship_instances[1].id, 2);
+    }
+
+    #[test]
+    fn only_reused_union_hops_request_a_type_column() {
+        let hop = |input, variable: &str, kind: &str| LogicalOperator::Expand {
+            input: Box::new(input),
+            source_variable: "a".to_string(),
+            target_variable: "b".to_string(),
+            target_label: "Person".to_string(),
+            relationship_types: vec![kind.to_string()],
+            direction: RelationshipDirection::Outgoing,
+            relationship_variable: Some(variable.to_string()),
+            properties: Default::default(),
+            target_properties: Default::default(),
+        };
+        let union = || LogicalOperator::Union {
+            inputs: ["X", "Y"]
+                .map(|kind| hop(LogicalOperator::SingleRow, "r", kind))
+                .into(),
+        };
+        let with = |from: &str, to: &str| LogicalOperator::Project {
+            input: Box::new(union()),
+            projections: vec![ProjectionItem {
+                expression: crate::ast::ValueExpression::Variable(from.to_string()),
+                alias: Some(to.to_string()),
+            }],
+        };
+        let single = || hop(LogicalOperator::SingleRow, "r", "X");
+        for (plan, expected) in [
+            (union(), vec![]),
+            (hop(single(), "r", "X"), vec![]),
+            (hop(union(), "other", "X"), vec![]),
+            (hop(union(), "R", "X"), vec!["r"]),
+            (hop(with("r", "s"), "S", "X"), vec!["r"]),
+            // WITH dropped the earlier `r`, so this hop binds a new one.
+            (hop(with("a", "a"), "r", "X"), vec![]),
+        ] {
+            let mut types = HashSet::new();
+            analyze_with_types(&plan, &mut types).unwrap();
+            assert_eq!(
+                types,
+                expected.into_iter().map(String::from).collect(),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]

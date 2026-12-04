@@ -160,6 +160,10 @@ comparisons and `IN` lists without subqueries are copied, so no pattern or compr
 label per node, combined with `UNION ALL`. Only combinations consistent with the configured endpoint labels are kept,
 and each branch is an ordinary pattern, so each keeps the CSR and re-rooting.
 
+A relationship type registered for several pairs of node tables is rewritten into alternation over its datasets,
+so it goes through the same branching. The rewrite works on a copy of the parsed query, which keeps the type name
+for `CypherQuery.relationship_types` and `type(r)`. Types with one dataset aren't rewritten.
+
 The planner also checks endpoint labels on a single relationship type. For an undirected fixed hop
 between different node tables, the registered labels determine which way to read the edge.
 When the labels rule out every match, the planner keeps the pattern's output schema and gives DataFusion

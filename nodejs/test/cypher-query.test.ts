@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { tableFromArrays } from "apache-arrow";
 import {
+  CypherEngine,
   CypherQuery,
   DirNamespace,
   ExecutionStrategy,
@@ -56,6 +57,51 @@ test("rel_table endpoints must be node tables", () => {
     () => GraphConfig.builder().relTable("KNOWS", "Person", "Person", "a", "b").build(),
     (err: unknown) => err instanceof LanceCsrError && err.code === "InvalidArgument",
   );
+});
+
+const located = GraphConfig.builder()
+  .nodeTable("Person", "id")
+  .nodeTable("Company", "id")
+  .nodeTable("City", "id");
+
+test("relTable: one type can connect several pairs, each with its own table", async () => {
+  const config = located
+    .relTable("LOCATED_IN", "Person", "City", "src", "dst", { table: "person_located_in" })
+    .relTable("LOCATED_IN", "Company", "City", "src", "dst", { table: "company_located_in" })
+    .build();
+  assert.deepEqual(config.relationshipTypes(), ["located_in"]);
+
+  // Every node has id 1, so only the tables tell the pairs apart.
+  const node = (name: string) => tableFromArrays({ id: BigInt64Array.from([1n]), name: [name] });
+  const edge = (since: bigint) =>
+    tableFromArrays({
+      src: BigInt64Array.from([1n]),
+      dst: BigInt64Array.from([1n]),
+      since: BigInt64Array.from([since]),
+    });
+  const tables = {
+    Person: node("Alice"),
+    Company: node("Acme"),
+    City: node("Paris"),
+    person_located_in: edge(2019n),
+    company_located_in: edge(2004n),
+  };
+  const query =
+    "MATCH (x)-[r:LOCATED_IN]->(c:City) " +
+    "RETURN x.name AS name, type(r) AS t, r.since AS since ORDER BY name";
+  const expected = [
+    { name: "Acme", t: "LOCATED_IN", since: 2004 },
+    { name: "Alice", t: "LOCATED_IN", since: 2019 },
+  ];
+  const cypher = new CypherQuery(query).withConfig(config);
+  assert.deepEqual(cypher.relationshipTypes(), ["LOCATED_IN"]);
+  assert.deepEqual(rows(await cypher.execute(tables)), expected);
+  for (const useCsr of [false, true]) {
+    const engine = await CypherEngine.create(config, tables, { useCsr });
+    assert.deepEqual(rows(await engine.execute(query)), expected);
+    const companies = "MATCH (x:Company)-[r:LOCATED_IN]->(:City) RETURN r.since AS since";
+    assert.deepEqual(rows(await engine.execute(companies)), [{ since: 2004 }]);
+  }
 });
 
 test("parsing: syntax errors, variables, labels and types", () => {

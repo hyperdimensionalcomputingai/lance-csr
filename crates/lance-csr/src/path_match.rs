@@ -1563,6 +1563,7 @@ mod tests {
             }],
             edges: vec![EdgeSource {
                 label: "R".into(),
+                table: "r".into(),
                 source_label: 0,
                 target_label: 0,
                 source_id: "src".into(),

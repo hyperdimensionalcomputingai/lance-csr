@@ -142,6 +142,7 @@ def generate(out: Path, size: str, seed: int) -> dict:
         "anchor_name": f"acct{rank[anchor]}",
         "levels": SIZES[size]["levels"],
         "ring": write_ring(out, SIZES[size]["levels"]),
+        "citation_documents": write_citations(out, n),
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     return meta
@@ -151,6 +152,25 @@ def write(table, path: Path) -> None:
     import lance
 
     lance.write_dataset(table, path, mode="overwrite" if path.exists() else "create")
+
+
+def write_citations(out: Path, n: int) -> int:
+    """Two source tables share every key. Each cites a document on a different page."""
+    import numpy as np
+    import pyarrow as pa
+
+    keys = np.arange(n, dtype=np.int64)
+    documents = max(1, n // 64)
+    write(pa.table({"k": np.arange(documents, dtype=np.int64)}), out / "document.lance")
+    for offset, label in enumerate(("entity", "conflict")):
+        write(
+            pa.table({"k": keys, "record": 2 * keys + offset}), out / f"{label}.lance"
+        )
+        citations = pa.table(
+            {"src": keys, "dst": keys % documents, "page": keys % 20 + 1 + offset}
+        )
+        write(citations, out / f"{label}_citations.lance")
+    return documents
 
 
 def write_ring(out: Path, levels: list[int]) -> dict:
@@ -219,6 +239,20 @@ def engine_for(data: Path, graph: str, mode: str, use_csr: bool):
         tables = {"Account": "account", "T": "t", "S": "s"}
         for rel in ("T", "S"):
             builder = builder.rel_table(rel, "Account", "Account", "src", "dst")
+    elif graph in ("citations", "citations_reference"):
+        builder = builder.node_table("Document", "k")
+        tables = {"Document": "document"}
+        for label in ("Entity", "Conflict"):
+            table = f"{label.lower()}_citations"
+            builder = builder.node_table(label, "k")
+            if graph == "citations":
+                builder = builder.rel_table(
+                    "CITED_IN", label, "Document", "src", "dst", table=table
+                )
+            else:
+                builder = builder.rel_table(table, label, "Document", "src", "dst")
+            tables[label] = label.lower()
+            tables[table] = table
     else:
         builder = builder.node_table("Ring", "id")
         tables = {"Ring": "ring"}
@@ -609,6 +643,47 @@ def groups(meta: dict) -> list[dict]:
             "queries": untyped,
         },
     ]
+    # Older fixtures contain only the account and ring graphs.
+    if "citation_documents" in meta:
+
+        def citation_query(kind, returned_type):
+            return (
+                f"MATCH (s)-[r:{kind}]->(:Document {{k: 0}}) "
+                f"RETURN s.record AS record, r.page AS page, {returned_type} AS kind"
+            )
+
+        reference = " UNION ALL ".join(
+            citation_query(kind, "'CITED_IN'")
+            for kind in ("entity_citations", "conflict_citations")
+        )
+        result.append(
+            {
+                "group": "citations",
+                "catches": "One relationship type over two pairs with overlapping keys",
+                "headlines": [
+                    (
+                        "two pairs / explicit union",
+                        ["citation_pairs"],
+                        ["citation_union"],
+                        "about 1",
+                    )
+                ],
+                "queries": [
+                    q(
+                        "citation_pairs",
+                        citation_query("CITED_IN", "type(r)"),
+                        "citations",
+                        check="citations",
+                    ),
+                    q(
+                        "citation_union",
+                        reference,
+                        "citations_reference",
+                        check="citations",
+                    ),
+                ],
+            }
+        )
     names = [spec["name"] for group in result for spec in group["queries"]]
     assert len(names) == len(set(names)), "query names must be unique"
     return result
@@ -713,6 +788,8 @@ def spawn(args: list[str], timeout: float) -> dict:
 
 
 def run(data: Path, mode: str, label: str, results: Path, timeout: float, only) -> int:
+    import inspect
+
     import lance_csr
 
     meta = json.loads((data / "meta.json").read_text())
@@ -723,7 +800,16 @@ def run(data: Path, mode: str, label: str, results: Path, timeout: float, only) 
         "machine": f"{platform.platform()}, {platform.processor()}",
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "graph": {
-            k: meta[k] for k in ("size", "seed", "accounts", "t_edges", "levels")
+            k: meta[k]
+            for k in (
+                "size",
+                "seed",
+                "accounts",
+                "t_edges",
+                "levels",
+                "citation_documents",
+            )
+            if k in meta
         },
         "index": {
             g: spawn(["index", "--data", str(data), "--graph", g], timeout)
@@ -732,6 +818,11 @@ def run(data: Path, mode: str, label: str, results: Path, timeout: float, only) 
         "queries": {},
     }
     print(f"{label} {mode} {lance_csr.__file__}", flush=True)
+    # The same script benchmarks both wheels. Older wheels can run the explicit union.
+    has_pairs = (
+        "table"
+        in inspect.signature(lance_csr.GraphConfig.builder().rel_table).parameters
+    )
     for group in groups(meta):
         if only and group["group"] not in only:
             continue
@@ -745,11 +836,19 @@ def run(data: Path, mode: str, label: str, results: Path, timeout: float, only) 
                 "--query",
                 spec["name"],
             ]
-            result = spawn(args, timeout)
+            if spec["graph"] == "citations" and not has_pairs:
+                result = {"unavailable": "this build has no multi-pair registration"}
+            else:
+                result = spawn(args, timeout)
             out["queries"][spec["name"]] = {"group": group["group"], **result}
-            shown = result.get("error") or (
-                f"{result['median_ms']:9.2f} ms {result['peak_growth_mib']:7.1f} MiB"
-                + ("" if result["plan_ok"] else "  PLAN CHECK FAILED")
+            shown = (
+                result.get("unavailable")
+                or result.get("error")
+                or (
+                    f"{result['median_ms']:9.2f} ms "
+                    f"{result['peak_growth_mib']:7.1f} MiB"
+                    + ("" if result["plan_ok"] else "  PLAN CHECK FAILED")
+                )
             )
             print(f"{group['group']:13} {spec['name']:22} {shown}", flush=True)
     failures = check(meta, out["queries"])
@@ -769,7 +868,7 @@ def check(meta: dict, results: dict) -> list[str]:
     for group in groups(meta):
         for spec in group["queries"]:
             r = results.get(spec["name"])
-            if r is None:
+            if r is None or "unavailable" in r:
                 continue
             if "error" in r:
                 # A timeout is a (very) slow result; any other error is a failure.

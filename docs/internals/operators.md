@@ -231,7 +231,7 @@ A predicate qualifies when it is one path that:
 - starts at a node bound earlier in the query;
 - passes through anonymous nodes, with no properties and only the label the relationship implies;
 - uses anonymous relationships of one type each, all different, so no two hops can bind the same relationship, and
-  none variable-length;
+  none variable-length (for a type with several pairs of node labels, the labels must leave one usable pair);
 - ends at an anonymous node or at another bound node (`match=` in the plan);
 - has no `WHERE` of its own.
 

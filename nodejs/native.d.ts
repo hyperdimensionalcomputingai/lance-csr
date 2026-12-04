@@ -167,6 +167,7 @@ export interface RelTableSpec {
   toTable: string
   src: string
   dst: string
+  table?: string
 }
 
 export declare enum SqlDialect {

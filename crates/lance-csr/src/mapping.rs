@@ -18,6 +18,9 @@
 //! A relationship's `key` is optional: graph queries read only `source` and `target`, so a
 //! table with no ID column of its own leaves it out.
 //!
+//! A relationship label may appear in several `edges`, one per pair of node labels, each with
+//! its own table.
+//!
 //! A snapshot adds `tables`, each a `name`, `path` and `version`. It ignores other fields, so
 //! it reads a publication manifest that carries row counts or schemas as well.
 //!
@@ -44,7 +47,7 @@ use crate::error::{GraphError, Result};
 
 /// The only mapping format version so far.
 pub const GRAPH_MAPPING_VERSION: u32 = 1;
-/// The most node labels and relationship types one mapping may hold.
+/// The most node and relationship tables one mapping may hold.
 pub const MAX_MAPPED_TYPES: usize = 64;
 /// The longest label, in bytes.
 pub const MAX_LABEL_LEN: usize = 80;
@@ -60,8 +63,9 @@ pub struct NodeTableMapping {
     pub display: Option<String>,
 }
 
-/// A relationship type backed by one table. `source` and `target` hold keys of the
-/// `source_type` and `target_type` node labels. The optional `key` identifies
+/// The table of one relationship type between one pair of node labels. `source` and `target`
+/// hold keys of the `source_type` and `target_type` node labels. A type that connects several
+/// pairs has one mapping, with its own table, for each. The optional `key` identifies
 /// individual records for consumers; graph queries need only the endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -131,9 +135,12 @@ fn check_label(label: &str) -> Result<()> {
 
 impl GraphMapping {
     /// Check the rules that need no table data: a supported version, at least one node label,
-    /// at most [`MAX_MAPPED_TYPES`] labels, labels that are ASCII identifiers and unique
-    /// ignoring case, one graph role per table, and relationship endpoints that name a mapped
-    /// node label.
+    /// at most [`MAX_MAPPED_TYPES`] tables, labels that are ASCII identifiers, one graph role
+    /// per table, and relationship endpoints that name a mapped node label. Ignoring case, a
+    /// label is unique, except that a relationship label may repeat for different pairs of
+    /// node labels. Each table of a repeated label needs a name that differs, ignoring case,
+    /// from the node labels, the other relationship labels and the other tables of repeated
+    /// labels, because [`Self::graph_config`] names its dataset after the table.
     pub fn validate(&self) -> Result<()> {
         if self.version != GRAPH_MAPPING_VERSION {
             return Err(invalid(format!(
@@ -146,9 +153,11 @@ impl GraphMapping {
         }
         if self.nodes.len() + self.edges.len() > MAX_MAPPED_TYPES {
             return Err(invalid(format!(
-                "At most {MAX_MAPPED_TYPES} node labels and relationship types are supported"
+                "At most {MAX_MAPPED_TYPES} node and relationship tables are supported"
             )));
         }
+        let duplicate =
+            |label: &str| invalid(format!("Duplicate graph label, ignoring case: '{label}'"));
         let mut labels = HashSet::new();
         let mut tables = HashSet::new();
         let roles = self
@@ -158,14 +167,41 @@ impl GraphMapping {
             .chain(self.edges.iter().map(|e| (&e.label, &e.table)));
         for (label, table) in roles {
             check_label(label)?;
-            if !labels.insert(label.to_lowercase()) {
-                return Err(invalid(format!(
-                    "Duplicate graph label, ignoring case: '{label}'"
-                )));
-            }
             if !tables.insert(table) {
                 return Err(invalid(format!(
                     "Table '{table}' has more than one graph role"
+                )));
+            }
+        }
+        for node in &self.nodes {
+            if !labels.insert(node.label.to_lowercase()) {
+                return Err(duplicate(&node.label));
+            }
+        }
+        let mut datasets = labels.clone();
+        let mut pairs = HashSet::new();
+        for edge in &self.edges {
+            let kind = edge.label.to_lowercase();
+            if labels.contains(&kind) {
+                return Err(duplicate(&edge.label));
+            }
+            if !pairs.insert((
+                kind,
+                edge.source_type.to_lowercase(),
+                edge.target_type.to_lowercase(),
+            )) {
+                return Err(invalid(format!(
+                    "Relationship '{}' connects '{}' to '{}' more than once",
+                    edge.label, edge.source_type, edge.target_type
+                )));
+            }
+            if !datasets.insert(self.dataset_name(edge).to_lowercase()) {
+                return Err(invalid(format!(
+                    "Relationship '{}' reads a dataset named '{}', which another label or table \
+                     also uses, ignoring case; rename the table of the relationship label that \
+                     has several",
+                    edge.label,
+                    self.dataset_name(edge)
                 )));
             }
         }
@@ -188,8 +224,31 @@ impl GraphMapping {
             .find(|n| n.label.eq_ignore_ascii_case(label))
     }
 
+    /// How the first mapping of the edge's type spells its label, and whether the type has
+    /// several tables.
+    fn edge_type(&self, edge: &EdgeTableMapping) -> (&str, bool) {
+        let mut same = self
+            .edges
+            .iter()
+            .filter(|e| e.label.eq_ignore_ascii_case(&edge.label));
+        let first = same.next().map_or("", |e| e.label.as_str());
+        (first, same.next().is_some())
+    }
+
+    /// The name of an edge's dataset in the configuration and its sources: the label, so that
+    /// any table name or path works, unless the type has several tables to tell apart.
+    fn dataset_name<'a>(&self, edge: &'a EdgeTableMapping) -> &'a str {
+        match self.edge_type(edge) {
+            (_, true) => edge.table.as_str(),
+            (_, false) => edge.label.as_str(),
+        }
+    }
+
     /// Build the [`GraphConfig`] for this mapping, given the Arrow schema of each mapped table,
     /// keyed by table name.
+    ///
+    /// The configuration names each dataset after its label. The datasets of a relationship
+    /// label with several tables are named after those tables instead.
     ///
     /// Besides [`Self::validate`], this checks each mapped table: its columns don't collide
     /// ignoring case, the key, display and endpoint columns exist, keys are scalar, and each
@@ -270,15 +329,13 @@ impl GraphMapping {
                     )));
                 }
             }
-            builder = builder.with_relationship_mapping(
-                RelationshipMapping::new(
-                    edge.label.as_str(),
-                    edge.source.as_str(),
-                    edge.target.as_str(),
-                )
-                .with_endpoints(edge.source_type.as_str(), edge.target_type.as_str())
-                .with_properties(columns(s, None)),
-            );
+            let (label, several) = self.edge_type(edge);
+            let mut mapping =
+                RelationshipMapping::new(label, edge.source.as_str(), edge.target.as_str())
+                    .with_endpoints(edge.source_type.as_str(), edge.target_type.as_str())
+                    .with_properties(columns(s, None));
+            mapping.table = several.then(|| edge.table.clone());
+            builder = builder.with_relationship_mapping(mapping);
         }
         builder.build()
     }
@@ -288,7 +345,8 @@ impl GraphSnapshot {
     /// Open every mapped table at its pinned version and build the graph configuration.
     ///
     /// Returns what [`crate::CypherEngine::new`] takes: the configuration and one source per
-    /// label, keyed by the lowercased label. Tables the mapping doesn't use stay closed.
+    /// mapped table, keyed by the lowercased label, or by the lowercased table name for a
+    /// relationship label with several tables. Tables the mapping doesn't use stay closed.
     pub async fn open(
         &self,
         storage_options: &HashMap<String, String>,
@@ -301,11 +359,16 @@ impl GraphSnapshot {
         let roles = mapping
             .nodes
             .iter()
-            .map(|n| (&n.label, &n.table))
-            .chain(mapping.edges.iter().map(|e| (&e.label, &e.table)));
+            .map(|n| (n.label.as_str(), &n.table))
+            .chain(
+                mapping
+                    .edges
+                    .iter()
+                    .map(|e| (mapping.dataset_name(e), &e.table)),
+            );
         let mut schemas = HashMap::new();
         let mut sources = HashMap::new();
-        for (label, table) in roles {
+        for (name, table) in roles {
             let pinned = self
                 .tables
                 .iter()
@@ -315,7 +378,7 @@ impl GraphSnapshot {
                 open_lance_dataset(&pinned.path, Some(pinned.version), storage_options).await?;
             schemas.insert(table.clone(), SchemaRef::new(dataset.schema().into()));
             sources.insert(
-                label.to_lowercase(),
+                name.to_lowercase(),
                 EngineSource::Lance {
                     uri: pinned.path.clone(),
                     storage_options: storage_options.clone(),
@@ -457,6 +520,165 @@ mod tests {
             ])),
         );
         assert!(error(mapping().graph_config(&s)).contains("differ only in case"));
+    }
+
+    const TWO_PAIRS: &str = r#"{
+        "version": 1,
+        "nodes": [{"label": "Person", "table": "people", "key": "id", "display": null},
+                  {"label": "Company", "table": "companies", "key": "id", "display": null},
+                  {"label": "City", "table": "cities", "key": "id", "display": null}],
+        "edges": [{"label": "LOCATED_IN", "table": "person_city", "source": "src",
+                   "target": "dst", "sourceType": "Person", "targetType": "City"},
+                  {"label": "located_in", "table": "data/company_city.lance", "source": "src",
+                   "target": "dst", "sourceType": "Company", "targetType": "City"}]
+    }"#;
+
+    fn two_pairs() -> GraphMapping {
+        serde_json::from_str(TWO_PAIRS).unwrap()
+    }
+
+    fn two_pair_schemas() -> HashMap<String, SchemaRef> {
+        let int = |name: &str| Field::new(name, DataType::Int64, false);
+        let node = SchemaRef::new(Schema::new(vec![
+            int("id"),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let edge = SchemaRef::new(Schema::new(vec![int("src"), int("dst"), int("since")]));
+        ["people", "companies", "cities"]
+            .map(|t| (t.to_string(), node.clone()))
+            .into_iter()
+            .chain(
+                ["person_city", "data/company_city.lance"].map(|t| (t.to_string(), edge.clone())),
+            )
+            .collect()
+    }
+
+    /// The type, dataset key and explicit table of each relationship mapping, sorted.
+    fn relationships(config: &GraphConfig) -> Vec<(String, String, Option<String>)> {
+        let mut all: Vec<_> = config
+            .iter_relationship_mappings()
+            .map(|(key, m)| (m.relationship_type.clone(), key.clone(), m.table.clone()))
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_relationship_label_can_repeat_for_different_pairs() {
+        let m = two_pairs();
+        m.validate().unwrap();
+        let back: GraphMapping = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+
+        let table = |name: &str| {
+            let key = name.to_lowercase();
+            ("LOCATED_IN".to_string(), key, Some(name.to_string()))
+        };
+        let expected = [table("data/company_city.lance"), table("person_city")];
+        let config = back.graph_config(&two_pair_schemas()).unwrap();
+        assert_eq!(relationships(&config), expected);
+        // The configuration keeps each pair's table through JSON too.
+        let config: GraphConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(relationships(&config), expected);
+        let ends = |table: &str| {
+            let (_, m) = config
+                .iter_relationship_mappings()
+                .find(|(key, _)| *key == table)
+                .unwrap();
+            (m.source_label.clone(), m.target_label.clone())
+        };
+        let labels = |a: &str, b: &str| (Some(a.to_string()), Some(b.to_string()));
+        assert_eq!(ends("person_city"), labels("Person", "City"));
+        assert_eq!(ends("data/company_city.lance"), labels("Company", "City"));
+    }
+
+    #[test]
+    fn a_single_pair_keeps_its_label_as_dataset_name_whatever_the_table() {
+        for table in ["data/person_city.lance", "Person", "company"] {
+            let mut m = two_pairs();
+            m.edges.pop();
+            m.edges[0].table = table.into();
+            let mut schemas = two_pair_schemas();
+            let edge = schemas["person_city"].clone();
+            schemas.insert(table.into(), edge);
+            assert_eq!(
+                relationships(&m.graph_config(&schemas).unwrap()),
+                [("LOCATED_IN".to_string(), "located_in".to_string(), None)]
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_ambiguous_pairs() {
+        // The same pair, even in another case.
+        let mut m = two_pairs();
+        m.edges[1].source_type = "PERSON".into();
+        assert!(error(m.validate()).contains("more than once"));
+
+        let mut m = two_pairs();
+        m.edges[1].table = "person_city".into();
+        assert!(error(m.validate()).contains("more than one graph role"));
+
+        // Dataset names share one case-insensitive space with the labels.
+        for table in ["Person_City", "Person"] {
+            let mut m = two_pairs();
+            m.edges[1].table = table.into();
+            assert!(error(m.validate()).contains("also uses"), "{table}");
+        }
+        for first in [true, false] {
+            let mut m = two_pairs();
+            let mut other = m.edges[0].clone();
+            other.label = "PERSON_CITY".into();
+            other.table = "other".into();
+            m.edges.insert(if first { 0 } else { 2 }, other);
+            assert!(error(m.validate()).contains("also uses"));
+        }
+
+        // A table may have the type's own name.
+        let mut m = two_pairs();
+        m.edges[0].table = "LOCATED_IN".into();
+        m.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_gives_each_pair_its_own_table() {
+        use arrow_array::RecordBatchIterator;
+        use lance::dataset::Dataset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut tables = Vec::new();
+        for (i, (name, schema)) in two_pair_schemas().into_iter().enumerate() {
+            let path = dir
+                .path()
+                .join(i.to_string())
+                .to_string_lossy()
+                .into_owned();
+            let reader = RecordBatchIterator::new(std::iter::empty(), schema);
+            Dataset::write(reader, &path, None).await.unwrap();
+            tables.push(PinnedTable {
+                name,
+                path,
+                version: 1,
+            });
+        }
+        let snapshot = GraphSnapshot {
+            tables,
+            mapping: Some(two_pairs()),
+        };
+        let (_, sources) = snapshot.open(&HashMap::new()).await.unwrap();
+        let mut keys: Vec<_> = sources.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "city",
+                "company",
+                "data/company_city.lance",
+                "person",
+                "person_city"
+            ]
+        );
     }
 
     #[tokio::test]

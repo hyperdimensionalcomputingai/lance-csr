@@ -88,7 +88,9 @@ csrStats(): Record<string, CsrStats>;
 ```
 
 Statistics for each CSR adjacency index (experimental; needs `useCsr`), keyed by
-relationship type; empty without `useCsr`. A type whose endpoints aren't integers is
+relationship type; empty without `useCsr`. A type with several node table pairs has one
+entry per pair, keyed `"TYPE (dataset)"`.
+A type whose endpoints aren't integers is
 absent, and the engine warned about it when it was built. An identical result after
 `checkoutLatest` means the snapshot itself didn't change. See
 [Inspecting the CSR](https://lance-csr.hdclabs.ai/csr/#inspecting-the-csr).
@@ -440,7 +442,7 @@ Open the datasets and build the engine. Lance datasets are pinned, not read; wit
 | Parameter | Type | Description |
 | ------ | ------ | ------ |
 | `config` | [`GraphConfig`](#graphconfig) | The graph mapping. |
-| `datasets` | \| `Record`\<`string`, [`Dataset`](#dataset)\> \| [`DirNamespace`](#dirnamespace) | The tables, keyed by node label or relationship type, or a [DirNamespace](#dirnamespace), which opens `<baseUri>/<name>.lance` at its latest version for each label and relationship type, spelled as in `config`. |
+| `datasets` | \| `Record`\<`string`, [`Dataset`](#dataset)\> \| [`DirNamespace`](#dirnamespace) | The tables, keyed by node label or relationship type, or a [DirNamespace](#dirnamespace), which opens `<baseUri>/<name>.lance` at its latest version for each label and relationship type, spelled as in `config`. A relationship registered with a `table` uses that name in place of its type. |
 | `options?` | [`CypherEngineOptions`](#cypherengineoptions) | CSR and partitioning options. |
 
 ###### Returns
@@ -855,7 +857,7 @@ The configured node labels, lower-cased, in no particular order.
 relationshipTypes(): string[];
 ```
 
-The configured relationship types, lower-cased, in no particular order.
+The configured relationship types, lower-cased, once each and unordered.
 
 ###### Returns
 
@@ -931,7 +933,7 @@ new GraphConfigBuilder(): GraphConfigBuilder;
 build(): GraphConfig;
 ```
 
-Validate the tables and return the config.
+Validate the tables and return the config. Identical registrations are kept once.
 
 ###### Returns
 
@@ -940,8 +942,9 @@ Validate the tables and return the config.
 ###### Throws
 
 [LanceCsrError](#lancecsrerror) with code `InvalidArgument` if the configuration is
-invalid, for example when a relationship's endpoint label has no node table, or
-when a label or relationship type is added twice with different arguments (names
+invalid, for example when a relationship's endpoint label has no node table, when a
+label is added twice with different arguments, or when two relationship tables read
+the same dataset or connect the same pair of node tables with the same type (names
 compare case-insensitively).
 
 <a id="nodetable"></a>
@@ -980,25 +983,33 @@ relTable(
    fromTable, 
    toTable, 
    src, 
-   dst
+   dst, 
+   options?
 ): GraphConfigBuilder;
 ```
 
 Add a relationship table.
 
-The edges of type `relType` are the rows of the dataset named `relType`, from
+The edges of type `relType` are the rows of the dataset named by `options.table`, from
 `fromTable` nodes to `toTable` nodes. Both node tables must be added by the time
-[GraphConfigBuilder.build](#build) runs.
+[GraphConfigBuilder.build](#build) runs. A Cypher pattern matches these edges only at
+their registered node tables, even when another table contains the same primary key.
+
+Call it again with the same `relType` to connect another pair of node tables, giving
+that pair a dataset of its own with `options.table`. See
+[Several node table pairs](https://lance-csr.hdclabs.ai/graph-schema/#several-pairs).
 
 ###### Parameters
 
 | Parameter | Type | Description |
 | ------ | ------ | ------ |
-| `relType` | `string` | The relationship type, and the name of its dataset (for example `"KNOWS"`). |
+| `relType` | `string` | The relationship type (for example `"KNOWS"`). |
 | `fromTable` | `string` | The node table at the source end. |
 | `toTable` | `string` | The node table at the target end. |
 | `src` | `string` | The column holding the source node's primary key. |
 | `dst` | `string` | The column holding the target node's primary key. |
+| `options?` | \{ `table?`: `string`; \} | `table` is the name of the dataset that holds the edges. Left out, the dataset is named `relType`. |
+| `options.table?` | `string` | - |
 
 ###### Returns
 

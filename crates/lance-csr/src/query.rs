@@ -261,6 +261,8 @@ pub struct CypherQuery {
     fan_out: Option<crate::logical_plan::FanOut>,
     /// An unoptimized template belonging to the caller's catalog snapshot.
     cached_plan: Option<Arc<CachedPlan>>,
+    /// Whether an engine already checked the sources against `config` when it opened them.
+    sources_checked: bool,
 }
 struct CachedPlan {
     graph: crate::logical_plan::LogicalOperator,
@@ -291,13 +293,22 @@ impl CypherQuery {
             adjacency: None,
             fan_out: None,
             cached_plan: None,
+            sources_checked: false,
         })
     }
 
     /// Set the graph configuration for this query
     pub fn with_config(mut self, config: GraphConfig) -> Self {
         self.cached_plan = None;
+        self.sources_checked = false;
         self.config = Some(config);
+        self
+    }
+
+    /// Skip the check of relationship datasets when planning: the engine that owns the
+    /// catalog made it when it opened them. Call after [`Self::with_config`].
+    pub(crate) fn with_checked_sources(mut self) -> Self {
+        self.sources_checked = true;
         self
     }
 
@@ -803,7 +814,10 @@ impl CypherQuery {
     /// Query results as an Arrow RecordBatch
     ///
     /// # Errors
-    /// Returns error if query parsing, planning, or execution fails
+    /// Returns error if query parsing, planning, or execution fails.
+    /// [`GraphError::ConfigError`] if the datasets of one relationship type have different
+    /// property columns, judged by the schemas `catalog` gives: a dataset it returns no
+    /// source for, or a source without columns, can't be checked.
     ///
     /// # Example
     /// ```ignore
@@ -1200,10 +1214,22 @@ impl CypherQuery {
         use crate::semantic::SemanticAnalyzer;
 
         let config = self.require_config()?;
+        if !self.sources_checked {
+            crate::engine::check_catalog_pair_properties(config, catalog.as_ref())?;
+        }
+        // A type with several pairs of node labels is planned as alternation over them, on a
+        // copy: the query itself keeps the types as written.
+        let view = config.planning_view();
+        let split = view
+            .as_ref()
+            .map(|view| crate::pattern_alternatives::split_pairs(&self.ast, config, view))
+            .transpose()?;
+        let config = view.as_ref().unwrap_or(config);
+        let written = split.as_ref().unwrap_or(&self.ast);
 
         // Phase 1: Semantic Analysis
         let mut analyzer = SemanticAnalyzer::new(config.clone()).with_catalog(catalog.clone());
-        let semantic = analyzer.analyze(&self.ast, &self.parameters)?;
+        let semantic = analyzer.analyze(written, &self.parameters)?;
         if !semantic.errors.is_empty() {
             return Err(GraphError::PlanError {
                 message: format!("Semantic analysis failed:\n{}", semantic.errors.join("\n")),
@@ -1216,7 +1242,7 @@ impl CypherQuery {
             .with_fan_out(self.fan_out.as_ref())
             .with_adjacency(self.adjacency.as_ref());
         let ast = if parameterized {
-            &self.ast
+            written
         } else {
             &semantic.ast
         };
@@ -1638,6 +1664,7 @@ impl CypherQueryBuilder {
             adjacency: None,
             fan_out: None,
             cached_plan: None,
+            sources_checked: false,
         };
 
         Ok(query)
@@ -1648,6 +1675,162 @@ impl CypherQueryBuilder {
 mod tests {
     use super::*;
     use crate::config::GraphConfig;
+
+    /// Alice and Acme share id 1 and are both in Paris; Bob works for Acme. Each pair of
+    /// LOCATED_IN reads its own dataset.
+    async fn located_in(query: &str) -> Result<Vec<String>> {
+        use arrow_array::{ArrayRef, Int64Array, StringArray};
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Company", "id")
+            .node_table("City", "id")
+            .rel_table("LOCATED_IN", "Person", "City", "src", "dst")
+            .rel_table_with_table(
+                "LOCATED_IN",
+                "Company",
+                "City",
+                "src",
+                "dst",
+                Some("company_located_in".into()),
+            )
+            .build()?;
+        let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let node = |ids: Vec<i64>, names: Vec<&str>| {
+            RecordBatch::try_from_iter([
+                ("id", ints(ids)),
+                ("name", Arc::new(StringArray::from(names)) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        let edge = |since| {
+            RecordBatch::try_from_iter([
+                ("src", ints(vec![1])),
+                ("dst", ints(vec![1])),
+                ("since", ints(vec![since])),
+            ])
+            .unwrap()
+        };
+        let query = CypherQuery::new(query)?.with_config(config);
+        let types = query.referenced_relationship_types();
+        let batch = query
+            .execute(
+                HashMap::from([
+                    ("Person".into(), node(vec![1, 2], vec!["Alice", "Bob"])),
+                    ("Company".into(), node(vec![1], vec!["Acme"])),
+                    ("City".into(), node(vec![1], vec!["Paris"])),
+                    ("LOCATED_IN".into(), edge(2019)),
+                    ("company_located_in".into(), edge(2004)),
+                ]),
+                None,
+            )
+            .await?;
+        assert!(types.iter().all(|t| !t.contains("pair")), "{types:?}");
+        let mut rows: Vec<String> = (0..batch.num_rows())
+            .map(|row| {
+                batch
+                    .columns()
+                    .iter()
+                    .map(|c| arrow::util::display::array_value_to_string(c, row).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn one_type_connects_several_pairs_of_node_tables() {
+        for (query, expected) in [
+            (
+                "MATCH (x)-[r:LOCATED_IN]->(c:City {name: 'Paris'}) \
+                 RETURN x.name, type(r), r.since",
+                vec!["Acme,LOCATED_IN,2004", "Alice,LOCATED_IN,2019"],
+            ),
+            (
+                "MATCH (c:City)<-[r:LOCATED_IN]-(x) RETURN x.name, labels(r)",
+                vec!["Acme,[LOCATED_IN]", "Alice,[LOCATED_IN]"],
+            ),
+            (
+                "MATCH (x)-[r:LOCATED_IN]-(c:City) RETURN x.name, type(r)",
+                vec!["Acme,LOCATED_IN", "Alice,LOCATED_IN"],
+            ),
+            (
+                "MATCH (x)-[r]->(c:City) RETURN x.name, type(r)",
+                vec!["Acme,LOCATED_IN", "Alice,LOCATED_IN"],
+            ),
+            (
+                "MATCH (x:Company)-[:located_in]->(c:City) RETURN x.name",
+                vec!["Acme"],
+            ),
+            (
+                "MATCH (x:Person)-[r:LOCATED_IN]->(c:City) RETURN x.name, type(r)",
+                vec!["Alice,LOCATED_IN"],
+            ),
+            (
+                "MATCH (x:Person)-[:LOCATED_IN*1..3]->(c:City) RETURN x.name",
+                vec!["Alice"],
+            ),
+            (
+                "MATCH (x)-[:LOCATED_IN*1..2]->(c:City) RETURN x.name",
+                vec!["Acme", "Alice"],
+            ),
+            ("MATCH (x:City)-[:LOCATED_IN]->(c) RETURN x.name", vec![]),
+            (
+                "MATCH (x:Person) WHERE NOT (x)-[:LOCATED_IN]->(:City) RETURN x.name",
+                vec!["Bob"],
+            ),
+            (
+                "MATCH p = (x)-[:LOCATED_IN]->(c:City) \
+                 RETURN x.name, length(p) AS hops",
+                vec!["Acme,1", "Alice,1"],
+            ),
+        ] {
+            assert_eq!(located_in(query).await.unwrap(), expected, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_ids_of_different_tables_stay_apart() {
+        for (query, expected) in [
+            (
+                "MATCH (x)-[r:LOCATED_IN]->(c:City) RETURN count(DISTINCT x) AS n",
+                vec!["2"],
+            ),
+            (
+                "MATCH (x)-[r:LOCATED_IN]->(c:City) RETURN count(DISTINCT x.id) AS n",
+                vec!["1"],
+            ),
+            (
+                "MATCH (x)-[r:LOCATED_IN]->(c:City) RETURN count(DISTINCT r) AS n",
+                vec!["2"],
+            ),
+            (
+                "MATCH (x)-[r:LOCATED_IN]->(c:City) RETURN count(x) AS n, count(r) AS m",
+                vec!["2,2"],
+            ),
+            (
+                "MATCH (x)-[:LOCATED_IN]->(c:City) WITH x AS y, count(*) AS n \
+                 RETURN count(DISTINCT y) AS m, sum(n) AS total",
+                vec!["2,2"],
+            ),
+            (
+                "MATCH (x)-[:LOCATED_IN]->(c:City) RETURN x.id, x.name, count(*) AS n",
+                vec!["1,Acme,1", "1,Alice,1"],
+            ),
+        ] {
+            assert_eq!(located_in(query).await.unwrap(), expected, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dataset_and_planning_names_are_not_relationship_types() {
+        for kind in ["company_located_in", "LOCATED_IN_pair1"] {
+            let query = format!("MATCH (x:Company)-[:{kind}]->(c:City) RETURN x.name");
+            let error = located_in(&query).await.unwrap_err().to_string();
+            assert!(error.contains("doesn't exist"), "{error}");
+        }
+    }
 
     async fn relationship_type_frame(returns: &str) -> datafusion::dataframe::DataFrame {
         use arrow_array::{ArrayRef, Int64Array};

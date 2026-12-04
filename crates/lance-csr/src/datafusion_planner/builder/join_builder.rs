@@ -128,6 +128,7 @@ impl DataFusionPlanner {
         let saved = ctx.relationship_instance_idx.clone();
         let hop = self.expand_plan(
             ctx,
+            input,
             left.clone(),
             source_variable,
             target_variable,

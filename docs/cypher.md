@@ -166,6 +166,8 @@ RETURN length(p), nodes(p)
   endpoint labels. With CSR and node indexes on every participating type and label, variable-length alternation
   stays in one iterative operator. Standalone bounded undirected alternation (`[:KNOWS|WORKS_WITH*1..3]-`) can
   change direction at each hop (including in `OPTIONAL MATCH`) when endpoints have known labels and integer keys.
+- **A type with [several node table pairs](graph-schema.md#several-pairs)** runs like an alternation over its pairs,
+  and `type(r)` returns the one type name.
 - **Untyped relationships** (`(a)-[]-(b)` or `path = (a)-[]-(b)`) range over all configured relationship types
   without mixing identities across node tables. Undirected matches include both orientations, self-loops appear
   once, and parallel edges stay distinct. Whole-node and path returns include the union of participating fields
@@ -255,6 +257,9 @@ print(paths.to_pylist())
     - Prefer Cypher property and endpoint functions (`startNode`, `endNode`, `keys`, `labels`) rather than
       relying on internal struct fields. Relationship identities distinguish occurrences within a single query
       only; they are not persistent IDs across queries or snapshots.
+      For a type with several endpoint pairs, each dataset numbers its own rows. To distinguish
+      occurrences in returned path records, use the relationship's type and row ID together with
+      its start and end node labels, in the registered direction.
     - Rich paths require the same integer key types as the CSR (signed integers and `uint8`/`uint16`/`uint32`)
       and unique non-null node IDs per participating label (duplicates raise an error). Mixed labels may share
       compatible properties; conflicting Arrow types fail explicitly. Expanding a graph pattern from a

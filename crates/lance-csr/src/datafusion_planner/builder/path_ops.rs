@@ -297,7 +297,7 @@ impl DataFusionPlanner {
                         node_labels.push(label.clone());
                     }
                 }
-                edge_labels.push(mapping.relationship_type.clone());
+                edge_labels.push(kind.clone());
             }
         }
         // A boundary label no type connects is still a node: it matches zero hops and no edge.
@@ -383,6 +383,7 @@ impl DataFusionPlanner {
             };
             edges.push(EdgeSource {
                 label: mapping.relationship_type.clone(),
+                table: table.to_lowercase(),
                 source_label: endpoint(&mapping.source_label)?,
                 target_label: endpoint(&mapping.target_label)?,
                 source_id: mapping.source_id_field.clone(),
