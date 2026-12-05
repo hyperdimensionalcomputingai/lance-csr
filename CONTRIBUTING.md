@@ -163,7 +163,7 @@ under a minute. From the folder that holds your checkouts, with a fresh results 
 ```bash
 shapes() {  # usage: shapes <main|branch> <command> [options]
   local wheel=$(ls "$BENCH/wheels/$1"/lance_csr-*.whl)
-  uv run --no-project --with pylance==14.0.3 --with numpy==2.5.4 --with "$wheel" \
+  uv run --no-project --with pylance==15.0.0 --with numpy==2.5.4 --with "$wheel" \
     python lance-csr/python/benchmarks/shapes.py "${@:2}"
 }
 shapes main generate --out "$BENCH/shapes/small" --size small

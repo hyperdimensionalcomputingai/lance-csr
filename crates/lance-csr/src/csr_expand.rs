@@ -40,10 +40,11 @@ use arrow::buffer::ScalarBuffer;
 use arrow::compute::{cast, filter as filter_array, take};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
+use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::Column;
 use datafusion::common::{DFSchema, DFSchemaRef};
-use datafusion::execution::context::{QueryPlanner, SessionState};
+use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{
@@ -1712,7 +1713,7 @@ impl EdgeLookup {
     fn compile_filter(
         &self,
         filter: &Expr,
-        state: &SessionState,
+        state: &dyn Session,
     ) -> datafusion::common::Result<CompiledFilter> {
         CompiledFilter::new(filter, &self.raw_columns(), &self.rows.schema, state)
     }
@@ -1760,7 +1761,7 @@ impl CompiledFilter {
         filter: &Expr,
         raw: &HashMap<String, String>,
         table: &Schema,
-        state: &SessionState,
+        state: &dyn Session,
     ) -> datafusion::common::Result<Self> {
         let filter = filter
             .clone()
@@ -1830,7 +1831,7 @@ impl TargetLookup {
     fn compile_filter(
         &self,
         filter: &Expr,
-        state: &SessionState,
+        state: &dyn Session,
     ) -> datafusion::common::Result<CompiledFilter> {
         CompiledFilter::new(filter, &self.raw_columns(), &self.rows.schema, state)
     }
@@ -3186,6 +3187,17 @@ impl DisplayAs for CsrExpandExec {
 }
 
 impl ExecutionPlan for CsrExpandExec {
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::common::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
     fn name(&self) -> &str {
         "CsrExpandExec"
     }
@@ -3196,12 +3208,20 @@ impl ExecutionPlan for CsrExpandExec {
 
     /// Estimated output rows: input rows times the mean degree. Column statistics
     /// are unknown. Feeds DataFusion's join sizing above the expansion.
-    fn partition_statistics(
+    fn child_stats_requests(
         &self,
         partition: Option<usize>,
+    ) -> Vec<datafusion::physical_plan::ChildStats> {
+        vec![datafusion::physical_plan::ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<datafusion::common::Statistics>],
+        _args: &datafusion::physical_plan::StatisticsArgs,
     ) -> datafusion::common::Result<Arc<datafusion::common::Statistics>> {
         use datafusion::common::stats::Precision;
-        let input = self.input.partition_statistics(partition)?;
+        let input = &input_stats[0];
         let mut stats = datafusion::common::Statistics::new_unknown(&self.schema);
         if self.traversal.is_some() {
             return Ok(Arc::new(stats));
@@ -3561,7 +3581,8 @@ impl ExtensionPlanner for CsrExtensionPlanner {
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
         physical_inputs: &[Arc<dyn ExecutionPlan>],
-        session_state: &SessionState,
+        session_state: &dyn Session,
+        _planning_ctx: &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext,
     ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(node) = node
             .as_any()
@@ -3631,7 +3652,7 @@ impl QueryPlanner for CsrQueryPlanner {
     async fn create_physical_plan(
         &self,
         logical_plan: &LogicalPlan,
-        session_state: &SessionState,
+        session_state: &dyn Session,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(CsrExtensionPlanner)])
             .create_physical_plan(logical_plan, session_state)

@@ -17,9 +17,9 @@ use arrow::array::{
 };
 use arrow::compute::take;
 use arrow_schema::{Field, Schema, SchemaRef};
+use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Result};
-use datafusion::execution::session_state::SessionState;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{col, Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -518,7 +518,7 @@ struct PathMatchExec {
 pub(crate) fn plan_path_match(
     node: &PathMatchNode,
     inputs: &[Arc<dyn ExecutionPlan>],
-    state: &SessionState,
+    state: &dyn Session,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plans = vec![inputs[0].clone()];
     plans.extend(
@@ -664,6 +664,17 @@ impl DisplayAs for PathMatchExec {
     }
 }
 impl ExecutionPlan for PathMatchExec {
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::common::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
     fn name(&self) -> &str {
         "PathMatchExec"
     }

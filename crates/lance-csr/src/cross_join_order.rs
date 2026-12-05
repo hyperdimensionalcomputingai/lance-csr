@@ -40,7 +40,11 @@ impl PhysicalOptimizerRule for CrossJoinBuildRows {
             };
             let rows = |side: &Arc<dyn ExecutionPlan>| {
                 Ok::<_, datafusion::error::DataFusionError>(
-                    side.partition_statistics(None)?
+                    datafusion::physical_plan::StatisticsContext::new()
+                        .compute(
+                            side.as_ref(),
+                            &datafusion::physical_plan::StatisticsArgs::new(),
+                        )?
                         .num_rows
                         .get_value()
                         .copied(),

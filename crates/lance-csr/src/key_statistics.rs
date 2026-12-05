@@ -34,7 +34,9 @@ use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
 };
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs,
+};
 
 /// A table that reports `distinct` (column name -> distinct non-null values) as
 /// column statistics, on top of whatever the inner table reports.
@@ -187,6 +189,17 @@ impl DisplayAs for KeyStatisticsExec {
 }
 
 impl ExecutionPlan for KeyStatisticsExec {
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::common::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
     fn name(&self) -> &str {
         "KeyStatisticsExec"
     }
@@ -233,8 +246,16 @@ impl ExecutionPlan for KeyStatisticsExec {
         ))
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        let mut stats = Statistics::clone(self.input.partition_statistics(partition)?.as_ref());
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut stats = Statistics::clone(input_stats[0].as_ref());
         if self.rows_divisor > 1 {
             if let Some(&n) = stats.num_rows.get_value() {
                 stats.num_rows = Precision::Inexact(n.div_ceil(self.rows_divisor));
@@ -309,7 +330,9 @@ mod tests {
         let table = KeyStatisticsProvider::new(inner, HashMap::from([("dst".to_string(), 2)]));
         let ctx = SessionContext::new();
         let plan = table.scan(&ctx.state(), None, &[], None).await.unwrap();
-        let stats = plan.partition_statistics(None).unwrap();
+        let stats = datafusion::physical_plan::StatisticsContext::new()
+            .compute(plan.as_ref(), &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(
             stats.column_statistics[1].distinct_count,
             Precision::Inexact(2)
@@ -331,7 +354,9 @@ mod tests {
             .scan(&ctx.state(), None, &filters, None)
             .await
             .unwrap();
-        let stats = plan.partition_statistics(None).unwrap();
+        let stats = datafusion::physical_plan::StatisticsContext::new()
+            .compute(plan.as_ref(), &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(stats.num_rows, Precision::Inexact(2));
     }
 }
