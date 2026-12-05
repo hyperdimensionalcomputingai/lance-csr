@@ -59,6 +59,20 @@ describe("CypherEngine", async () => {
     assert.equal(stats[0]!.avg_age, 33.25);
   });
 
+  test("whole entities carry provenance metadata", async () => {
+    const table = await engine.execute("MATCH (p:Person)-[r:FRIEND_OF]->() RETURN p AS who, r");
+    const metadata = (name: string) =>
+      Object.fromEntries(table.schema.fields.find((f) => f.name === name)!.metadata);
+    assert.deepEqual(metadata("who.person_id"), {
+      "lance_csr.entity": "node",
+      "lance_csr.variable": "who",
+      "lance_csr.label": "Person",
+      "lance_csr.property": "person_id",
+      "lance_csr.key": "true",
+    });
+    assert.equal(metadata("r__person2_id")["lance_csr.target"], "true");
+  });
+
   test("matches CypherQuery", async () => {
     const text = "MATCH (p:Person) WHERE p.age > 30 RETURN p.name, p.age ORDER BY p.age";
     const viaQuery = await new CypherQuery(text).withConfig(config).execute(datasets);
