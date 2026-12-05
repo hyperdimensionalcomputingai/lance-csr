@@ -71,6 +71,11 @@ def ends(*rows):
             "MATCH (a:Person)-[r:KNOWS]->(b:Person) MATCH (c)-[r]->(d)" + ENDS,
             ends((AB, AB), (BC, BC)),
         ),
+        # Sharing only the relationship is enough for OPTIONAL MATCH (#272).
+        (
+            "MATCH (a:Person)-[r:KNOWS]->(b:Person) OPTIONAL MATCH (c)-[r]->(d)" + ENDS,
+            ends((AB, AB), (BC, BC)),
+        ),
         (SAME + "(b)-[r]->(a) RETURN a.name AS a", []),
         (SAME + "(c)-[r {w: 10}]->(d) RETURN a.name AS a", [{"a": "A"}]),
         (SAME + "(c)-[r]->(d) RETURN r.w AS w ORDER BY w", [{"w": 10}, {"w": 20}]),

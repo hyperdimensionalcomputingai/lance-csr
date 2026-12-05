@@ -2031,9 +2031,9 @@ impl<'a> LogicalPlanner<'a> {
         })
     }
 
-    /// OPTIONAL MATCH: the pattern is planned on top of the distinct values of the node
-    /// variables it shares with `base` (so expansion starts there, CSR included), filtered
-    /// by its own WHERE, then left-joined back to `base` on those variables' ids.
+    /// OPTIONAL MATCH: the pattern is planned on top of the distinct values of the node and
+    /// relationship variables it shares with `base` (so expansion starts there, CSR
+    /// included), filtered by its own WHERE, then left-joined back to `base` on them.
     // shortcut: `base` is planned and run twice (left side and seed), since DataFusion
     // plans are trees; fine for the small inputs OPTIONAL MATCH usually sees.
     fn plan_optional_match(
@@ -2069,8 +2069,27 @@ impl<'a> LogicalPlanner<'a> {
             })?;
             keys.push(qualify_column(var, &mapping.id_field));
         }
-        // The seed also carries the earlier scalars its WHERE reads (`friend IN friends`).
+        // A relationship bound earlier is the same edge here: the seed carries it, and its
+        // key is a bare name the join widens to all its columns, as an edge has no id.
         let mut carried = shared.clone();
+        for rel in clause
+            .patterns
+            .iter()
+            .filter_map(|p| match p {
+                GraphPattern::Path(path) => Some(path),
+                GraphPattern::Node(_) => None,
+            })
+            .flat_map(|path| &path.segments)
+            .filter_map(|s| s.relationship.variable.as_ref())
+        {
+            let bound = !crate::datafusion_planner::analysis::bound_relationship_types(&base, rel)
+                .is_empty();
+            if bound && !carried.contains(rel) {
+                carried.push(rel.clone());
+                keys.push(rel.to_lowercase());
+            }
+        }
+        // The seed also carries the earlier scalars its WHERE reads (`friend IN friends`).
         if let Some(w) = &clause.where_clause {
             let mut names = std::collections::HashSet::new();
             crate::pattern_order::boolean_variables(&w.expression, &mut names);

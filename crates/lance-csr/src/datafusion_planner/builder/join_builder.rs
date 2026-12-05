@@ -29,6 +29,21 @@ impl DataFusionPlanner {
             return Ok(plan);
         }
         let right = self.build_operator(ctx, optional)?;
+        // A relationship's key is its bare name (see `plan_optional_match`): join on all its
+        // columns, which the optional side carries unchanged from its seed.
+        let keys: Vec<String> = keys
+            .iter()
+            .flat_map(|key| {
+                let variable = crate::ast::ValueExpression::Variable(key.clone());
+                match Self::entity_columns(left.schema(), &variable, None) {
+                    Some(columns) => columns
+                        .iter()
+                        .map(|c| c.schema_name().to_string())
+                        .collect(),
+                    None => vec![key.clone()],
+                }
+            })
+            .collect();
         let renamed = |name: &str| format!("__optional__{name}");
         let left_names: std::collections::HashSet<String> = left
             .schema()

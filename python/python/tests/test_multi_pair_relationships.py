@@ -180,6 +180,22 @@ def test_reused_relationship_variable_keeps_its_pair(use_csr, pairs, own_columns
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
+def test_optional_match_reuses_the_bound_citation(use_csr):
+    # #272: each citation pairs with its own source, not with both.
+    engine = CypherEngine(citation_config(PAIRS), TABLES, use_csr=use_csr)
+    first = "MATCH (s)-[c:CITED_IN]->(d:Document) OPTIONAL MATCH (x)-[c]->(d) "
+    ret = "RETURN s.name AS s, x.name AS x ORDER BY s"
+    pairs = [("Conflicting claims", "Conflicting claims"), ("Holder", "Holder")]
+    for where, expected in (
+        ("", pairs),
+        # A citation that fails the optional WHERE keeps its row, with a null.
+        ("WHERE c.page = 8 ", [("Conflicting claims", None), ("Holder", "Holder")]),
+    ):
+        rows = engine.execute(first + where + ret).to_pylist()
+        assert [(r["s"], r["x"]) for r in rows] == expected, where
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
 def test_reused_alternation_variable_keeps_its_type(use_csr):
     builder = GraphConfig.builder()
     for label in ("Entity", "Conflict", "Document"):

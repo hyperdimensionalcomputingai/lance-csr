@@ -42,7 +42,7 @@ engine = CypherEngine(config, datasets, use_csr=True)
 | Clause | Notes |
 | --- | --- |
 | `MATCH` | Comma-separated patterns are supported. |
-| `OPTIONAL MATCH` | Must share a variable with an earlier clause; cannot be the first clause. |
+| `OPTIONAL MATCH` | Must share a node or relationship variable with an earlier clause; cannot be the first clause. |
 | `WHERE` | Follows `MATCH`, `OPTIONAL MATCH` (filters inside the optional part) or `WITH`. |
 | `WITH [DISTINCT]` | Supports `ORDER BY`, `LIMIT` and `WHERE`; chain as many as needed. `WITH SKIP` is unsupported. |
 | `UNWIND list AS x` | Expands a list into one row per element. |
@@ -200,8 +200,9 @@ RETURN length(p), nodes(p)
   comma-separated paths in the same `MATCH` do not share history. A path such as
   `(a)-[r]->(b)<-[:T*1..2]-(c)` also keeps track of the edge bound to `r` when returning `type(r)` or `labels(r)`.
 - **Reusing a relationship variable:** writing a bound variable again (such as `(a)-[r:KNOWS]->(b), (c)-[r]->(d)`,
-  in a later `MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type may be omitted; a
-  conflicting type matches nothing. Undirected reuse can match either orientation allowed by the labels.
+  in a later `MATCH` or `OPTIONAL MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type
+  may be omitted; a conflicting type matches nothing. In an `OPTIONAL MATCH`, a row whose edge does not match
+  keeps nulls for the new variables. Undirected reuse can match either orientation allowed by the labels.
   When the two node tables differ, directed reuse follows the relationship's
   registered direction. Within a single node table, a directed reuse after an undirected first match follows
   the traversed direction. Reusing a relationship variable inside a
