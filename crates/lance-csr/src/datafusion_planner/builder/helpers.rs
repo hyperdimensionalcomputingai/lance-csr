@@ -37,7 +37,8 @@ impl DataFusionPlanner {
             LogicalOperator::Project { input, .. } => {
                 Self::collect_variables(input, vars);
             }
-            LogicalOperator::Distinct { input } => {
+            LogicalOperator::Distinct { input }
+            | LogicalOperator::OptionalEdgeSeed { input, .. } => {
                 Self::collect_variables(input, vars);
             }
             LogicalOperator::Sort { input, .. } => {
@@ -165,7 +166,10 @@ impl DataFusionPlanner {
             | LogicalOperator::Sort { input, .. }
             | LogicalOperator::Limit { input, .. }
             | LogicalOperator::Offset { input, .. }
-            | LogicalOperator::Distinct { input } => Self::collect_labels(input, labels),
+            | LogicalOperator::Distinct { input }
+            | LogicalOperator::OptionalEdgeSeed { input, .. } => {
+                Self::collect_labels(input, labels)
+            }
             LogicalOperator::Join { left, right, .. }
             | LogicalOperator::QueryUnion { left, right, .. } => {
                 Self::collect_labels(left, labels);

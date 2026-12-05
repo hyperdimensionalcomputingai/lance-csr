@@ -69,15 +69,27 @@ pub struct UnionBranch {
 }
 
 impl CypherQuery {
+    /// Reading clauses in execution order, with the WITH that introduces each scope.
+    pub(crate) fn reading_stages(
+        &self,
+    ) -> impl Iterator<Item = (Option<&WithClause>, &[ReadingClause])> {
+        [
+            (None, self.reading_clauses.as_slice()),
+            (
+                self.with_clause.as_ref(),
+                self.post_with_reading_clauses.as_slice(),
+            ),
+        ]
+        .into_iter()
+        .chain(
+            self.further_with_stages
+                .iter()
+                .map(|s| (Some(&s.with_clause), s.reading_clauses.as_slice())),
+        )
+    }
+
     pub(crate) fn all_reading_clauses(&self) -> impl Iterator<Item = &ReadingClause> {
-        self.reading_clauses
-            .iter()
-            .chain(&self.post_with_reading_clauses)
-            .chain(
-                self.further_with_stages
-                    .iter()
-                    .flat_map(|stage| &stage.reading_clauses),
-            )
+        self.reading_stages().flat_map(|(_, clauses)| clauses)
     }
 
     /// Visit query scopes, including UNION branches.

@@ -179,6 +179,17 @@ produce a relationship record read its identity label directly. A query that onl
 properties keeps its existing projection. When an aggregate groups by `type(r)` or `labels(r)`,
 it uses the type carried by the row and names the output column from the Cypher expression.
 
+When an optional hop reuses an earlier relationship, its seed carries the bound endpoints
+and, for multiple edge tables, the table that supplied the edge. Inline filters and simple
+property comparisons also carry the properties they read. More complex expressions can
+carry the whole edge. The left join compares the same columns as the distinct seed, so
+parallel edges retain their multiplicity and an unread citation quote can stay out of the join.
+For a named path the inventory already gives each relationship an occurrence ID. When nodes
+are shared, the optional branch walks from them. With only a shared relationship it walks
+the candidate edge tables once, even for a single input row. Both forms join back on the
+occurrence, relationship type and endpoint labels, so row zero in two citation tables can
+identify two different edges.
+
 An optional hop such as `OPTIONAL MATCH (a)-[r:KNOWS]->(b) WHERE type(r) = $k` uses an ordinary left
 join. The single outer CSR expansion evaluates its filter before the branch projects the relationship type.
 The join filters the optional matches after that projection and keeps a null-extended row for each

@@ -13,7 +13,7 @@ use crate::error::{GraphError, Result};
 use crate::{ast::*, GraphConfig};
 use serde::{Deserialize, Serialize};
 use snafu::Location;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A logical plan operator - describes what operation to perform
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +129,13 @@ pub enum LogicalOperator {
     /// Apply DISTINCT
     Distinct { input: Box<LogicalOperator> },
 
+    /// Distinct outer bindings for an optional pattern. For each listed edge, only
+    /// the listed properties and its internal table/type columns affect the matches.
+    OptionalEdgeSeed {
+        input: Box<LogicalOperator>,
+        fields: BTreeMap<String, BTreeSet<String>>,
+    },
+
     /// Apply ORDER BY
     Sort {
         input: Box<LogicalOperator>,
@@ -181,7 +188,8 @@ pub enum LogicalOperator {
     },
 
     /// OPTIONAL MATCH: LEFT JOIN of `input` with `optional` (which is planned on top of
-    /// `input`'s distinct shared variables) on the shared variables' id columns `keys`.
+    /// `input`'s distinct shared variables). Keys name node id columns, scalar columns,
+    /// or whole relationship bindings whose columns are resolved against the input schema.
     OptionalMatch {
         input: Box<LogicalOperator>,
         optional: Box<LogicalOperator>,
@@ -651,26 +659,61 @@ impl<'a> LogicalPlanner<'a> {
         let mut named_trail = false;
         let mut untyped_trail = false;
         query.for_each_query(&mut |scope| {
-            for clause in scope.all_reading_clauses() {
-                if let ReadingClause::Match(m) = clause {
-                    for pattern in &m.patterns {
-                        if let GraphPattern::Path(path) = pattern {
-                            // The shared walk cannot bind a relationship variable.
-                            // Choose the inventory before splitting the path by type.
-                            if path.needs_trail_across_segments()
-                                && path
-                                    .segments
-                                    .iter()
-                                    .any(|s| s.relationship.variable.is_some())
-                            {
-                                named_trail = true;
-                                untyped_trail |= path
-                                    .segments
-                                    .iter()
-                                    .any(|s| s.relationship.types.is_empty());
+            // A WITH can rename a typed edge before an optional hop reuses it. Such a
+            // hop does not require wildcard path records, just as if it kept its name.
+            let mut typed_in_scope = HashSet::new();
+            for (with, clauses) in scope.reading_stages() {
+                if let Some(with) = with {
+                    typed_in_scope = with
+                        .items
+                        .iter()
+                        .filter_map(|item| {
+                            let ValueExpression::Variable(var) = &item.expression else {
+                                return None;
+                            };
+                            typed_in_scope
+                                .contains(var.as_str())
+                                .then(|| item.alias.as_ref().unwrap_or(var).as_str())
+                        })
+                        .collect();
+                }
+                for clause in clauses {
+                    if let ReadingClause::Match(m) = clause {
+                        for pattern in &m.patterns {
+                            if let GraphPattern::Path(path) = pattern {
+                                // The shared walk cannot bind a relationship variable.
+                                // Choose the inventory before splitting the path by type.
+                                if path.needs_trail_across_segments()
+                                    && path
+                                        .segments
+                                        .iter()
+                                        .any(|s| s.relationship.variable.is_some())
+                                {
+                                    named_trail = true;
+                                    untyped_trail |= path
+                                        .segments
+                                        .iter()
+                                        .any(|s| s.relationship.types.is_empty());
+                                }
+                                for segment in &path.segments {
+                                    let rel = &segment.relationship;
+                                    if let Some(var) = rel
+                                        .variable
+                                        .as_ref()
+                                        .filter(|_| scope.with_clause.is_some())
+                                    {
+                                        if rel.length.is_none() && !rel.types.is_empty() {
+                                            typed_in_scope.insert(var.as_str());
+                                        } else if m.optional
+                                            && rel.length.is_none()
+                                            && typed_in_scope.contains(var.as_str())
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    relationships.push(rel.clone());
+                                }
                             }
-                            relationships
-                                .extend(path.segments.iter().map(|s| s.relationship.clone()));
                         }
                     }
                 }
@@ -823,7 +866,7 @@ impl<'a> LogicalPlanner<'a> {
     ) -> Result<LogicalOperator> {
         match clause {
             ReadingClause::Match(match_clause) if match_clause.optional => {
-                self.plan_optional_match(base, match_clause, None)
+                self.plan_optional_match(base, match_clause, None, None)
             }
             ReadingClause::Match(match_clause) => {
                 let plan = self.plan_match_clause_with_base(base, match_clause, filter)?;
@@ -1475,7 +1518,7 @@ impl<'a> LogicalPlanner<'a> {
                 // The pattern's own new variables are local to the subquery.
                 let before = self.variables.clone();
                 let seed = self.seed_source.clone();
-                let planned = self.plan_optional_match(Some(input), &inner, seed);
+                let planned = self.plan_optional_match(Some(input), &inner, seed, None);
                 self.variables = before;
                 let LogicalOperator::OptionalMatch {
                     input,
@@ -1795,7 +1838,7 @@ impl<'a> LogicalPlanner<'a> {
                 let before = self.variables.clone();
                 let planned = (|| -> Result<(LogicalOperator, ValueExpression)> {
                     let seed = self.seed_source.clone();
-                    let planned = self.plan_optional_match(Some(input), &inner, seed)?;
+                    let planned = self.plan_optional_match(Some(input), &inner, seed, Some(map))?;
                     let mut value = (**map).clone();
                     let LogicalOperator::OptionalMatch {
                         input,
@@ -2031,9 +2074,9 @@ impl<'a> LogicalPlanner<'a> {
         })
     }
 
-    /// OPTIONAL MATCH: the pattern is planned on top of the distinct values of the node
-    /// variables it shares with `base` (so expansion starts there, CSR included), filtered
-    /// by its own WHERE, then left-joined back to `base` on those variables' ids.
+    /// Plan the optional pattern from its distinct outer bindings, apply its WHERE, then
+    /// left-join the matches back to the input. Nodes correlate by id. A reused edge
+    /// carries its bound columns so the hop can read its endpoints without scanning it again.
     // shortcut: `base` is planned and run twice (left side and seed), since DataFusion
     // plans are trees; fine for the small inputs OPTIONAL MATCH usually sees.
     fn plan_optional_match(
@@ -2041,6 +2084,7 @@ impl<'a> LogicalPlanner<'a> {
         base: Option<LogicalOperator>,
         clause: &MatchClause,
         seed_source: Option<LogicalOperator>,
+        mapped_value: Option<&ValueExpression>,
     ) -> Result<LogicalOperator> {
         let unsupported = |what: &str| GraphError::UnsupportedFeature {
             feature: format!("OPTIONAL MATCH {what}"),
@@ -2069,8 +2113,44 @@ impl<'a> LogicalPlanner<'a> {
             })?;
             keys.push(qualify_column(var, &mapping.id_field));
         }
-        // The seed also carries the earlier scalars its WHERE reads (`friend IN friends`).
         let mut carried = shared.clone();
+        let mut edge_fields = BTreeMap::new();
+        let mut patterns = clause.patterns.clone();
+        let mut has_bound_edge = false;
+        for pattern in &mut patterns {
+            let GraphPattern::Path(path) = pattern else {
+                continue;
+            };
+            for segment in &mut path.segments {
+                let rel = &mut segment.relationship;
+                let Some(var) = &rel.variable else { continue };
+                let kinds =
+                    crate::datafusion_planner::analysis::bound_relationship_types(&base, var);
+                if !kinds.is_empty() {
+                    // Different branches can bind different types to a wildcard.
+                    if rel.types.is_empty() {
+                        rel.types.clone_from(&kinds);
+                    }
+                    if carried.iter().chain(&keys).any(|v| v.eq_ignore_case(var)) {
+                        continue;
+                    }
+                    keys.push(var.to_lowercase());
+                    has_bound_edge = true;
+                    // The path inventory emits its own relationship record. Correlate
+                    // it after the walk, so a shared document is visited once per seed.
+                    if self.rich_paths || self.wildcard_relationships {
+                        continue;
+                    }
+                    carried.push(var.clone());
+                    if let Some(fields) =
+                        self.optional_edge_fields(var, &kinds, clause, mapped_value)
+                    {
+                        edge_fields.insert(qualify_column(var, ""), fields);
+                    }
+                }
+            }
+        }
+        // The seed also carries the earlier scalars its WHERE reads (`friend IN friends`).
         if let Some(w) = &clause.where_clause {
             let mut names = std::collections::HashSet::new();
             crate::pattern_order::boolean_variables(&w.expression, &mut names);
@@ -2105,23 +2185,52 @@ impl<'a> LogicalPlanner<'a> {
             }
             carried.extend(scalars);
         }
-        if carried.is_empty() {
+        if carried.is_empty() && keys.is_empty() {
             return Err(unsupported("without a variable bound by an earlier clause"));
         }
-        let seed = LogicalOperator::Distinct {
-            input: Box::new(LogicalOperator::Project {
-                input: Box::new(seed_source.unwrap_or_else(|| base.clone())),
-                projections: carried
-                    .iter()
-                    .map(|var| ProjectionItem {
-                        expression: ValueExpression::Variable(var.clone()),
-                        alias: None,
-                    })
-                    .collect(),
-            }),
+        let mut projections: Vec<_> = carried
+            .iter()
+            .map(|var| ProjectionItem {
+                expression: ValueExpression::Variable(var.clone()),
+                alias: None,
+            })
+            .collect();
+        if has_bound_edge && self.wildcard_relationships {
+            // A wildcard inventory can carry a node as a single Arrow record.
+            // Its walk also needs the configured id as a flat boundary column.
+            for (var, key) in shared.iter().zip(&keys) {
+                let property = &self
+                    .config
+                    .get_node_mapping(&self.variables[var])
+                    .expect("shared node mapping checked above")
+                    .id_field;
+                projections.push(ProjectionItem {
+                    expression: ValueExpression::Property(PropertyRef {
+                        variable: var.clone(),
+                        property: property.clone(),
+                    }),
+                    alias: Some(key.clone()),
+                });
+            }
+        }
+        let projected = Box::new(LogicalOperator::Project {
+            input: Box::new(seed_source.unwrap_or_else(|| base.clone())),
+            projections,
+        });
+        let seed = if carried.is_empty() {
+            // shortcut: a path-record reuse with no shared node walks every edge
+            // of the candidate type before the occurrence join.
+            LogicalOperator::SingleRow
+        } else if !has_bound_edge {
+            LogicalOperator::Distinct { input: projected }
+        } else {
+            LogicalOperator::OptionalEdgeSeed {
+                input: projected,
+                fields: edge_fields,
+            }
         };
         let inner = MatchClause {
-            patterns: clause.patterns.clone(),
+            patterns,
             optional: false,
             where_clause: None,
         };
@@ -2134,6 +2243,76 @@ impl<'a> LogicalPlanner<'a> {
             optional: Box::new(optional),
             keys,
         })
+    }
+
+    /// The fixed edge columns that determine this optional match. For more complex
+    /// expressions keep the whole binding, as for WITH. Unread quotes or vectors
+    /// should not become grouping and join keys for an endpoint lookup.
+    fn optional_edge_fields(
+        &self,
+        var: &str,
+        kinds: &[String],
+        clause: &MatchClause,
+        mapped: Option<&ValueExpression>,
+    ) -> Option<BTreeSet<String>> {
+        let mut fields = BTreeSet::new();
+        for kind in kinds {
+            let mapping = self.config.get_relationship_mapping(kind)?;
+            fields.insert(mapping.source_id_field.to_lowercase());
+            fields.insert(mapping.target_id_field.to_lowercase());
+            fields.extend(mapping.type_field.iter().map(|s| s.to_lowercase()));
+        }
+        for pattern in &clause.patterns {
+            if let GraphPattern::Path(path) = pattern {
+                if path.variable.is_some() || path.shortest.is_some() {
+                    return None;
+                }
+                for segment in &path.segments {
+                    let rel = &segment.relationship;
+                    if rel.length.is_some() {
+                        return None;
+                    }
+                    if rel.variable.as_ref().is_some_and(|v| v.eq_ignore_case(var)) {
+                        fields.extend(rel.properties.keys().map(|s| s.to_lowercase()));
+                    }
+                }
+            }
+        }
+        let mut read = |value: &ValueExpression| match value {
+            ValueExpression::Property(p) | ValueExpression::Literal(PropertyValue::Property(p)) => {
+                if p.variable.eq_ignore_case(var) {
+                    fields.insert(p.property.to_lowercase());
+                }
+                true
+            }
+            ValueExpression::Literal(PropertyValue::Variable(_)) => false,
+            ValueExpression::Literal(_) | ValueExpression::Parameter(_) => true,
+            _ => false,
+        };
+        fn read_predicate(
+            predicate: &BooleanExpression,
+            read: &mut impl FnMut(&ValueExpression) -> bool,
+        ) -> bool {
+            use BooleanExpression::*;
+            match predicate {
+                Comparison { left, right, .. } => read(left) && read(right),
+                And(a, b) | Or(a, b) => read_predicate(a, read) && read_predicate(b, read),
+                Not(inner) => read_predicate(inner, read),
+                IsNull(value) | IsNotNull(value) => read(value),
+                _ => false,
+            }
+        }
+        if clause
+            .where_clause
+            .as_ref()
+            .is_some_and(|w| !read_predicate(&w.expression, &mut read))
+        {
+            return None;
+        }
+        if mapped.is_some_and(|value| !read(value)) {
+            return None;
+        }
+        Some(fields)
     }
 
     /// Plan each single-type, single-label branch like an ordinary MATCH and UNION ALL them.
@@ -2491,7 +2670,10 @@ impl<'a> LogicalPlanner<'a> {
                 self.extract_variable_from_plan(input)
             }
             LogicalOperator::Project { input, .. } => self.extract_variable_from_plan(input),
-            LogicalOperator::Distinct { input } => self.extract_variable_from_plan(input),
+            LogicalOperator::Distinct { input }
+            | LogicalOperator::OptionalEdgeSeed { input, .. } => {
+                self.extract_variable_from_plan(input)
+            }
             LogicalOperator::Sort { input, .. } => self.extract_variable_from_plan(input),
             LogicalOperator::Offset { input, .. } => self.extract_variable_from_plan(input),
             LogicalOperator::Limit { input, .. } => self.extract_variable_from_plan(input),
@@ -4037,6 +4219,7 @@ mod tests {
             LogicalOperator::Filter { input, .. }
             | LogicalOperator::Project { input, .. }
             | LogicalOperator::Distinct { input }
+            | LogicalOperator::OptionalEdgeSeed { input, .. }
             | LogicalOperator::Sort { input, .. }
             | LogicalOperator::Limit { input, .. }
             | LogicalOperator::Offset { input, .. } => expand_order(input, out),
@@ -4193,6 +4376,26 @@ mod tests {
         LogicalPlanner::new(&config)
             .plan(&parse_cypher_query(query).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn optional_relationship_key_follows_with_scope() {
+        for (original, projection, pattern, expected) in [
+            ("r", "r AS edge, b", "edge", vec!["b__host_id", "edge"]),
+            ("edge", "b", "edge:AUTH", vec!["b__host_id"]),
+        ] {
+            let plan = computer_plan(&format!(
+                "MATCH (a:Computer)-[{original}:AUTH]->(b) WITH {projection} \
+                 OPTIONAL MATCH (x)-[{pattern}]->(b) RETURN x.host_id"
+            ));
+            let LogicalOperator::Project { input, .. } = plan else {
+                panic!("expected projection")
+            };
+            let LogicalOperator::OptionalMatch { keys, .. } = *input else {
+                panic!("expected optional match")
+            };
+            assert_eq!(keys, expected);
+        }
     }
 
     /// The variable a plan's traversal starts from, and whether its scan is narrowed by

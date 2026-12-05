@@ -81,6 +81,53 @@ def test_reused_relationship_variable_is_the_same_edge(use_csr, query, expected)
     assert engine.execute(query).to_pylist() == expected
 
 
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_optional_shares_only_a_nullable_relationship(use_csr):
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS}, use_csr=use_csr)
+    query = (
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->(b) "
+        "WITH a.name AS name, r AS edge OPTIONAL MATCH (x)-[edge]->(y) "
+        "RETURN name, x.name AS found ORDER BY name"
+    )
+    assert engine.execute(query).to_pylist() == [
+        {"name": name, "found": name if name in ("A", "C") else None} for name in "ABCD"
+    ]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_optional_reuse_preserves_all_wildcard_types(use_csr):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .rel_table("KNOWS", "Person", "Person", "src", "dst")
+        .rel_table("FOLLOWS", "Person", "Person", "src", "dst")
+        .build()
+    )
+    engine = CypherEngine(
+        config,
+        {
+            "Person": PEOPLE,
+            "KNOWS": KNOWS,
+            "FOLLOWS": pa.table({"src": [4], "dst": [2]}),
+        },
+        use_csr=use_csr,
+    )
+    for prefix in ("MATCH ", "MATCH p = "):
+        query = (
+            prefix + "(s:Person)-[r]->(d:Person) OPTIONAL MATCH (x)-[r]->(d) "
+            "RETURN s.id AS s, x.id AS x ORDER BY s"
+        )
+        assert engine.execute(query).to_pylist() == [
+            {"s": i, "x": i} for i in (1, 3, 4)
+        ]
+    # r_ and r have overlapping physical column prefixes.
+    query = (
+        "MATCH (r_:Person)-[r:KNOWS]->(b) OPTIONAL MATCH (r_)-[r]->(b) "
+        "RETURN r_.id AS source ORDER BY source"
+    )
+    assert engine.execute(query).to_pylist() == [{"source": 1}, {"source": 3}]
+
+
 def test_reused_relationship_variable_rejects_variable_length():
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN})
     with pytest.raises(Exception, match="variable-length segment"):

@@ -199,6 +199,8 @@ class CypherEngine:
         [`execute_batches`][lance_csr.CypherEngine.execute_batches] for large outputs.
         Direct counts from `size()` of an unmapped list comprehension have a
         non-nullable Arrow field; see [Cypher functions](cypher.md#functions).
+        An `OPTIONAL MATCH` that reuses a bound relationship keeps the original
+        edge. If its predicate fails, newly introduced variables are null.
 
         Parameters
         ----------
