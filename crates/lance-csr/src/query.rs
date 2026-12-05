@@ -147,7 +147,7 @@ fn query_dataframe(
 
     let mut state = ctx.state();
     if has_distinct_count(&plan) {
-        // shortcut: DataFusion 54 treats filtered distinct estimates as exact; remove
+        // shortcut: DataFusion 54 and 55 treat filtered distinct estimates as exact; remove
         // when upstream COUNT DISTINCT statistics preserve empty-input semantics.
         let rules = state
             .physical_optimizers()
