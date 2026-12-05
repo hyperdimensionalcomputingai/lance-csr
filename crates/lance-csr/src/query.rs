@@ -13,6 +13,7 @@ use crate::config::GraphConfig;
 use crate::error::{GraphError, Result};
 use crate::logical_plan::LogicalPlanner;
 use crate::parser::parse_cypher_query;
+use crate::path_value::EntityColumns;
 use crate::spark_dialect::build_spark_dialect;
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -267,6 +268,7 @@ pub struct CypherQuery {
 struct CachedPlan {
     graph: crate::logical_plan::LogicalOperator,
     datafusion: datafusion::logical_expr::LogicalPlan,
+    entity_columns: EntityColumns,
     has_path_match: bool,
     catalog: Arc<dyn crate::GraphSourceCatalog>,
     parameter_types: HashMap<String, arrow_schema::DataType>,
@@ -401,9 +403,11 @@ impl CypherQuery {
             // Row counts alter plan shape.
             return Ok(false);
         }
-        let (graph, datafusion) = self.build_logical_plans(catalog.clone(), true)?;
+        let (graph, datafusion, entity_columns) =
+            self.build_logical_plans(catalog.clone(), true)?;
         self.cached_plan = Some(Arc::new(CachedPlan {
             graph,
+            entity_columns,
             has_path_match: crate::path_match::has_path_match(&datafusion)
                 .map_err(|e| GraphError::internal(format!("inspect cached query plan: {e}")))?,
             datafusion,
@@ -625,7 +629,7 @@ impl CypherQuery {
             .await?;
 
         // Generate Logical Plan
-        let (_, df_plan) = self.create_logical_plans(Arc::new(catalog))?;
+        let (_, df_plan, _) = self.create_logical_plans(Arc::new(catalog))?;
 
         // Optimize the plan using DataFusion's default optimizer rules
         // This helps simplify the plan (e.g., merging projections) to produce cleaner SQL
@@ -844,10 +848,17 @@ impl CypherQuery {
         catalog: std::sync::Arc<dyn crate::GraphSourceCatalog>,
         ctx: datafusion::execution::context::SessionContext,
     ) -> Result<arrow::record_batch::RecordBatch> {
-        let df = self
+        let (df, entity_columns) = self
             .dataframe_with_catalog_and_context(catalog, ctx)
             .await?;
-        collect_batch(df).await
+        let batch = collect_batch(df).await?;
+        if entity_columns.is_empty() {
+            return Ok(batch);
+        }
+        let schema = crate::path_value::tag_entity_columns(&batch.schema(), &entity_columns);
+        batch
+            .with_schema(schema)
+            .map_err(|e| GraphError::internal(format!("tag entity columns: {e}")))
     }
 
     /// Execute query with an explicit catalog and session context, returning a stream.
@@ -860,15 +871,30 @@ impl CypherQuery {
         catalog: std::sync::Arc<dyn crate::GraphSourceCatalog>,
         ctx: datafusion::execution::context::SessionContext,
     ) -> Result<datafusion::physical_plan::SendableRecordBatchStream> {
-        let df = self
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use futures::StreamExt;
+
+        let (df, entity_columns) = self
             .dataframe_with_catalog_and_context(catalog, ctx)
             .await?;
-        df.execute_stream()
+        let stream = df
+            .execute_stream()
             .await
             .map_err(|e| GraphError::ExecutionError {
                 message: format!("Failed to start query stream: {}", e),
                 location: snafu::Location::new(file!(), line!(), column!()),
-            })
+            })?;
+        if entity_columns.is_empty() {
+            return Ok(stream);
+        }
+        let schema = crate::path_value::tag_entity_columns(&stream.schema(), &entity_columns);
+        // Each batch is tagged on its own schema: UNION batches can differ in nullability.
+        let batches = stream.map(move |batch| {
+            let batch = batch?;
+            let schema = crate::path_value::tag_entity_columns(&batch.schema(), &entity_columns);
+            Ok(batch.with_schema(schema)?)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
     }
 
     /// Explain the plan with an explicit catalog and session context.
@@ -887,7 +913,7 @@ impl CypherQuery {
         catalog: std::sync::Arc<dyn crate::GraphSourceCatalog>,
         ctx: datafusion::execution::context::SessionContext,
     ) -> Result<String> {
-        let (logical_plan, df_logical_plan) = self.create_logical_plans(catalog)?;
+        let (logical_plan, df_logical_plan, _) = self.create_logical_plans(catalog)?;
         let ctx = deadline::context(ctx);
         let metrics = analyze_dataframe(query_dataframe(&ctx, df_logical_plan.clone())).await?;
         self.format_explain_output(
@@ -902,9 +928,10 @@ impl CypherQuery {
         &self,
         catalog: std::sync::Arc<dyn crate::GraphSourceCatalog>,
         ctx: datafusion::execution::context::SessionContext,
-    ) -> Result<datafusion::dataframe::DataFrame> {
-        let (_logical_plan, df_logical_plan) = self.create_logical_plans(catalog)?;
-        Ok(planned_dataframe(ctx, df_logical_plan))
+    ) -> Result<(datafusion::dataframe::DataFrame, EntityColumns)> {
+        let (_logical_plan, df_logical_plan, entity_columns) =
+            self.create_logical_plans(catalog)?;
+        Ok((planned_dataframe(ctx, df_logical_plan), entity_columns))
     }
 
     /// The unoptimized DataFusion plan (phases 1-3), for embedding in a larger plan.
@@ -1171,6 +1198,7 @@ impl CypherQuery {
     ) -> Result<(
         crate::logical_plan::LogicalOperator,
         datafusion::logical_expr::LogicalPlan,
+        EntityColumns,
     )> {
         if let Some(template) = &self.cached_plan {
             if let Some(parameters) = self.scalar_parameters() {
@@ -1196,7 +1224,11 @@ impl CypherQuery {
                         message: format!("Failed to bind query parameters: {error}"),
                         location: snafu::Location::new(file!(), line!(), column!()),
                     })?;
-                return Ok((template.graph.clone(), plan));
+                return Ok((
+                    template.graph.clone(),
+                    plan,
+                    template.entity_columns.clone(),
+                ));
             }
         }
         self.build_logical_plans(catalog, false)
@@ -1209,6 +1241,7 @@ impl CypherQuery {
     ) -> Result<(
         crate::logical_plan::LogicalOperator,
         datafusion::logical_expr::LogicalPlan,
+        EntityColumns,
     )> {
         use crate::datafusion_planner::{DataFusionPlanner, GraphPhysicalPlanner};
         use crate::semantic::SemanticAnalyzer;
@@ -1261,8 +1294,9 @@ impl CypherQuery {
                 .collect();
         }
         let df_logical_plan = df_planner.plan(&logical_plan)?;
+        let entity_columns = logical_planner.entity_columns(df_logical_plan.schema());
 
-        Ok((logical_plan, df_logical_plan))
+        Ok((logical_plan, df_logical_plan, entity_columns))
     }
 
     /// Helper to create all plans (graph logical, DataFusion logical, physical)
@@ -1276,7 +1310,7 @@ impl CypherQuery {
         std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     )> {
         // Phases 1-3: Create logical plans
-        let (logical_plan, df_logical_plan) = self.create_logical_plans(catalog)?;
+        let (logical_plan, df_logical_plan, _) = self.create_logical_plans(catalog)?;
 
         // Phase 4: DataFusion Physical Plan
         let ctx = deadline::context(ctx.clone());
@@ -1863,6 +1897,7 @@ mod tests {
             .dataframe_with_catalog_and_context(Arc::new(catalog), ctx)
             .await
             .unwrap()
+            .0
     }
 
     #[tokio::test]

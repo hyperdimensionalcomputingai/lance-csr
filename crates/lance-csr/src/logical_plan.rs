@@ -287,6 +287,25 @@ pub struct LogicalPlanner<'a> {
     combined_labels: HashMap<String, (Vec<String>, bool)>,
     /// Planning a clause already known to match nothing, for its columns only.
     unmatchable: bool,
+    /// The whole-entity columns of each RETURN planned, UNION branches included.
+    entity_returns: Vec<ReturnedEntities>,
+}
+
+/// The whole nodes and relationships one RETURN gives.
+#[derive(Default)]
+struct ReturnedEntities {
+    /// Node columns, by lowercase name, with their field metadata.
+    nodes: crate::path_value::EntityColumns,
+    relationships: Vec<ReturnedRelationship>,
+}
+
+struct ReturnedRelationship {
+    /// The lowercase column prefix, without `__`.
+    output: String,
+    /// The relationship type, when there is only one.
+    label: Option<String>,
+    /// Endpoint fields, each with its role (`source` or `target`).
+    endpoints: Vec<(String, &'static str)>,
 }
 
 impl<'a> LogicalPlanner<'a> {
@@ -307,6 +326,7 @@ impl<'a> LogicalPlanner<'a> {
             mixed_labels: HashSet::new(),
             combined_labels: HashMap::new(),
             unmatchable: false,
+            entity_returns: Vec::new(),
         }
     }
 
@@ -568,6 +588,60 @@ impl<'a> LogicalPlanner<'a> {
         }
     }
 
+    /// The columns of `schema`, the planned query's output, that hold part of a whole
+    /// node or relationship, with their field metadata. Under UNION a column keeps only
+    /// the metadata every branch gives it.
+    pub(crate) fn entity_columns(
+        &self,
+        schema: &datafusion::common::DFSchema,
+    ) -> crate::path_value::EntityColumns {
+        let mut returns = self.entity_returns.iter().map(|returned| {
+            let mut columns = returned.nodes.clone();
+            // A relationship returns every column of its dataset, not only configured ones.
+            // Longer prefixes go last, so `r_` (`r___src`) wins over `r` (`r__`) for its columns.
+            let mut relationships: Vec<_> = returned.relationships.iter().collect();
+            relationships.sort_by_key(|r| r.output.len());
+            for ReturnedRelationship {
+                output,
+                label,
+                endpoints,
+            } in relationships
+            {
+                let prefix = format!("{output}__");
+                for field in schema.fields() {
+                    let name = field.name().to_lowercase();
+                    let Some(property) = name.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    let role = endpoints
+                        .iter()
+                        .find(|(column, _)| column.eq_ignore_ascii_case(property))
+                        .map(|(_, role)| *role);
+                    let metadata = crate::path_value::entity_column_metadata(
+                        "relationship",
+                        output,
+                        label.as_deref(),
+                        property,
+                        role,
+                    );
+                    columns.insert(name.clone(), metadata);
+                }
+            }
+            columns
+        });
+        let mut columns = returns.next().unwrap_or_default();
+        for other in returns {
+            columns.retain(|name, metadata| {
+                let Some(other) = other.get(name) else {
+                    return false;
+                };
+                metadata.retain(|key, value| other.get(key) == Some(value));
+                true
+            });
+        }
+        columns
+    }
+
     /// Convert a Cypher AST to a logical plan
     pub fn plan(&mut self, query: &CypherQuery) -> Result<LogicalOperator> {
         let mut query = query.clone();
@@ -708,6 +782,7 @@ impl<'a> LogicalPlanner<'a> {
             planner.rich_paths = self.rich_paths;
             planner.wildcard_relationships = self.wildcard_relationships;
             let right = planner.plan_query(&branch.query)?;
+            self.entity_returns.append(&mut planner.entity_returns);
             plan = LogicalOperator::QueryUnion {
                 left: Box::new(plan),
                 right: Box::new(right),
@@ -2475,6 +2550,7 @@ impl<'a> LogicalPlanner<'a> {
         }
         self.seed_source = saved;
 
+        let mut entities = ReturnedEntities::default();
         for item in &items {
             let alias = &item.alias;
             match &item.expression {
@@ -2503,6 +2579,7 @@ impl<'a> LogicalPlanner<'a> {
                                 });
                             }
                             let members = self.member_labels(label);
+                            let output = alias.as_ref().map_or(var.clone(), |a| a.to_lowercase());
                             // Several labels only give columns, and share those they have
                             // in common.
                             let mut seen = HashSet::new();
@@ -2522,6 +2599,16 @@ impl<'a> LogicalPlanner<'a> {
                                     if members.len() > 1 && !seen.insert(prop.to_lowercase()) {
                                         continue;
                                     }
+                                    entities.nodes.insert(
+                                        format!("{output}.{prop}").to_lowercase(),
+                                        crate::path_value::entity_column_metadata(
+                                            "node",
+                                            &output,
+                                            (members.len() == 1).then_some(member.as_str()),
+                                            prop,
+                                            (prop == &mapping.id_field).then_some("key"),
+                                        ),
+                                    );
                                     projections.push(ProjectionItem {
                                         expression: ValueExpression::Property(PropertyRef {
                                             variable: var.clone(),
@@ -2535,6 +2622,23 @@ impl<'a> LogicalPlanner<'a> {
                             }
                         }
                         _ => {
+                            if let Some(types) = self.relationship_types.get(var) {
+                                let endpoints = types
+                                    .iter()
+                                    .flat_map(|t| self.config.relationship_mappings_for_type(t))
+                                    .flat_map(|mapping| {
+                                        [
+                                            (mapping.source_id_field.clone(), "source"),
+                                            (mapping.target_id_field.clone(), "target"),
+                                        ]
+                                    })
+                                    .collect();
+                                entities.relationships.push(ReturnedRelationship {
+                                    output: alias.as_ref().unwrap_or(var).to_lowercase(),
+                                    label: (types.len() == 1).then(|| types[0].clone()),
+                                    endpoints,
+                                });
+                            }
                             projections.push(ProjectionItem {
                                 expression: item.expression.clone(),
                                 alias: alias.clone(),
@@ -2552,6 +2656,8 @@ impl<'a> LogicalPlanner<'a> {
                 }
             }
         }
+
+        self.entity_returns.push(entities);
 
         // RETURN aliases shadow input entities in ORDER BY, after every item is bound.
         // Whole-node aliases expand to `alias.property`, so keep their entity binding.
@@ -2612,6 +2718,9 @@ impl<'a> LogicalPlanner<'a> {
                     }
                     if let Some(label) = self.path_labels.get(var).cloned() {
                         self.path_labels.insert(alias.clone(), label);
+                    }
+                    if let Some(types) = self.relationship_types.get(var).cloned() {
+                        self.relationship_types.insert(alias.clone(), types);
                     }
                     Some(alias.clone())
                 }
