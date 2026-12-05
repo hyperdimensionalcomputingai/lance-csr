@@ -408,6 +408,48 @@ async fn optional_match_where_pattern_reads_an_earlier_variable() {
     }
 }
 
+/// A relationship bound before an OPTIONAL MATCH is the same edge inside it (#272): each
+/// row pairs with its own edge's source, and a row whose edge fails the WHERE keeps a null.
+#[tokio::test]
+async fn optional_match_reuses_a_bound_relationship() {
+    let first = "MATCH (a:Person)-[r:KNOWS]->(b:Person) OPTIONAL MATCH (x)-[r]->(b)";
+    let ret = " RETURN a.name AS a, x.name AS x ORDER BY a";
+    let cases = [
+        (format!("{first}{ret}"), [Some("Alice"), Some("Carol")]),
+        (
+            format!("{first} WHERE x.id = 1{ret}"),
+            [Some("Alice"), None],
+        ),
+        (
+            format!("{first} WHERE r.src_id = 3{ret}"),
+            [None, Some("Carol")],
+        ),
+    ];
+    for use_csr in [false, true] {
+        // Two edges into Bob, from Alice and Carol.
+        let sources = HashMap::from([
+            ("Person".to_string(), EngineSource::Arrow(people())),
+            (
+                "KNOWS".to_string(),
+                EngineSource::Arrow(knows(&[(1, 2), (3, 2)])),
+            ),
+        ]);
+        let engine = CypherEngine::new(config(), sources, use_csr).await.unwrap();
+        for (query, expected) in &cases {
+            let result = engine.execute(query, HashMap::new()).await.unwrap();
+            let column = |name: &str| {
+                let c = result.column_by_name(name).unwrap();
+                let c = c.as_any().downcast_ref::<StringArray>().unwrap();
+                c.iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>()
+            };
+            assert_eq!(column("a"), [Some("Alice".into()), Some("Carol".into())]);
+            let expected: Vec<Option<String>> =
+                expected.iter().map(|v| v.map(str::to_string)).collect();
+            assert_eq!(column("x"), expected, "use_csr={use_csr}: {query}");
+        }
+    }
+}
+
 /// Pattern predicates walked on the CSR (`PathExists`) give the same rows as the
 /// relational marking the engine plans without a CSR.
 #[tokio::test]
