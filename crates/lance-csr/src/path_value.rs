@@ -52,6 +52,57 @@ pub(crate) fn is_internal_column(name: &str) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
+/// Field metadata of a node's or relationship's flat result columns, by lowercase column
+/// name (see [`entity_column_metadata`]).
+pub(crate) type EntityColumns = HashMap<String, HashMap<String, String>>;
+
+/// The metadata naming the node or relationship a flat result column belongs to. `role` is
+/// `key`, `source` or `target`; `label` is left out when it is not fixed.
+pub(crate) fn entity_column_metadata(
+    kind: &str,
+    variable: &str,
+    label: Option<&str>,
+    property: &str,
+    role: Option<&str>,
+) -> HashMap<String, String> {
+    let mut metadata = HashMap::from([
+        (ENTITY.to_string(), kind.to_string()),
+        ("lance_csr.variable".to_string(), variable.to_string()),
+        ("lance_csr.property".to_string(), property.to_string()),
+    ]);
+    if let Some(label) = label {
+        metadata.insert("lance_csr.label".into(), label.into());
+    }
+    if let Some(role) = role {
+        metadata.insert(format!("lance_csr.{role}"), "true".into());
+    }
+    metadata
+}
+
+/// `schema` with `columns`' metadata added to the fields they name. Only the schema
+/// changes, so batches take it without copying data.
+pub(crate) fn tag_entity_columns(
+    schema: &arrow_schema::SchemaRef,
+    columns: &EntityColumns,
+) -> arrow_schema::SchemaRef {
+    let fields =
+        schema
+            .fields()
+            .iter()
+            .map(|field| match columns.get(&field.name().to_lowercase()) {
+                Some(tags) => {
+                    let mut metadata = field.metadata().clone();
+                    metadata.extend(tags.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    Arc::new(field.as_ref().clone().with_metadata(metadata))
+                }
+                None => field.clone(),
+            });
+    Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields.collect::<Fields>(),
+        schema.metadata().clone(),
+    ))
+}
+
 pub(crate) fn entity_kind(data_type: &DataType) -> Option<&str> {
     let DataType::Struct(fields) = data_type else {
         return None;

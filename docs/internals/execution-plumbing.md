@@ -49,7 +49,7 @@ DataFusion's built-in functions don't always match Cypher's semantics, so the pl
 
 ## A workaround for COUNT DISTINCT
 
-DataFusion 54 treats filtered distinct-count estimates as exact, so its `aggregate_statistics` physical rule can
+DataFusion 54 and 55 treat filtered distinct-count estimates as exact, so their `aggregate_statistics` physical rule can
 answer a `count(DISTINCT ...)` from statistics that don't preserve empty-input semantics. When a plan contains a
 distinct count, the engine removes that one rule for that query, leaving the caller's session unchanged. The
 workaround goes once DataFusion's statistics handle empty inputs.

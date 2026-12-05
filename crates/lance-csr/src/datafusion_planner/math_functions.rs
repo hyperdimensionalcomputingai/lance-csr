@@ -74,11 +74,17 @@ impl ScalarUDFImpl for CypherMath {
                 .collect::<Float64Array>();
             return Ok(ColumnarValue::Array(Arc::new(rounded)));
         }
+        if self.name == "sqrt" {
+            // Cypher returns NaN for a negative argument; DataFusion's sqrt raises an error.
+            let roots: Float64Array = input
+                .as_primitive::<arrow::datatypes::Float64Type>()
+                .unary(f64::sqrt);
+            return Ok(ColumnarValue::Array(Arc::new(roots)));
+        }
         let udf = match self.name.as_str() {
             "abs" => math::abs(),
             "floor" => math::floor(),
             "ceil" => math::ceil(),
-            "sqrt" => math::sqrt(),
             other => return datafusion::common::exec_err!("unknown math function {other}"),
         };
         args.args = vec![ColumnarValue::Array(input)];
@@ -146,6 +152,12 @@ mod tests {
             5
         );
         assert!(run("abs(-9223372036854775807 - 1)").await.is_err());
+        let out = run("sqrt(-1)").await.unwrap();
+        assert!(out
+            .column(0)
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .value(0)
+            .is_nan());
     }
 
     #[tokio::test]

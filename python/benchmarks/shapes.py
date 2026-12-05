@@ -14,7 +14,7 @@ Every query runs in its own process, so its peak memory is its own. The child ch
 that the plan reaches the operator the query is meant to exercise, then times warm
 runs. Queries that share a `check` key must give the same answer.
 
-    uv run --no-project --with pylance==14.0.3 --with numpy==2.5.4 --with <wheel> \\
+    uv run --no-project --with pylance==15.0.0 --with numpy==2.5.4 --with <wheel> \\
         python benchmarks/shapes.py generate --out /tmp/shapes --size small
     uv run ... python benchmarks/shapes.py run --data /tmp/shapes --mode memory \\
         --label main --results /tmp/shapes-runs

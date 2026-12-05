@@ -217,6 +217,46 @@ endpoints. Lengths are unbounded unless you specify a maximum. When no path exis
 of them, including distinct parallel edges. With CSR indexes, single-target lookups search bidirectionally and
 multi-source batches share forward searches (see [ShortestPath](internals/operators.md#shortestpath-breadth-first-search-over-the-adjacency)).
 
+## Returned nodes and relationships
+
+Returning a whole node or relationship gives one flat column per stored field. A node `p` becomes `p.id`, `p.name`
+and so on (its key and configured properties), and a relationship `r` becomes `r__src`, `r__dst` and its
+properties. An alias renames the prefix (`RETURN p AS person` gives `person.id`).
+
+The column names alone can't tell a caller, such as a graph UI drawing the result, which columns make up one
+entity. So each of these columns carries Arrow field metadata saying where it came from. The metadata passes
+through the Python and Node.js results unchanged:
+
+| Key | Value |
+| --- | --- |
+| `lance_csr.entity` | `node` or `relationship` |
+| `lance_csr.variable` | The column prefix: the variable or its `RETURN` alias |
+| `lance_csr.label` | The node label or relationship type, when only one is possible |
+| `lance_csr.property` | The stored field, without the prefix |
+| `lance_csr.key` | `true` on a node's key column |
+| `lance_csr.source`, `lance_csr.target` | `true` on a relationship's endpoint columns |
+
+```python
+result = engine.execute("""
+    MATCH (a:Person {id: 1})-[r:KNOWS]->(b:Person {id: 2})
+    WITH a AS person, r
+    RETURN person, r
+""")
+print(result.schema.names)
+# ['person.id', 'r__src', 'r__dst']
+metadata = result.schema.field("r__src").metadata
+print(dict(sorted((k.decode(), v.decode()) for k, v in metadata.items())))
+# {'lance_csr.entity': 'relationship', 'lance_csr.label': 'KNOWS', 'lance_csr.property': 'src',
+#  'lance_csr.source': 'true', 'lance_csr.variable': 'r'}
+```
+
+Aliases are followed through `WITH`, so `person.*` above is still labelled `Person`. A property you return yourself
+(`RETURN p.name`, even unaliased) and an aggregate are not part of a whole entity, so they carry no metadata. Under
+`UNION` a column keeps only the metadata every branch gives it. A node whose label alternates (`(p:Person|City)`)
+omits `lance_csr.label`, and so does a relationship with several types (`[r:KNOWS|LIVES_IN]`). An untyped
+relationship pattern returns its nodes and relationships as records instead, already tagged as described under
+[Arrow struct layout](#path-values).
+
 ## Path values
 
 A named path (`MATCH path = (a)-[:KNOWS*1..2]->(b)`) retains its ordered node and relationship records across
