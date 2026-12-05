@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "lance-csr"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -3864,7 +3864,7 @@ dependencies = [
 
 [[package]]
 name = "lance-csr-python"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "arrow",
  "arrow-array",

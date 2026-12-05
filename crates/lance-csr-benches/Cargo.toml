@@ -1,12 +1,12 @@
 [package]
 name = "lance-csr-benches"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 publish = false
 description = "Benchmarks for lance-csr (not published)"
 
 [dependencies]
-lance-csr = { path = "../lance-csr", version = "0.16.0" }
+lance-csr = { path = "../lance-csr", version = "0.17.0" }
 lance = "15.0.0"
 arrow-array = "59.2.0"
 arrow-schema = "59.2.0"
