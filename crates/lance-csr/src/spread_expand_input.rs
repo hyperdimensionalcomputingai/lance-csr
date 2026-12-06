@@ -8,8 +8,10 @@
 //! This rule follows each expansion's input down through operators that keep its
 //! partitions. Where it reaches a round-robin repartition fed by one partition, it slices
 //! the first batches that partition produces into about one piece per output partition,
-//! so the round robin spreads them. An input estimated at one row (a point lookup) is left
-//! alone, and a stream that already has many batches passes through after its first one.
+//! so the round robin spreads them. An input estimated at one row (a point lookup), or at
+//! a batch or more per output partition (a large scan the round robin already spreads), is
+//! left alone, and a stream that turns out to have many batches passes through after its
+//! first one.
 
 use std::fmt;
 use std::sync::Arc;
@@ -46,15 +48,19 @@ impl PhysicalOptimizerRule for SpreadExpandInput {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        spread(plan, false)
+        spread(plan, false, config.execution.batch_size.get())
     }
 }
 
 /// `plan` with its single-input round robins sliced, where `feeds` says its partitions
-/// reach an expansion unchanged.
-fn spread(plan: Arc<dyn ExecutionPlan>, feeds: bool) -> Result<Arc<dyn ExecutionPlan>> {
+/// reach an expansion unchanged and `batch_size` is the session's batch size.
+fn spread(
+    plan: Arc<dyn ExecutionPlan>,
+    feeds: bool,
+    batch_size: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
     if feeds {
         if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
             let input = repartition.input();
@@ -63,40 +69,47 @@ fn spread(plan: Arc<dyn ExecutionPlan>, feeds: bool) -> Result<Arc<dyn Execution
                     if *n > 1
                         && input.output_partitioning().partition_count() == 1
                         && input.downcast_ref::<SliceBatchesExec>().is_none()
-                        && !at_most_one_row(input)? =>
+                        && worth_slicing(input, *n, batch_size)? =>
                 {
-                    let input = spread(Arc::clone(input), false)?;
+                    let input = spread(Arc::clone(input), false, batch_size)?;
                     let sliced = Arc::new(SliceBatchesExec::new(input, *n));
                     replace_children_if_necessary(plan, vec![sliced])
                 }
                 // Any other repartition already redistributes its input.
-                _ => spread_children(plan, |_| false),
+                _ => spread_children(plan, batch_size, |_| false),
             };
         }
     }
     let expands = plan.downcast_ref::<CsrExpandExec>().is_some();
     let partitions = plan.output_partitioning().partition_count();
-    spread_children(plan, |child| {
+    spread_children(plan, batch_size, |child| {
         expands || (feeds && child.output_partitioning().partition_count() == partitions)
     })
 }
 
-/// Whether `plan` is estimated to produce at most one row, as a lookup by id is.
-fn at_most_one_row(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+/// Whether slicing `plan` for `pieces` partitions can help: not when it is estimated at one
+/// row (a lookup by id), nor at `pieces` full batches or more, which the round robin already
+/// spreads and slicing only cuts smaller (graph-benchmark-ldbc q30's 2M-row scan ran 4-18%
+/// slower sliced). An input with no estimate, such as an `UNWIND`, is sliced.
+fn worth_slicing(plan: &Arc<dyn ExecutionPlan>, pieces: usize, batch_size: usize) -> Result<bool> {
     let stats = datafusion::physical_plan::StatisticsContext::new()
         .compute(plan.as_ref(), &StatisticsArgs::new())?;
-    Ok(stats.num_rows.get_value().is_some_and(|&rows| rows <= 1))
+    Ok(stats
+        .num_rows
+        .get_value()
+        .is_none_or(|&rows| rows > 1 && rows < pieces.saturating_mul(batch_size)))
 }
 
 /// `plan` with each child spread, `feeds(child)` saying whether that child feeds an expansion.
 fn spread_children(
     plan: Arc<dyn ExecutionPlan>,
+    batch_size: usize,
     feeds: impl Fn(&Arc<dyn ExecutionPlan>) -> bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let children = plan
         .children()
         .into_iter()
-        .map(|child| spread(Arc::clone(child), feeds(child)))
+        .map(|child| spread(Arc::clone(child), feeds(child), batch_size))
         .collect::<Result<Vec<_>>>()?;
     if children.is_empty() {
         return Ok(plan);
@@ -256,5 +269,25 @@ mod tests {
         assert_eq!(lengths(&slices(&batch(255), 0, 16)), [255]);
         assert_eq!(lengths(&slices(&batch(1), 0, 4)), [1]);
         assert_eq!(lengths(&slices(&batch(0), 0, 4)), [0]);
+    }
+
+    /// An input estimated at one row, or at a batch per partition or more, is not sliced.
+    #[test]
+    fn slices_only_inputs_estimated_between_one_row_and_a_batch_per_partition() {
+        let estimated = |rows| {
+            let batch = batch(rows);
+            let plan: Arc<dyn ExecutionPlan> =
+                datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                    &[vec![batch.clone()]],
+                    batch.schema(),
+                    None,
+                )
+                .unwrap();
+            worth_slicing(&plan, 4, 100).unwrap()
+        };
+        assert!(!estimated(1));
+        assert!(estimated(2));
+        assert!(estimated(399));
+        assert!(!estimated(400));
     }
 }

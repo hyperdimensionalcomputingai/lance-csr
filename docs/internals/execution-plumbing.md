@@ -26,7 +26,10 @@ about one per output partition, and then passes later batches through whole, so 
 batches costs nothing more. Each slice keeps at least 128 rows, so a batch of fewer than 256 rows stays whole:
 handing a few rows to separate threads costs more per batch (a Lance take each, in lazy mode) than it saves, and
 graph-benchmark-ldbc lookups that feed an expansion 8 to 121 rows ran 10 to 15% slower when they were split. An
-input estimated at one row, such as a lookup by id, gets no slicer at all:
+input estimated at one row, such as a lookup by id, gets no slicer at all, and neither does one estimated at a full
+batch (`datafusion.execution.batch_size`) or more per output partition: the round robin already spreads that many
+batches, and slicing the first one only made graph-benchmark-ldbc q30's two-million-row scan slower. An input with no
+row estimate, such as an `UNWIND`, is sliced:
 
 ```text
 CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
