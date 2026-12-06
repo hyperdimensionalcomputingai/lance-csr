@@ -83,6 +83,8 @@ A fixed-length relationship variable carried into an `OPTIONAL MATCH` keeps its 
 For example, after `MATCH (s)-[c:CITED_IN]->(d)`, the pattern
 `OPTIONAL MATCH (x)-[c]->(d)` binds `x` to the source of that citation. If the optional
 clause's `WHERE` rejects the citation, the row keeps `s`, `c` and `d`, with `x` null.
+After `WITH c AS edge`, `collect(edge)` collects the original citations, including
+the citation from an outer row whose optional hop found no match.
 
 ### `UNION` and `UNION ALL`
 

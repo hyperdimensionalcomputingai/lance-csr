@@ -184,6 +184,9 @@ and, for multiple edge tables, the table that supplied the edge. Inline filters 
 property comparisons also carry the properties they read. More complex expressions can
 carry the whole edge. The left join compares the same columns as the distinct seed, so
 parallel edges retain their multiplicity and an unread citation quote can stay out of the join.
+When a later expression needs a carried relationship as a value, such as `collect(edge)`
+after `WITH r AS edge`, the planner requests relationship records. Property reads and direct
+`type(edge)`, `labels(edge)` and `count(edge)` can use the flat relationship columns.
 For a named path the inventory already gives each relationship an occurrence ID. When nodes
 are shared, the optional branch walks from them. With only a shared relationship it walks
 the candidate edge tables once, even for a single input row. Both forms join back on the
