@@ -118,6 +118,12 @@ impl SliceBatchesExec {
     }
 }
 
+/// The fewest rows a slice gets. Below this, splitting a few rows across threads costs more
+/// per batch (a Lance take each, in lazy mode) than it saves: graph-benchmark-ldbc lookups
+/// that fed 8 to 121 rows to an expansion ran 10-15% slower sliced, while IC9's 3,020 and
+/// q11's 1,570 rows ran 25-78% faster.
+const MIN_SLICE_ROWS: usize = 128;
+
 /// The slices of `batch` when `emitted` batches have gone out of at most `pieces`.
 fn slices(
     batch: &arrow_array::RecordBatch,
@@ -125,7 +131,7 @@ fn slices(
     pieces: usize,
 ) -> Vec<arrow_array::RecordBatch> {
     let rows = batch.num_rows();
-    let parts = pieces.saturating_sub(emitted).min(rows);
+    let parts = pieces.saturating_sub(emitted).min(rows / MIN_SLICE_ROWS);
     if parts <= 1 {
         return vec![batch.clone()];
     }
@@ -239,15 +245,16 @@ mod tests {
         batches.iter().map(RecordBatch::num_rows).collect()
     }
 
-    /// One batch becomes one slice per partition; one row, or a stream that has already
-    /// emitted enough batches, passes through whole.
+    /// One batch becomes one slice per partition, of at least `MIN_SLICE_ROWS` rows; a small
+    /// batch, or one after enough batches have gone out, passes through whole.
     #[test]
     fn slices_only_until_each_partition_has_a_batch() {
-        assert_eq!(lengths(&slices(&batch(10), 0, 4)), [3, 3, 3, 1]);
-        assert_eq!(lengths(&slices(&batch(10), 3, 4)), [10]);
-        assert_eq!(lengths(&slices(&batch(10), 2, 4)), [5, 5]);
+        assert_eq!(lengths(&slices(&batch(1290), 0, 4)), [323, 323, 323, 321]);
+        assert_eq!(lengths(&slices(&batch(1290), 3, 4)), [1290]);
+        assert_eq!(lengths(&slices(&batch(1290), 2, 4)), [645, 645]);
+        assert_eq!(lengths(&slices(&batch(300), 0, 16)), [150, 150]);
+        assert_eq!(lengths(&slices(&batch(255), 0, 16)), [255]);
         assert_eq!(lengths(&slices(&batch(1), 0, 4)), [1]);
-        assert_eq!(lengths(&slices(&batch(3), 0, 16)), [1, 1, 1]);
         assert_eq!(lengths(&slices(&batch(0), 0, 4)), [0]);
     }
 }

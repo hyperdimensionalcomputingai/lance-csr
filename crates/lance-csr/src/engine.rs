@@ -3058,9 +3058,10 @@ mod tests {
             dir.path().join("person").display().to_string(),
             dir.path().join("knows").display().to_string(),
         );
-        write_people(&people, (0..200).collect(), WriteMode::Create).await;
-        let edges: Vec<(i64, i64)> = (0..200)
-            .flat_map(|i| [(i, (i + 1) % 200), (i, (i + 3) % 200)])
+        // Enough people for several slices of at least MIN_SLICE_ROWS rows each.
+        write_people(&people, (0..2000).collect(), WriteMode::Create).await;
+        let edges: Vec<(i64, i64)> = (0..2000)
+            .flat_map(|i| [(i, (i + 1) % 2000), (i, (i + 3) % 2000)])
             .collect();
         write_knows(&knows, &edges, WriteMode::Create).await;
         let config = GraphConfig::builder()
@@ -3090,7 +3091,7 @@ mod tests {
             .iter()
             .map(RecordBatch::num_rows)
             .sum();
-        assert_eq!(rows, 400);
+        assert_eq!(rows, 4000);
 
         fn expands(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dyn ExecutionPlan>>) {
             if plan.name() == "CsrExpandExec" {

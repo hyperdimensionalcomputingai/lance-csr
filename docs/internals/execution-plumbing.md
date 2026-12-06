@@ -23,7 +23,10 @@ follows each `CsrExpandExec`'s input down through operators that keep the same n
 any other repartition. Where it reaches a `RoundRobinBatch` repartition fed by one partition, it inserts a
 `SliceBatchesExec` below it. That operator cuts the first batches it sees into zero-copy slices until it has emitted
 about one per output partition, and then passes later batches through whole, so a stream that already has many
-batches costs nothing more. An input estimated at one row, such as a lookup by id, is left alone:
+batches costs nothing more. Each slice keeps at least 128 rows, so a batch of fewer than 256 rows stays whole:
+handing a few rows to separate threads costs more per batch (a Lance take each, in lazy mode) than it saves, and
+graph-benchmark-ldbc lookups that feed an expansion 8 to 121 rows ran 10 to 15% slower when they were split. An
+input estimated at one row, such as a lookup by id, gets no slicer at all:
 
 ```text
 CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
