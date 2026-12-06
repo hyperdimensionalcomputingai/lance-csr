@@ -131,11 +131,13 @@ impl SliceBatchesExec {
     }
 }
 
-/// The fewest rows a slice gets. Below this, splitting a few rows across threads costs more
-/// per batch (a Lance take each, in lazy mode) than it saves: graph-benchmark-ldbc lookups
-/// that fed 8 to 121 rows to an expansion ran 10-15% slower sliced, while IC9's 3,020 and
-/// q11's 1,570 rows ran 25-78% faster.
-const MIN_SLICE_ROWS: usize = 128;
+/// The fewest rows a slice gets. Smaller slices cost more than they save: each is a Lance
+/// take in lazy mode, and slices fetched at once all take before the expansion's shared
+/// count switches it to one scan of the target columns. At 128 rows, graph-benchmark-ldbc
+/// lookups feeding 8 to 121 rows ran 10-15% slower and the shapes suite's 2,000-row
+/// `hop_all_notes` four times slower; at 512, IC9 (3,020 rows) still runs 73% faster in
+/// memory and q11 (1,570 rows) 20-25% faster.
+const MIN_SLICE_ROWS: usize = 512;
 
 /// The slices of `batch` when `emitted` batches have gone out of at most `pieces`.
 fn slices(
@@ -262,11 +264,11 @@ mod tests {
     /// batch, or one after enough batches have gone out, passes through whole.
     #[test]
     fn slices_only_until_each_partition_has_a_batch() {
-        assert_eq!(lengths(&slices(&batch(1290), 0, 4)), [323, 323, 323, 321]);
-        assert_eq!(lengths(&slices(&batch(1290), 3, 4)), [1290]);
-        assert_eq!(lengths(&slices(&batch(1290), 2, 4)), [645, 645]);
-        assert_eq!(lengths(&slices(&batch(300), 0, 16)), [150, 150]);
-        assert_eq!(lengths(&slices(&batch(255), 0, 16)), [255]);
+        assert_eq!(lengths(&slices(&batch(2050), 0, 4)), [513, 513, 513, 511]);
+        assert_eq!(lengths(&slices(&batch(2050), 3, 4)), [2050]);
+        assert_eq!(lengths(&slices(&batch(2050), 2, 4)), [1025, 1025]);
+        assert_eq!(lengths(&slices(&batch(1290), 0, 16)), [645, 645]);
+        assert_eq!(lengths(&slices(&batch(1023), 0, 16)), [1023]);
         assert_eq!(lengths(&slices(&batch(1), 0, 4)), [1]);
         assert_eq!(lengths(&slices(&batch(0), 0, 4)), [0]);
     }
