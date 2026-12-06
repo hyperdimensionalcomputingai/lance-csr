@@ -10,6 +10,42 @@ whole batches. An operator that doesn't hash-repartition, such as `CsrExpandExec
 all of the input. So the engine splits each in-memory table into zero-copy slices of 8,192 rows, spread over one
 partition per core. Lance datasets are scanned by Lance's own parallel reader.
 
+## Spreading an expansion's input
+
+The same limit applies to rows that operators produce, not only to tables. An `UNWIND` of a collected list, or a
+`CsrExpandExec` reading one partition, emits its rows as one batch in one partition. The `RoundRobinBatch`
+repartition above it can't split that batch, and a `CollectLeft` hash join keeps its probe side's partitions, so the
+`CsrExpandExec` that fans those rows out would run on one thread. IC9 hits this: its 3,000 friends from
+`collect(...)` and `UNWIND` expand to 152,000 messages in one partition.
+
+The physical rule `SpreadExpandInput` (`spread_expand_input`) runs just before DataFusion's final sanity check. It
+follows each `CsrExpandExec`'s input down through operators that keep the same number of partitions, stopping at
+any other repartition. Where it reaches a `RoundRobinBatch` repartition fed by one partition, it inserts a
+`SliceBatchesExec` below it. That operator cuts the first batches it sees into zero-copy slices until it has emitted
+about one per output partition, and then passes later batches through whole, so a stream that already has many
+batches costs nothing more. Each slice keeps at least 512 rows, so a batch of fewer than 1,024 rows stays whole.
+Smaller slices cost more than they save: each is a Lance take in lazy mode, and slices fetched at once all take before
+the expansion's shared count of fetched targets switches it to one scan of the target columns. With 128-row slices,
+graph-benchmark-ldbc lookups that feed an expansion 8 to 121 rows ran 10 to 15% slower, and a 2,000-row input
+fetching a wide column ran four times slower. An
+input estimated at one row, such as a lookup by id, gets no slicer at all, and neither does one estimated at a full
+batch (`datafusion.execution.batch_size`) or more per output partition: the round robin already spreads that many
+batches, and slicing the first one only made graph-benchmark-ldbc q30's two-million-row scan slower. An input with no
+row estimate, such as an `UNWIND`, is sliced:
+
+```text
+CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
+  RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+    SliceBatchesExec: pieces=10
+      CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
+        ...
+```
+
+Requiring a hash repartition on every expansion's key also spreads such input, but it adds a repartition to point
+lookups and to input that is already balanced, and hashing can put a hub's rows on one partition. Over the
+graph-benchmark-ldbc queries, most of which take under a millisecond, that was 1.2 to 1.4 times slower overall
+([#266](https://github.com/hyperdimensionalcomputingai/lance-csr/issues/266)).
+
 ## The plan template cache
 
 Each [snapshot](../execution.md#snapshots-and-concurrency) keeps up to 128 unoptimized DataFusion plan templates,
