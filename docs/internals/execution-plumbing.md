@@ -10,6 +10,34 @@ whole batches. An operator that doesn't hash-repartition, such as `CsrExpandExec
 all of the input. So the engine splits each in-memory table into zero-copy slices of 8,192 rows, spread over one
 partition per core. Lance datasets are scanned by Lance's own parallel reader.
 
+## Spreading an expansion's input
+
+The same limit applies to rows that operators produce, not only to tables. An `UNWIND` of a collected list, or a
+`CsrExpandExec` reading one partition, emits its rows as one batch in one partition. The `RoundRobinBatch`
+repartition above it can't split that batch, and a `CollectLeft` hash join keeps its probe side's partitions, so the
+`CsrExpandExec` that fans those rows out would run on one thread. IC9 hits this: its 3,000 friends from
+`collect(...)` and `UNWIND` expand to 152,000 messages in one partition.
+
+The physical rule `SpreadExpandInput` (`spread_expand_input`) runs just before DataFusion's final sanity check. It
+follows each `CsrExpandExec`'s input down through operators that keep the same number of partitions, stopping at
+any other repartition. Where it reaches a `RoundRobinBatch` repartition fed by one partition, it inserts a
+`SliceBatchesExec` below it. That operator cuts the first batches it sees into zero-copy slices until it has emitted
+about one per output partition, and then passes later batches through whole, so a stream that already has many
+batches costs nothing more. An input estimated at one row, such as a lookup by id, is left alone:
+
+```text
+CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
+  RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+    SliceBatchesExec: pieces=10
+      CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
+        ...
+```
+
+Requiring a hash repartition on every expansion's key also spreads such input, but it adds a repartition to point
+lookups and to input that is already balanced, and hashing can put a hub's rows on one partition. Over the
+graph-benchmark-ldbc queries, most of which take under a millisecond, that was 1.2 to 1.4 times slower overall
+([#266](https://github.com/hyperdimensionalcomputingai/lance-csr/issues/266)).
+
 ## The plan template cache
 
 Each [snapshot](../execution.md#snapshots-and-concurrency) keeps up to 128 unoptimized DataFusion plan templates,

@@ -53,8 +53,9 @@ ProjectionExec: expr=[b__name@2 as b.name, c__name@3 as c.name]
           FilterExec: b__id@1 != a__id@0 OR c__id@2 != b__id@1, projection=[b__id@1, c__id@2]
             CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
               RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
-                CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
-                  ...
+                SliceBatchesExec: pieces=10
+                  CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
+                    ...
 ```
 
 A property stays with its hop when the sort or an operator below it reads it, when a sort key is computed

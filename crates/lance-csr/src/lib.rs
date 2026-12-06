@@ -74,6 +74,7 @@ pub mod semantic;
 pub mod shortest_path;
 pub mod source_catalog;
 pub mod spark_dialect;
+mod spread_expand_input;
 pub mod sql_query;
 
 /// Maximum allowed hops for variable-length relationship expansion (e.g., *1..N)
