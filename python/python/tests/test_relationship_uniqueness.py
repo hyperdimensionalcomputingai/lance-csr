@@ -82,11 +82,12 @@ def test_reused_relationship_variable_is_the_same_edge(use_csr, query, expected)
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
-def test_optional_collects_the_bound_relationship_alias(use_csr):
+@pytest.mark.parametrize("edge", ["edge", "edge:KNOWS"])
+def test_optional_collects_the_bound_relationship_alias(use_csr, edge):
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
     query = (
         "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) WITH n, r AS edge "
-        "OPTIONAL MATCH (n)-[edge]->(x) "
+        f"OPTIONAL MATCH (n)-[{edge}]->(x) "
     )
 
     # Each of the four people is paired with both edges before the optional hop.

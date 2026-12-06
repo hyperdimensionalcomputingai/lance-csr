@@ -708,22 +708,20 @@ impl<'a> LogicalPlanner<'a> {
                                 }
                                 for segment in &path.segments {
                                     let rel = &segment.relationship;
-                                    if let Some(var) = rel
-                                        .variable
-                                        .as_ref()
-                                        .filter(|_| scope.with_clause.is_some())
-                                    {
-                                        if rel.length.is_none() && !rel.types.is_empty() {
-                                            typed_in_scope
-                                                .entry(var.to_lowercase())
-                                                .or_insert(var.as_str());
-                                        } else if m.optional && rel.length.is_none() {
-                                            if let Some(original) =
-                                                typed_in_scope.get(&var.to_lowercase())
-                                            {
+                                    if let Some(var) = rel.variable.as_ref().filter(|_| {
+                                        scope.with_clause.is_some() && rel.length.is_none()
+                                    }) {
+                                        if let Some(original) =
+                                            typed_in_scope.get(&var.to_lowercase())
+                                        {
+                                            if m.optional {
                                                 reuses_alias |= !var.eq_ignore_case(original);
-                                                continue;
+                                                if rel.types.is_empty() {
+                                                    continue;
+                                                }
                                             }
+                                        } else if !rel.types.is_empty() {
+                                            typed_in_scope.insert(var.to_lowercase(), var.as_str());
                                         }
                                     }
                                     relationships.push(rel.clone());
