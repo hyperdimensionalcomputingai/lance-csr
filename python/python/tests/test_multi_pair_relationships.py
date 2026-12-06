@@ -163,6 +163,8 @@ def test_reused_relationship_variable_keeps_its_pair(use_csr, pairs, own_columns
         first + "MATCH (x)-[c]->(y)",
         first + "MATCH (y)<-[c:CITED_IN]-(x)",
         first + "MATCH (x)-[c]->(d)",
+        first + "OPTIONAL MATCH (x)-[c]->(d)",
+        first + "WITH c AS edge, d OPTIONAL MATCH (x)-[edge]->(d) WITH edge AS c, x",
         first + "WITH c MATCH (x)-[c]->(y)",
         "MATCH (s)-[c:CITED_IN]->(d:Document), (x)-[c]->(y)",
     ):
@@ -180,6 +182,76 @@ def test_reused_relationship_variable_keeps_its_pair(use_csr, pairs, own_columns
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
+def test_optional_reuses_the_bound_citation(use_csr):
+    # Both source tables use id 1. Parallel citations also share their endpoint ids.
+    tables = dict(TABLES)
+    tables["entity_citations"] = pa.table(
+        {"src": [1, 1, 1], "dst": [4, 4, 4], "page": [8, 9, 9]}
+    )
+    tables["conflict_citations"] = pa.table(
+        {"src": [1, 1], "dst": [4, 4], "page": [9, 17]}
+    )
+    for _, table in PAIRS:
+        edges = tables[table]
+        tables[table] = edges.append_column(
+            "quote", pa.array(["quoted text"] * len(edges))
+        )
+    engine = CypherEngine(citation_config(PAIRS), tables, use_csr=use_csr)
+    first = "MATCH (s)-[c:CITED_IN]->(d:Document) OPTIONAL MATCH (x)-[c]->(d) "
+    result = (
+        "RETURN s.name AS source, c.page AS page, x.name AS found ORDER BY page, source"
+    )
+    sources = [
+        ("Holder", 8),
+        ("Conflicting claims", 9),
+        ("Holder", 9),
+        ("Holder", 9),
+        ("Conflicting claims", 17),
+    ]
+    for condition, narrow in (
+        ("", True),
+        ("WHERE c.page = 8 ", True),
+        ("WHERE c.page = 8 AND (x.name = 'Holder' OR x.name IS NULL) ", True),
+        ("WHERE coalesce(c.page, 0) = 8 ", False),
+    ):
+        query = first + condition + result
+        # Simple predicates keep the unread quote out of the join. The function
+        # exercises the full-binding fallback with the same parallel citations.
+        assert ("__optional__c__quote" not in engine.explain(query)) == narrow
+        assert engine.execute(query).to_pylist() == [
+            {
+                "source": name,
+                "page": page,
+                "found": name if not condition or page == 8 else None,
+            }
+            for name, page in sources
+        ]
+    # A named path represents c as an occurrence record. Both citation tables
+    # have a row zero, and the duplicate rows on page nine are distinct edges.
+    for endpoint in ("d", "other:Document"):
+        query = (
+            "MATCH p = (s)-[c:CITED_IN]->(d:Document) "
+            f"OPTIONAL MATCH (x)-[c]->({endpoint}) "
+            "RETURN length(p) AS hops, s.name AS source, c.page AS page, "
+            "x.name AS found ORDER BY page, source"
+        )
+        assert engine.execute(query).to_pylist() == [
+            {"hops": 1, "source": name, "page": page, "found": name}
+            for name, page in sources
+        ]
+    query = (
+        "MATCH p=(s)-[c:CITED_IN]->(d:Document) WITH p, s, c AS edge, d "
+        "OPTIONAL MATCH (x)-[edge]->(d) WHERE edge.page = 8 "
+        "RETURN s.name AS source, edge.page AS page, x.name AS found "
+        "ORDER BY page, source"
+    )
+    assert engine.execute(query).to_pylist() == [
+        {"source": name, "page": page, "found": name if page == 8 else None}
+        for name, page in sources
+    ]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
 def test_reused_alternation_variable_keeps_its_type(use_csr):
     builder = GraphConfig.builder()
     for label in ("Entity", "Conflict", "Document"):
@@ -188,7 +260,11 @@ def test_reused_alternation_variable_keeps_its_type(use_csr):
         builder = builder.rel_table(table, label, "Document", "src", "dst")
     engine = CypherEngine(builder.build(), TABLES, use_csr=use_csr)
     first = "MATCH (s)-[c:entity_citations|conflict_citations]->(d:Document)"
-    for query in (first + " MATCH (x)-[c]->(y)", first + ", (x)-[c]->(y)"):
+    for query in (
+        first + " MATCH (x)-[c]->(y)",
+        first + ", (x)-[c]->(y)",
+        first + " OPTIONAL MATCH (x)-[c]->(d)",
+    ):
         assert engine.execute(query + REUSE).to_pylist() == BOTH, query
 
 

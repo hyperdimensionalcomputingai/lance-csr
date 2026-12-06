@@ -58,7 +58,7 @@ impl ScalarUDFImpl for CypherScalar {
                     crate::path_value::entity_kind(t),
                     Some("node" | "relationship")
                 ),
-                "type" | "startnode" | "endnode" => {
+                "type" | "startnode" | "endnode" | "__edge_occurrence" => {
                     crate::path_value::entity_kind(t) == Some("relationship")
                 }
                 "size" | "reverse" => is_string(t) || list_field(t).is_some(),
@@ -71,6 +71,15 @@ impl ScalarUDFImpl for CypherScalar {
             }
         }
         Ok(match self.name.as_str() {
+            "__edge_occurrence" => DataType::Struct(
+                vec![
+                    Field::new("type", DataType::Utf8, true),
+                    Field::new("row", DataType::Int64, true),
+                    Field::new("source_label", DataType::Utf8, true),
+                    Field::new("target_label", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
             "startnode" | "endnode" => match &types[0] {
                 DataType::Struct(fields) => fields[2].data_type().clone(),
                 _ => DataType::Null,
@@ -119,6 +128,33 @@ impl ScalarUDFImpl for CypherScalar {
                 &output_type,
                 args.number_rows,
             )));
+        }
+        if self.name == "__edge_occurrence" {
+            let array = args.args.remove(0).into_array(args.number_rows)?;
+            let edge = array.as_struct();
+            let identity = edge.column(1).as_struct();
+            let endpoint_label = |column| {
+                edge.column(column)
+                    .as_struct()
+                    .column(1)
+                    .as_struct()
+                    .column(0)
+                    .clone()
+            };
+            let DataType::Struct(fields) = output_type else {
+                unreachable!("edge occurrence is a struct")
+            };
+            let occurrence = arrow::array::StructArray::try_new(
+                fields,
+                vec![
+                    identity.column(0).clone(),
+                    identity.column(1).clone(),
+                    endpoint_label(2),
+                    endpoint_label(3),
+                ],
+                edge.nulls().cloned(),
+            )?;
+            return Ok(ColumnarValue::Array(Arc::new(occurrence)));
         }
         if matches!(self.name.as_str(), "startnode" | "endnode") {
             let input = args.args[0].to_array(args.number_rows)?;

@@ -30,25 +30,104 @@ impl DataFusionPlanner {
         }
         let right = self.build_operator(ctx, optional)?;
         let renamed = |name: &str| format!("__optional__{name}");
+        // An inventory record identifies an occurrence within its table. Endpoint
+        // labels distinguish tables for the same type. Keep its payload out of the key.
+        let mut record_names = Vec::new();
+        let mut join_keys = keys.to_vec();
+        for key in &mut join_keys {
+            if left
+                .schema()
+                .field_with_unqualified_name(key)
+                .is_ok_and(|f| {
+                    crate::path_value::entity_kind(f.data_type()) == Some("relationship")
+                })
+                && !crate::datafusion_planner::analysis::bound_relationship_types(input, key)
+                    .is_empty()
+            {
+                let name = format!("__optional__identity__{key}");
+                record_names.push((key.clone(), name.clone()));
+                *key = name;
+            }
+        }
+        let add_identities = |plan: LogicalPlan| -> Result<LogicalPlan> {
+            if record_names.is_empty() {
+                return Ok(plan);
+            }
+            let mut exprs: Vec<_> = plan
+                .schema()
+                .columns()
+                .into_iter()
+                .map(Expr::Column)
+                .collect();
+            for (key, name) in &record_names {
+                let edge = Expr::Column(Column::new_unqualified(key));
+                exprs.push(
+                    crate::datafusion_planner::scalar_functions::call(
+                        "__edge_occurrence",
+                        vec![edge],
+                    )
+                    .alias(name),
+                );
+            }
+            LogicalPlanBuilder::from(plan)
+                .project(exprs)
+                .and_then(|b| b.build())
+                .map_err(|e| self.plan_error("Failed to project relationship identity", e))
+        };
+        let left = add_identities(left)?;
+        let right = add_identities(right)?;
         let left_names: std::collections::HashSet<String> = left
             .schema()
             .fields()
             .iter()
             .map(|f| f.name().clone())
             .collect();
+        // WITH may carry only the relationship record, without its flattened
+        // property columns. Copies from the nullable side must not shadow it.
+        let mut record_properties = std::collections::HashSet::new();
+        for (key, _) in &record_names {
+            let Ok(field) = right.schema().field_with_unqualified_name(key) else {
+                continue;
+            };
+            let arrow_schema::DataType::Struct(entity) = field.data_type() else {
+                continue;
+            };
+            let arrow_schema::DataType::Struct(properties) = entity[0].data_type() else {
+                continue;
+            };
+            record_properties.extend(properties.iter().map(|f| qualify_column(key, f.name())));
+        }
         let right_exprs: Vec<Expr> = right
             .schema()
             .iter()
             .map(|(qualifier, f)| {
                 let column = Expr::Column(Column::new(qualifier.cloned(), f.name()));
-                if left_names.contains(f.name()) {
+                if left_names.contains(f.name()) || record_properties.contains(f.name()) {
                     column.alias(renamed(f.name()))
                 } else {
                     column.alias(f.name())
                 }
             })
             .collect();
-        let right_keys: Vec<String> = keys.iter().map(|k| renamed(k)).collect();
+        // A relationship key stands for the same columns as its seed projection.
+        // Endpoints alone conflate parallel edges, and ids can repeat across edge tables.
+        let mut left_keys = Vec::new();
+        for key in &join_keys {
+            if !left_names.contains(key) {
+                let var = crate::ast::ValueExpression::Variable(key.clone());
+                if let Some(columns) = Self::entity_columns(right.schema(), &var, None) {
+                    left_keys.extend(
+                        columns
+                            .iter()
+                            .map(|column| column.schema_name().to_string())
+                            .filter(|name| left_names.contains(name)),
+                    );
+                    continue;
+                }
+            }
+            left_keys.push(key.clone());
+        }
+        let right_keys: Vec<String> = left_keys.iter().map(|k| renamed(k)).collect();
         let joined = LogicalPlanBuilder::from(right)
             .project(right_exprs)
             .and_then(|right| right.build())
@@ -56,7 +135,7 @@ impl DataFusionPlanner {
                 LogicalPlanBuilder::from(left).join_detailed(
                     right,
                     datafusion::logical_expr::JoinType::Left,
-                    (keys.to_vec(), right_keys),
+                    (left_keys, right_keys),
                     None,
                     // Captured scalar nulls identify the same correlation binding.
                     datafusion::common::NullEquality::NullEqualsNull,
