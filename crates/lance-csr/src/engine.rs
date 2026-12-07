@@ -877,17 +877,19 @@ async fn build_engine_state(
         session_config = session_config.with_target_partitions(partitions);
     }
     // The CSR planner only changes plans that contain CSR nodes, so install it always.
-    let ctx = SessionContext::new_with_state(crate::cross_join_order::install(
-        SessionStateBuilder::new()
-            .with_default_features()
-            .with_config(session_config)
-            .with_query_planner(Arc::new(CsrQueryPlanner))
-            // Move target-only filters into CSR nodes first, so pruning can then drop
-            // the filter columns from the take.
-            .with_optimizer_rule(Arc::new(PushCsrTargetFilters))
-            .with_optimizer_rule(Arc::new(CountCsrDegrees))
-            .with_optimizer_rule(Arc::new(PruneCsrTargetColumns))
-            .build(),
+    let ctx = SessionContext::new_with_state(crate::spread_expand_input::install(
+        crate::cross_join_order::install(
+            SessionStateBuilder::new()
+                .with_default_features()
+                .with_config(session_config)
+                .with_query_planner(Arc::new(CsrQueryPlanner))
+                // Move target-only filters into CSR nodes first, so pruning can then drop
+                // the filter columns from the take.
+                .with_optimizer_rule(Arc::new(PushCsrTargetFilters))
+                .with_optimizer_rule(Arc::new(CountCsrDegrees))
+                .with_optimizer_rule(Arc::new(PruneCsrTargetColumns))
+                .build(),
+        ),
     ));
     let mut schemas = HashMap::new();
     let mut providers: HashMap<String, Arc<dyn TableProvider>> = HashMap::new();
@@ -3043,6 +3045,76 @@ mod tests {
             .unwrap();
         assert!(plan.contains("== Physical Plan with Metrics =="), "{plan}");
         assert!(expand(&plan).contains("output_rows=10"), "{plan}");
+    }
+
+    /// An expansion fed by an UNWIND, whose rows arrive as one batch in one partition,
+    /// runs in several partitions, as IC9's message hop does (#266).
+    #[tokio::test]
+    async fn unwind_fed_expand_reaches_several_partitions() {
+        use datafusion::physical_plan::{collect, displayable, ExecutionPlan};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (people, knows) = (
+            dir.path().join("person").display().to_string(),
+            dir.path().join("knows").display().to_string(),
+        );
+        // Enough people for several slices of at least MIN_SLICE_ROWS rows each.
+        write_people(&people, (0..2000).collect(), WriteMode::Create).await;
+        let edges: Vec<(i64, i64)> = (0..2000)
+            .flat_map(|i| [(i, (i + 1) % 2000), (i, (i + 3) % 2000)])
+            .collect();
+        write_knows(&knows, &edges, WriteMode::Create).await;
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        let mut sources = HashMap::new();
+        for (name, uri) in [("Person", &people), ("KNOWS", &knows)] {
+            let source = EngineSource::open_lance(uri, None, HashMap::new());
+            sources.insert(name.to_string(), source.await.unwrap());
+        }
+        let engine = CypherEngine::with_target_partitions(config, sources, true, Some(4))
+            .await
+            .unwrap();
+        let query = "MATCH (a:Person) WITH collect(DISTINCT a) AS people \
+                     UNWIND people AS p MATCH (p)-[:KNOWS]->(f:Person) RETURN f.id AS f";
+
+        let state = engine.snapshot();
+        let parsed = engine.parse(query, HashMap::new(), &state, false).unwrap();
+        let plan = parsed.datafusion_plan(state.catalog.clone()).unwrap();
+        let ctx = state.context.state();
+        let physical = ctx.create_physical_plan(&plan).await.unwrap();
+        let rows: usize = collect(physical.clone(), state.context.task_ctx())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 4000);
+
+        fn expands(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dyn ExecutionPlan>>) {
+            if plan.name() == "CsrExpandExec" {
+                out.push(plan.clone());
+            }
+            plan.children().into_iter().for_each(|c| expands(c, out));
+        }
+        let mut found = Vec::new();
+        expands(&physical, &mut found);
+        let shown = displayable(physical.as_ref()).indent(true).to_string();
+        let [expand] = found.as_slice() else {
+            panic!("one expansion expected: {shown}");
+        };
+        let busy: std::collections::HashSet<usize> = expand
+            .metrics()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                matches!(m.value(), datafusion::physical_plan::metrics::MetricValue::OutputRows(n) if n.value() > 0)
+            })
+            .filter_map(|m| m.partition())
+            .collect();
+        assert!(busy.len() > 1, "partitions with output {busy:?}: {shown}");
     }
 
     /// Plain SQL scans Lance datasets with pushdown, only reads, and needs no graph.
