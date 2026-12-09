@@ -231,6 +231,9 @@ multi-source batches share forward searches (see [ShortestPath](internals/operat
 Returning a whole node or relationship gives one flat column per stored field. A node `p` becomes `p.id`, `p.name`
 and so on (its key and configured properties), and a relationship `r` becomes `r__src`, `r__dst` and its
 properties. An alias renames the prefix (`RETURN p AS person` gives `person.id`).
+`collect(r)` of a typed relationship gives a list of maps of the same fields, such as
+`[{src: 1, dst: 2, since: 2020}]`, and skips rows where an `OPTIONAL MATCH` found no relationship.
+An untyped relationship collects records instead (see how an untyped relationship runs, above).
 
 The column names alone can't tell a caller, such as a graph UI drawing the result, which columns make up one
 entity. So each of these columns carries Arrow field metadata saying where it came from. The metadata passes

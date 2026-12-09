@@ -90,6 +90,23 @@ def test_relationship_keys_with_alias(engine):
     ]
 
 
+def test_collect_typed_relationship(engine):
+    # A typed relationship has flat columns; collect(r) gathers its properties as maps.
+    (row,) = engine.execute(
+        "MATCH (:Person)-[r:KNOWS]->(:Person) RETURN collect(r) AS edges"
+    ).to_pylist()
+    assert sorted(row["edges"], key=lambda edge: edge["src"]) == [
+        {"src": 1, "dst": 2, "since": 2020},
+        {"src": 2, "dst": 3, "since": None},
+    ]
+    # An unmatched OPTIONAL relationship is skipped, as collect skips nulls.
+    rows = engine.execute(
+        "MATCH (p:Person) OPTIONAL MATCH (p)-[r:KNOWS]->() "
+        "RETURN p.person_id AS id, collect(r) AS edges ORDER BY id"
+    ).to_pylist()
+    assert [(row["id"], len(row["edges"])) for row in rows] == [(1, 1), (2, 1), (3, 0)]
+
+
 def test_relationship_label_keeps_the_typed_hop(engine):
     match = "MATCH (p:Person)-[r:KNOWS|VISITS]->() "
     ordinary = engine.explain(match + "RETURN p.person_id, r.src")
