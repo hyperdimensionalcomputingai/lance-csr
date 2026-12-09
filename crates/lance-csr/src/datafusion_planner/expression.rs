@@ -644,6 +644,25 @@ pub(crate) fn bind_value_with_type_column(
                 }
             }
         }
+        // A flat relationship has no value column: collect its properties as a map, as
+        // `{e: r}` does, and skip it where an OPTIONAL MATCH left all of them null.
+        ValueExpression::AggregateFunction { name, args, .. }
+            if name.eq_ignore_ascii_case("collect") =>
+        {
+            if let [ValueExpression::Variable(var)] = args.as_slice() {
+                let properties = entity_properties(var);
+                let bound = properties
+                    .iter()
+                    .map(|(_, p)| BooleanExpression::IsNotNull(p.clone()))
+                    .reduce(|a, b| BooleanExpression::Or(Box::new(a), Box::new(b)));
+                if let Some(bound) = bound {
+                    args[0] = ValueExpression::Case {
+                        whens: vec![(bound, ValueExpression::Map(properties))],
+                        otherwise: None,
+                    };
+                }
+            }
+        }
         _ => used_type_column |= bind_relationship_type(e, schema),
     });
     (expr, used_type_column)
