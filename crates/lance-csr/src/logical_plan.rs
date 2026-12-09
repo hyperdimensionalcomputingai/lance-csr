@@ -12,7 +12,6 @@ use crate::case_insensitive::{qualify_column, EqIgnoreCase};
 use crate::error::{GraphError, Result};
 use crate::{ast::*, GraphConfig};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use snafu::Location;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -659,100 +658,45 @@ impl<'a> LogicalPlanner<'a> {
         let mut relationships = Vec::new();
         let mut named_trail = false;
         let mut untyped_trail = false;
-        let mut edge_records_by_scope = Vec::new();
         query.for_each_query(&mut |scope| {
-            // A WITH can rename a typed edge before an optional hop reuses it. Such a
-            // hop does not require wildcard path records, just as if it kept its name.
-            let mut typed_in_scope = HashMap::new();
-            let has_optional = scope.with_clause.is_some()
-                && scope
-                    .all_reading_clauses()
-                    .any(|c| matches!(c, ReadingClause::Match(m) if m.optional));
-            let mut reuses_alias = false;
-            let mut reads_record = false;
-            for (with, clauses, filter) in scope.reading_stages() {
-                if let Some(with) = with {
-                    // A bare WITH carries the edge. Its consumers may need the record
-                    // under the new name, including another alias of the same edge.
-                    if has_optional && !reads_record {
-                        reads_record = with.items.iter().any(|item| {
-                            !matches!(item.expression, ValueExpression::Variable(_))
-                                && reads_edge_record(&item.expression, &typed_in_scope)
-                        });
-                    }
-                    typed_in_scope = carried_relationships(with, &typed_in_scope);
-                    if has_optional && !reads_record {
-                        reads_record = reads_edge_record(
-                            &(&with.order_by, &with.where_clause),
-                            &typed_in_scope,
-                        );
-                    }
-                }
-                for clause in clauses {
-                    if let ReadingClause::Match(m) = clause {
-                        for pattern in &m.patterns {
-                            if let GraphPattern::Path(path) = pattern {
-                                // The shared walk cannot bind a relationship variable.
-                                // Choose the inventory before splitting the path by type.
-                                if path.needs_trail_across_segments()
-                                    && path
-                                        .segments
-                                        .iter()
-                                        .any(|s| s.relationship.variable.is_some())
-                                {
-                                    named_trail = true;
-                                    untyped_trail |= path
-                                        .segments
-                                        .iter()
-                                        .any(|s| s.relationship.types.is_empty());
-                                }
-                                for segment in &path.segments {
-                                    let rel = &segment.relationship;
-                                    if let Some(var) = rel.variable.as_ref().filter(|_| {
-                                        scope.with_clause.is_some() && rel.length.is_none()
-                                    }) {
-                                        if let Some(original) =
-                                            typed_in_scope.get(&var.to_lowercase())
-                                        {
-                                            if m.optional {
-                                                reuses_alias |= !var.eq_ignore_case(original);
-                                                if rel.types.is_empty() {
-                                                    continue;
-                                                }
-                                            }
-                                        } else if !rel.types.is_empty() {
-                                            typed_in_scope.insert(var.to_lowercase(), var.as_str());
-                                        }
-                                    }
-                                    relationships.push(rel.clone());
-                                }
+            for clause in scope.all_reading_clauses() {
+                if let ReadingClause::Match(m) = clause {
+                    for pattern in &m.patterns {
+                        if let GraphPattern::Path(path) = pattern {
+                            // The shared walk cannot bind a relationship variable.
+                            // Choose the inventory before splitting the path by type.
+                            if path.needs_trail_across_segments()
+                                && path
+                                    .segments
+                                    .iter()
+                                    .any(|s| s.relationship.variable.is_some())
+                            {
+                                named_trail = true;
+                                untyped_trail |= path
+                                    .segments
+                                    .iter()
+                                    .any(|s| s.relationship.types.is_empty());
                             }
+                            relationships
+                                .extend(path.segments.iter().map(|s| s.relationship.clone()));
                         }
                     }
                 }
-                if has_optional && !reads_record {
-                    reads_record = reads_edge_record(&(clauses, filter), &typed_in_scope);
-                }
             }
-            edge_records_by_scope.push(
-                reuses_alias
-                    && (reads_record
-                        || reads_edge_record(
-                            &(&scope.return_clause, &scope.order_by),
-                            &typed_in_scope,
-                        )),
-            );
         });
         // A reused relationship variable takes its types from where it was written with them.
         let typed: HashSet<_> = relationships
             .iter()
             .filter(|r| !r.types.is_empty())
-            .filter_map(|r| r.variable.as_ref())
+            .filter_map(|r| r.variable.as_deref().map(str::to_lowercase))
             .collect();
         let untyped: Vec<_> = relationships
             .iter()
             .filter(|r| {
-                r.types.is_empty() && r.variable.as_ref().is_none_or(|v| !typed.contains(v))
+                r.types.is_empty()
+                    && r.variable
+                        .as_ref()
+                        .is_none_or(|v| !typed.contains(&v.to_lowercase()))
             })
             .collect();
         // An untyped relationship otherwise takes every configured type (`infer_labels`),
@@ -769,19 +713,10 @@ impl<'a> LogicalPlanner<'a> {
                     .iter_relationship_mappings()
                     .any(|(_, m)| m.source_label.is_none() || m.target_label.is_none()));
         self.rich_paths = crate::path_value::needs_values(query, self.config);
-        self.plan_query(query, &mut edge_records_by_scope.into_iter())
+        self.plan_query(query)
     }
 
-    fn plan_query(
-        &mut self,
-        query: &CypherQuery,
-        edge_records_by_scope: &mut impl Iterator<Item = bool>,
-    ) -> Result<LogicalOperator> {
-        // for_each_query visits each UNION branch in the same order as this recursion.
-        let inherited_rich_paths = self.rich_paths;
-        self.rich_paths |= edge_records_by_scope
-            .next()
-            .expect("one decision per query scope");
+    fn plan_query(&mut self, query: &CypherQuery) -> Result<LogicalOperator> {
         // Plan main MATCH clauses; the WHERE clause guides where traversal starts.
         let where_expr = query.where_clause.as_ref().map(|w| &w.expression);
         let mut plan = self.plan_reading_clauses(None, &query.reading_clauses, where_expr)?;
@@ -855,9 +790,9 @@ impl<'a> LogicalPlanner<'a> {
             let mut planner = LogicalPlanner::new(self.config)
                 .with_fan_out(self.fan_out)
                 .with_adjacency(self.adjacency);
-            planner.rich_paths = inherited_rich_paths;
+            planner.rich_paths = self.rich_paths;
             planner.wildcard_relationships = self.wildcard_relationships;
-            let right = planner.plan_query(&branch.query, edge_records_by_scope)?;
+            let right = planner.plan_query(&branch.query)?;
             self.entity_returns.append(&mut planner.entity_returns);
             plan = LogicalOperator::QueryUnion {
                 left: Box::new(plan),
@@ -1326,8 +1261,6 @@ impl<'a> LogicalPlanner<'a> {
 
     /// A relationship variable written again without a type (`(c)-[r]->(d)`) takes the types
     /// it was first written with, so its endpoints get labels and it plans as the same edge.
-    // shortcut: types are remembered by name for the whole query, even once WITH drops the
-    // variable; scope them like `variables` if a query reuses a name for a new relationship.
     fn reuse_relationship_types(&mut self, patterns: &[GraphPattern]) -> Result<Vec<GraphPattern>> {
         fn relationships(patterns: &mut [GraphPattern]) -> Vec<&mut RelationshipPattern> {
             patterns
@@ -1353,7 +1286,8 @@ impl<'a> LogicalPlanner<'a> {
                 continue;
             };
             let variable_length = rel.length.is_some();
-            if let Some(earlier_variable_length) = seen.insert(var.clone(), variable_length) {
+            if let Some(earlier_variable_length) = seen.insert(var.to_lowercase(), variable_length)
+            {
                 if variable_length || earlier_variable_length {
                     return Err(GraphError::UnsupportedFeature {
                         feature: format!(
@@ -1367,7 +1301,7 @@ impl<'a> LogicalPlanner<'a> {
         for rel in relationships(&mut patterns) {
             if let Some(var) = rel.variable.as_ref().filter(|_| !rel.types.is_empty()) {
                 self.relationship_types
-                    .entry(var.clone())
+                    .entry(var.to_lowercase())
                     .or_insert_with(|| rel.types.clone());
             }
         }
@@ -1376,7 +1310,7 @@ impl<'a> LogicalPlanner<'a> {
                 if let Some(types) = rel
                     .variable
                     .as_ref()
-                    .and_then(|v| self.relationship_types.get(v))
+                    .and_then(|v| self.relationship_types.get(&v.to_lowercase()))
                 {
                     rel.types = types.clone();
                 }
@@ -2837,7 +2771,7 @@ impl<'a> LogicalPlanner<'a> {
                             }
                         }
                         _ => {
-                            if let Some(types) = self.relationship_types.get(var) {
+                            if let Some(types) = self.relationship_types.get(&var.to_lowercase()) {
                                 let endpoints = types
                                     .iter()
                                     .flat_map(|t| self.config.relationship_mappings_for_type(t))
@@ -2924,6 +2858,7 @@ impl<'a> LogicalPlanner<'a> {
             };
         }
         self.seed_source = saved;
+        let mut relationship_types = HashMap::new();
         for item in &items {
             let alias = match (&item.alias, &item.expression) {
                 (Some(alias), ValueExpression::Variable(var)) => {
@@ -2933,9 +2868,6 @@ impl<'a> LogicalPlanner<'a> {
                     }
                     if let Some(label) = self.path_labels.get(var).cloned() {
                         self.path_labels.insert(alias.clone(), label);
-                    }
-                    if let Some(types) = self.relationship_types.get(var).cloned() {
-                        self.relationship_types.insert(alias.clone(), types);
                     }
                     Some(alias.clone())
                 }
@@ -2948,12 +2880,18 @@ impl<'a> LogicalPlanner<'a> {
                 (None, ValueExpression::Variable(var)) => Some(var.clone()),
                 (None, _) => None,
             };
+            if let (Some(alias), ValueExpression::Variable(var)) = (&alias, &item.expression) {
+                if let Some(types) = self.relationship_types.get(&var.to_lowercase()) {
+                    relationship_types.insert(alias.to_lowercase(), types.clone());
+                }
+            }
             let mut expression = item.expression.clone();
             if !matches!(expression, ValueExpression::Variable(_)) {
                 self.resolve_value(&mut expression);
             }
             projections.push(ProjectionItem { expression, alias });
         }
+        self.relationship_types = relationship_types;
         // Which outputs are lists of node ids: `collect(node)`, or such a list carried on.
         let mut node_lists = HashMap::new();
         for item in &items {
@@ -3030,84 +2968,36 @@ impl<'a> LogicalPlanner<'a> {
     }
 }
 
-fn carried_relationships<'a>(
-    with: &WithClause,
-    names: &HashMap<String, &'a str>,
-) -> HashMap<String, &'a str> {
-    with.items
-        .iter()
-        .filter_map(|item| {
-            let ValueExpression::Variable(var) = &item.expression else {
-                return None;
-            };
-            names
-                .get(&var.to_lowercase())
-                .map(|&original| (item.alias.as_ref().unwrap_or(var).to_lowercase(), original))
-        })
-        .collect()
-}
-
-fn visit_ast<'a>(
-    value: &'a Value,
-    object: &mut impl FnMut(&'a serde_json::Map<String, Value>) -> bool,
-) {
-    match value {
-        Value::Object(fields) if object(fields) => {
-            fields.values().for_each(|v| visit_ast(v, object))
-        }
-        Value::Array(items) => items.iter().for_each(|v| visit_ast(v, object)),
-        _ => {}
-    }
-}
-
-fn variable_argument<'a>(call: &'a Value, functions: &[&str]) -> Option<&'a str> {
-    let name = call.get("name")?.as_str()?;
-    let [arg] = call.get("args")?.as_array()?.as_slice() else {
-        return None;
-    };
-    if functions.iter().any(|f| name.eq_ignore_ascii_case(f)) {
-        arg.get("Variable")?.as_str()
-    } else {
-        None
-    }
-}
-
-/// A property or direct type/labels call can read the flat relationship columns.
-/// A whole value, including one nested inside an aggregate, needs an edge record.
-fn reads_edge_record(expressions: &impl Serialize, names: &HashMap<String, &str>) -> bool {
-    if names.is_empty() {
-        return false;
-    }
-    let Ok(ast) = serde_json::to_value(expressions) else {
-        return true;
-    };
-    let mut whole = false;
-    visit_ast(&ast, &mut |fields| {
-        if fields
-            .get("ScalarFunction")
-            .and_then(|call| variable_argument(call, &["type", "labels"]))
-            .is_some()
-            || fields
-                .get("AggregateFunction")
-                .and_then(|call| variable_argument(call, &["count"]))
-                .is_some()
-        {
-            return false;
-        }
-        whole |= fields
-            .get("Variable")
-            .and_then(Value::as_str)
-            .is_some_and(|v| names.contains_key(&v.to_lowercase()));
-        !whole
-    });
-    whole
-}
-
 /// Whether `query` reads a node or relationship variable whole (`RETURN a`, `collect(r)`)
 /// rather than only its properties. An untyped relationship's route returns those as
 /// records with every label's properties; typed alternation returns columns. A direct
 /// type or labels call on an unshadowed fixed-length relationship needs only its type.
 fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> bool {
+    use serde_json::Value;
+
+    fn visit<'a>(
+        value: &'a Value,
+        object: &mut impl FnMut(&'a serde_json::Map<String, Value>) -> bool,
+    ) {
+        match value {
+            Value::Object(fields) if object(fields) => {
+                fields.values().for_each(|v| visit(v, object))
+            }
+            Value::Array(items) => items.iter().for_each(|v| visit(v, object)),
+            _ => {}
+        }
+    }
+    fn kind_argument(call: &Value) -> Option<&str> {
+        let name = call.get("name")?.as_str()?;
+        let [arg] = call.get("args")?.as_array()?.as_slice() else {
+            return None;
+        };
+        if name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("labels") {
+            arg.get("Variable")?.as_str()
+        } else {
+            None
+        }
+    }
     let Ok(ast) = serde_json::to_value(query) else {
         return true;
     };
@@ -3117,7 +3007,7 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> 
         .collect();
     let mut bound = HashSet::new();
     let mut read = HashSet::new();
-    visit_ast(&ast, &mut |fields| {
+    visit(&ast, &mut |fields| {
         if let Some(var) = fields.get("Variable").and_then(Value::as_str) {
             read.insert(var);
         }
@@ -3145,10 +3035,10 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> 
     }
     let bound: HashSet<_> = bound.into_iter().map(str::to_lowercase).collect();
     let mut whole = false;
-    visit_ast(&ast, &mut |fields| {
+    visit(&ast, &mut |fields| {
         if fields
             .get("ScalarFunction")
-            .and_then(|call| variable_argument(call, &["type", "labels"]))
+            .and_then(kind_argument)
             .is_some_and(|v| kinds.contains(&v.to_lowercase()))
         {
             return false;
@@ -4457,56 +4347,6 @@ mod tests {
         LogicalPlanner::new(&config)
             .plan(&parse_cypher_query(query).unwrap())
             .unwrap()
-    }
-
-    #[test]
-    fn optional_edge_records_follow_with_consumers() {
-        let prefix = "MATCH (n:Computer) MATCH (a:Computer)-[r:AUTH]->(b) \
-                      WITH n, r AS edge, r AS sibling OPTIONAL MATCH (n)-[edge]->(x)";
-        for (tail, record) in [
-            ("WITH edge AS next RETURN collect(next)", true),
-            ("RETURN collect(SIBLING)", true),
-            ("WITH edge.src AS edge RETURN collect(edge)", false),
-            ("RETURN type(edge), labels(edge), count(edge)", false),
-        ] {
-            let plan = computer_plan(&format!("{prefix} {tail}"));
-            assert_eq!(format!("{plan:?}").contains("PathMatch"), record, "{tail}");
-        }
-        // An unrenamed typed relationship keeps its existing flat RETURN columns.
-        let plan = computer_plan(
-            "MATCH (a:Computer)-[r:AUTH]->(b) WITH a,r \
-                                  OPTIONAL MATCH (a)-[r]->(x) RETURN r",
-        );
-        assert!(!format!("{plan:?}").contains("PathMatch"));
-        let union = computer_plan(&format!(
-            "{prefix} RETURN size(collect(edge)) AS n UNION ALL \
-             MATCH (a:Computer)-[r:AUTH]->(b) RETURN count(r) AS n"
-        ));
-        let LogicalOperator::QueryUnion { left, right, .. } = union else {
-            panic!("expected UNION");
-        };
-        assert!(format!("{left:?}").contains("PathMatch"));
-        assert!(!format!("{right:?}").contains("PathMatch"));
-    }
-
-    #[test]
-    fn optional_relationship_key_follows_with_scope() {
-        for (original, projection, pattern, expected) in [
-            ("r", "r AS edge, b", "edge", vec!["b__host_id", "edge"]),
-            ("edge", "b", "edge:AUTH", vec!["b__host_id"]),
-        ] {
-            let plan = computer_plan(&format!(
-                "MATCH (a:Computer)-[{original}:AUTH]->(b) WITH {projection} \
-                 OPTIONAL MATCH (x)-[{pattern}]->(b) RETURN x.host_id"
-            ));
-            let LogicalOperator::Project { input, .. } = plan else {
-                panic!("expected projection")
-            };
-            let LogicalOperator::OptionalMatch { keys, .. } = *input else {
-                panic!("expected optional match")
-            };
-            assert_eq!(keys, expected);
-        }
     }
 
     /// The variable a plan's traversal starts from, and whether its scan is narrowed by

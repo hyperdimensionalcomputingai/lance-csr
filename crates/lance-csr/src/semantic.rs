@@ -27,6 +27,7 @@ pub struct SemanticAnalyzer {
     current_scope: ScopeType,
     catalog: Option<Arc<dyn crate::GraphSourceCatalog>>,
     expression_types: HashMap<String, ExpressionType>,
+    unsupported_relationship_reuse: Option<GraphError>,
 }
 
 /// Information about a variable in the query
@@ -78,6 +79,7 @@ impl SemanticAnalyzer {
             current_scope: ScopeType::Match,
             catalog: None,
             expression_types: HashMap::new(),
+            unsupported_relationship_reuse: None,
         }
     }
 
@@ -200,6 +202,11 @@ impl SemanticAnalyzer {
             }
         }
 
+        // Keep this error typed instead of wrapping it in the combined planning error.
+        if let Some(error) = self.unsupported_relationship_reuse.take() {
+            return Err(error);
+        }
+
         // Phase 7: Schema validation
         self.validate_schema(&mut warnings);
 
@@ -296,12 +303,9 @@ impl SemanticAnalyzer {
                 for segment in &path.segments {
                     // Validate relationship length constraints if present
                     self.validate_length_range(&segment.relationship)?;
-                    // Register relationship variable if present
                     if let Some(rel_var) = &segment.relationship.variable {
                         self.register_relationship_variable(rel_var, &segment.relationship)?;
                     }
-
-                    // Register end node
                     self.register_node_variable(&segment.end_node)?;
                 }
                 if let Some(path_var) = path
@@ -383,6 +387,20 @@ impl SemanticAnalyzer {
                 return Err(GraphError::PlanError {
                     message: format!("Variable '{}' redefined with different type", var_name),
                     location: snafu::Location::new(file!(), line!(), column!()),
+                });
+            }
+            // WITH preserves the original binding's name in VariableInfo.
+            let original = &existing.name;
+            if original.to_lowercase() != var_name_lower {
+                self.unsupported_relationship_reuse.get_or_insert_with(|| {
+                    GraphError::UnsupportedFeature {
+                        feature: format!(
+                            "A relationship alias from `WITH` can’t be used in a later pattern. \
+                             Keep `{}` in `WITH` and use it as the relationship variable.",
+                            original.replace('`', "``")
+                        ),
+                        location: snafu::Location::new(file!(), line!(), column!()),
+                    }
                 });
             }
             for rel_type in &rel.types {
@@ -1237,6 +1255,33 @@ mod tests {
             .analyze(&query, &HashMap::new())
             .unwrap();
         assert!(result.errors.iter().any(|e| e.contains("UNION branch")));
+    }
+
+    #[test]
+    fn renamed_relationship_is_rejected_only_in_a_pattern() {
+        let first = "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) ";
+        let analyze = |query: &str| {
+            let query = crate::parser::parse_cypher_query(query).unwrap();
+            SemanticAnalyzer::new(test_config()).analyze(&query, &HashMap::new())
+        };
+        for query in [
+            format!("{first}WITH n, r AS e WITH n, e AS edge MATCH (n)-[edge]->(x) RETURN x"),
+            format!("{first}WITH n, r AS edge RETURN [(n)-[edge]->(x) | x.id] AS ids"),
+            format!(
+                "RETURN 1 AS id UNION {first}WITH n, r AS edge \
+                     WHERE EXISTS {{ MATCH (n)-[edge]->(x) }} RETURN n.id AS id"
+            ),
+        ] {
+            let error = analyze(&query).unwrap_err();
+            assert!(matches!(error, GraphError::UnsupportedFeature { .. }));
+            assert_eq!(
+                error.to_string(),
+                "Unsupported Cypher feature: A relationship alias from `WITH` can’t be used \
+                 in a later pattern. Keep `r` in `WITH` and use it as the relationship variable."
+            );
+        }
+        let rebound = format!("{first}WITH n, r AS edge WITH n MATCH (n)-[edge]->(x) RETURN x");
+        assert!(analyze(&rebound).unwrap().errors.is_empty());
     }
 
     // Helper: analyze a query that only has a single RETURN expression
