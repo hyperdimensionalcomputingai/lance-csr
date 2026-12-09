@@ -4,15 +4,19 @@ on:
     branches:
       - main
     paths:
-      - crates/**
+      - crates/lance-csr/**
+      - crates/lance-csr-benches/**
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/style.yml
   pull_request:
     paths:
-      - crates/**
+      - crates/lance-csr/**
+      - crates/lance-csr-benches/**
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/style.yml
 
 concurrency:
