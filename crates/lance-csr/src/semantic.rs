@@ -385,6 +385,18 @@ impl SemanticAnalyzer {
                     location: snafu::Location::new(file!(), line!(), column!()),
                 });
             }
+            // `WITH r AS edge` keeps the original name. Reusing the new name in a
+            // pattern would need every planning step to follow the rename.
+            if existing.name.to_lowercase() != var_name_lower {
+                return Err(GraphError::UnsupportedFeature {
+                    feature: format!(
+                        "reusing relationship '{var_name}' in a pattern after WITH renamed it; \
+                         keep its original name (WITH {0}) and use [{0}]",
+                        existing.name
+                    ),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                });
+            }
             for rel_type in &rel.types {
                 if !existing.labels.contains(rel_type) {
                     existing.labels.push(rel_type.clone());
@@ -1237,6 +1249,39 @@ mod tests {
             .analyze(&query, &HashMap::new())
             .unwrap();
         assert!(result.errors.iter().any(|e| e.contains("UNION branch")));
+    }
+
+    #[test]
+    fn renamed_relationship_is_rejected_only_in_a_pattern() {
+        let first = "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) ";
+        let errors = |tail: &str| {
+            let query = crate::parser::parse_cypher_query(&format!("{first}{tail}")).unwrap();
+            SemanticAnalyzer::new(test_config())
+                .analyze(&query, &HashMap::new())
+                .unwrap()
+                .errors
+        };
+        for tail in [
+            "WITH n, r AS edge MATCH (n)-[edge]->(x) RETURN x",
+            "WITH n, r AS edge OPTIONAL MATCH (n)-[edge:KNOWS]->(x) RETURN x",
+            "WITH n, r AS e WITH n, e AS edge MATCH (n)-[edge]->(x) RETURN x",
+        ] {
+            let errors = errors(tail);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("keep its original name (WITH r)")),
+                "{tail}: {errors:?}"
+            );
+        }
+        for tail in [
+            "WITH n, r OPTIONAL MATCH (n)-[r]->(x) RETURN x",
+            "WITH n, r AS R MATCH (n)-[r]->(x) RETURN x",
+            "WITH r AS edge WHERE edge.src_id > 0 RETURN type(edge) AS t, collect(edge) AS all",
+            "WITH n, r AS edge WITH n MATCH (n)-[edge]->(x) RETURN x",
+        ] {
+            assert_eq!(errors(tail), Vec::<String>::new(), "{tail}");
+        }
     }
 
     // Helper: analyze a query that only has a single RETURN expression

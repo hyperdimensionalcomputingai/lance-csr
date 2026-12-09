@@ -164,7 +164,7 @@ def test_reused_relationship_variable_keeps_its_pair(use_csr, pairs, own_columns
         first + "MATCH (y)<-[c:CITED_IN]-(x)",
         first + "MATCH (x)-[c]->(d)",
         first + "OPTIONAL MATCH (x)-[c]->(d)",
-        first + "WITH c AS edge, d OPTIONAL MATCH (x)-[edge]->(d) WITH edge AS c, x",
+        first + "WITH c, d OPTIONAL MATCH (x)-[c]->(d) WITH c, x",
         first + "WITH c MATCH (x)-[c]->(y)",
         "MATCH (s)-[c:CITED_IN]->(d:Document), (x)-[c]->(y)",
     ):
@@ -240,9 +240,9 @@ def test_optional_reuses_the_bound_citation(use_csr):
             for name, page in sources
         ]
     query = (
-        "MATCH p=(s)-[c:CITED_IN]->(d:Document) WITH p, s, c AS edge, d "
-        "OPTIONAL MATCH (x)-[edge]->(d) WHERE edge.page = 8 "
-        "RETURN s.name AS source, edge.page AS page, x.name AS found "
+        "MATCH p=(s)-[c:CITED_IN]->(d:Document) WITH p, s, c, d "
+        "OPTIONAL MATCH (x)-[c]->(d) WHERE c.page = 8 "
+        "RETURN s.name AS source, c.page AS page, x.name AS found "
         "ORDER BY page, source"
     )
     assert engine.execute(query).to_pylist() == [

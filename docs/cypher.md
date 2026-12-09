@@ -83,8 +83,6 @@ A fixed-length relationship variable carried into an `OPTIONAL MATCH` keeps its 
 For example, after `MATCH (s)-[c:CITED_IN]->(d)`, the pattern
 `OPTIONAL MATCH (x)-[c]->(d)` binds `x` to the source of that citation. If the optional
 clause's `WHERE` rejects the citation, the row keeps `s`, `c` and `d`, with `x` null.
-After `WITH c AS edge`, `collect(edge)` collects the original citations, including
-the citation from an outer row whose optional hop found no match.
 
 ### `UNION` and `UNION ALL`
 
@@ -207,12 +205,16 @@ RETURN length(p), nodes(p)
   comma-separated paths in the same `MATCH` do not share history. A path such as
   `(a)-[r]->(b)<-[:T*1..2]-(c)` also keeps track of the edge bound to `r` when returning `type(r)` or `labels(r)`.
 - **Reusing a relationship variable:** writing a bound variable again (such as `(a)-[r:KNOWS]->(b), (c)-[r]->(d)`,
-  in a later `MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type may be omitted; a
-  conflicting type matches nothing. Undirected reuse can match either orientation allowed by the labels.
+  in a later `MATCH` or `OPTIONAL MATCH`, or after `WITH r`) matches that same edge (`c = a`, `d = b`). The type
+  may be omitted; a conflicting type matches nothing. Undirected reuse can match either orientation allowed by the labels.
   When the two node tables differ, directed reuse follows the relationship's
   registered direction. Within a single node table, a directed reuse after an undirected first match follows
   the traversed direction. Reusing a relationship variable inside a
   variable-length segment is unsupported.
+- **Renamed relationships:** a relationship renamed by `WITH` (`WITH r AS edge`) can't be reused in a later
+  pattern; `MATCH (n)-[edge]->(x)` raises `ValueError`. Keep the original name instead: `WITH r` and
+  `MATCH (n)-[r]->(x)`. The new name works everywhere else, such as `edge.w`, `type(edge)` and
+  `count(edge)`.
 - **`count(r)`:** counts rows where `r` matched (an unmatched `OPTIONAL MATCH` counts `0`). `count(DISTINCT r)`
   compares all of `r`'s columns, so identical parallel edges count once.
 
