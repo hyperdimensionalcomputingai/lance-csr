@@ -290,7 +290,10 @@ ProjectionExec: expr=[p__length@6 as length(p)]
 
 CSR neighbours don't carry edge identity or properties, but `MATCH p = ...` with `relationships(p)` needs both,
 and parallel edges must stay distinct even through `collect()` and `UNWIND`. `PathMatchExec` chooses between two
-execution routes at planning time:
+execution routes at planning time. Both read the start node from its ID column when available. In
+`WITH b MATCH (b)-[r]->(x)`, `b` can instead arrive as a node record. The walk uses the record's ID only
+when its label matches the expected node table, since two tables can share an ID. A null start node
+produces no paths.
 
 - **CSR walk (`PathMatchExec: p csr walk`):** used for trail patterns when a CSR exists for every relationship
   type and direction traversed. Only the participating node tables are scanned into a node inventory. The walk

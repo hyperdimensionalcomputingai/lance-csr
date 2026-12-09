@@ -203,8 +203,9 @@ unrolled into the sequences of types whose endpoint labels chain, and each seque
 Combinations that the configuration can't pin down are an error rather than a guess: joining an edge type to the
 wrong node table silently matches wrong rows whenever two labels share ids.
 
-An untyped relationship branches the same way: it takes every configured type, and branching keeps the types
-whose endpoint labels fit, labelling each unlabeled end per branch. For a fixed-length relationship,
+The planner tracks typed relationship variables separately in each `UNION` arm and carries them through
+`WITH` only when projected. A fresh untyped relationship branches over every configured type whose endpoint
+labels fit, labelling each unlabeled end per branch. For a fixed-length relationship,
 `type(r)` and `labels(r)` can read the type already known in each branch. These calls keep the
 inventory route when an unnamed path binds a relationship variable and a variable-length
 segment could reuse another segment's edge. A separate read of the whole relationship still needs its record.
