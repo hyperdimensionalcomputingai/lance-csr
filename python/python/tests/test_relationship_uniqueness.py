@@ -81,6 +81,84 @@ def test_reused_relationship_variable_is_the_same_edge(use_csr, query, expected)
     assert engine.execute(query).to_pylist() == expected
 
 
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("edge", ["edge", "edge:KNOWS"])
+def test_optional_collects_the_bound_relationship_alias(use_csr, edge):
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
+    query = (
+        "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) WITH n, r AS edge "
+        f"OPTIONAL MATCH (n)-[{edge}]->(x) "
+    )
+
+    # Each of the four people is paired with both edges before the optional hop.
+    # Only the edge's own source can supply x. The other rows keep their edge.
+    def weights(edges):
+        return sorted(edge["__lance_csr_properties"]["w"] for edge in edges)
+
+    (row,) = engine.execute(query + "RETURN collect(edge) AS edges").to_pylist()
+    assert weights(row["edges"]) == [10] * 4 + [20] * 4
+    rows = engine.execute(
+        query + "RETURN x.id AS target, collect(edge) AS edges"
+    ).to_pylist()
+    assert {row["target"]: weights(row["edges"]) for row in rows} == {
+        2: [10],
+        3: [20],
+        None: [10, 10, 10, 20, 20, 20],
+    }
+    (counts,) = engine.execute(
+        query + "RETURN type(edge) AS kind, labels(edge) AS labels, "
+        "count(edge) AS rows, count(DISTINCT edge) AS edges"
+    ).to_pylist()
+    assert counts == {"kind": "KNOWS", "labels": ["KNOWS"], "rows": 8, "edges": 2}
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_optional_shares_only_a_nullable_relationship(use_csr):
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS}, use_csr=use_csr)
+    query = (
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->(b) "
+        "WITH a.name AS name, r AS edge OPTIONAL MATCH (x)-[edge]->(y) "
+        "RETURN name, x.name AS found ORDER BY name"
+    )
+    assert engine.execute(query).to_pylist() == [
+        {"name": name, "found": name if name in ("A", "C") else None} for name in "ABCD"
+    ]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_optional_reuse_preserves_all_wildcard_types(use_csr):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .rel_table("KNOWS", "Person", "Person", "src", "dst")
+        .rel_table("FOLLOWS", "Person", "Person", "src", "dst")
+        .build()
+    )
+    engine = CypherEngine(
+        config,
+        {
+            "Person": PEOPLE,
+            "KNOWS": KNOWS,
+            "FOLLOWS": pa.table({"src": [4], "dst": [2]}),
+        },
+        use_csr=use_csr,
+    )
+    for prefix in ("MATCH ", "MATCH p = "):
+        query = (
+            prefix + "(s:Person)-[r]->(d:Person) OPTIONAL MATCH (x)-[r]->(d) "
+            "RETURN s.id AS s, x.id AS x ORDER BY s"
+        )
+        assert engine.execute(query).to_pylist() == [
+            {"s": i, "x": i} for i in (1, 3, 4)
+        ]
+    # r_ and r have overlapping physical column prefixes.
+    query = (
+        "MATCH (r_:Person)-[r:KNOWS]->(b) OPTIONAL MATCH (r_)-[r]->(b) "
+        "RETURN r_.id AS source ORDER BY source"
+    )
+    assert engine.execute(query).to_pylist() == [{"source": 1}, {"source": 3}]
+
+
 def test_reused_relationship_variable_rejects_variable_length():
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN})
     with pytest.raises(Exception, match="variable-length segment"):

@@ -302,7 +302,7 @@ impl DataFusionPlanner {
 
         if !has_aggregates {
             let input_plan = self.build_operator(ctx, input)?;
-            return self.build_simple_project(input_plan, projections);
+            return self.build_simple_project(input_plan, projections, None);
         }
         if let Some(plan) = self.try_build_two_hop_count(ctx, input, projections)? {
             return Ok(plan);
@@ -391,13 +391,41 @@ impl DataFusionPlanner {
         &self,
         input_plan: LogicalPlan,
         projections: &[ProjectionItem],
+        edge_fields: Option<
+            &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        >,
     ) -> Result<LogicalPlan> {
         let schema = input_plan.schema().clone();
         let mut exprs: Vec<datafusion::logical_expr::Expr> = Vec::new();
+        let mut seed_columns = std::collections::HashSet::new();
         for p in projections {
             if let Some(columns) = Self::entity_columns(&schema, &p.expression, p.alias.as_deref())
             {
-                exprs.extend(columns);
+                if let (Some(fields), crate::ast::ValueExpression::Variable(var)) =
+                    (edge_fields, &p.expression)
+                {
+                    let prefix = crate::case_insensitive::qualify_column(var, "");
+                    let keep = fields.get(&prefix);
+                    // Select the columns of each binding before combining them. A node
+                    // named c_ keeps c___id even when the edge c is narrowed.
+                    exprs.extend(columns.into_iter().filter(|expr| {
+                        let name = expr.schema_name().to_string();
+                        let needed = keep.is_none_or(|fields| {
+                            name.strip_prefix(&prefix)
+                                .is_none_or(|field| fields.contains(field))
+                        });
+                        needed && seed_columns.insert(name)
+                    }));
+                } else {
+                    exprs.extend(columns);
+                }
+                continue;
+            }
+            if edge_fields.is_some()
+                && p.alias
+                    .as_ref()
+                    .is_some_and(|a| !seed_columns.insert(a.to_lowercase()))
+            {
                 continue;
             }
             let expr = self.value_expr(&p.expression, &schema)?;
@@ -422,9 +450,22 @@ impl DataFusionPlanner {
         &self,
         ctx: &mut PlanningContext,
         input: &LogicalOperator,
+        edge_fields: Option<
+            &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        >,
     ) -> Result<LogicalPlan> {
-        let input_plan = self.build_operator(ctx, input)?;
-        LogicalPlanBuilder::from(input_plan)
+        let plan = if let Some(fields) = edge_fields {
+            let LogicalOperator::Project { input, projections } = input else {
+                return Err(crate::error::GraphError::internal(
+                    "optional seed requires a binding projection",
+                ));
+            };
+            let input_plan = self.build_operator(ctx, input)?;
+            self.build_simple_project(input_plan, projections, Some(fields))?
+        } else {
+            self.build_operator(ctx, input)?
+        };
+        LogicalPlanBuilder::from(plan)
             .distinct()
             .map_err(|e| self.plan_error("Failed to build distinct", e))?
             .build()

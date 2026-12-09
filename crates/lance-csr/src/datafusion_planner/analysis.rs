@@ -285,6 +285,23 @@ pub(crate) fn bound_relationship_types(op: &LogicalOperator, variable: &str) -> 
                 _ => None,
             })
             .unwrap_or_default(),
+        LogicalOperator::PathMatch { input, path, .. } => {
+            let earlier = bound_relationship_types(input, variable);
+            if !earlier.is_empty() {
+                return earlier;
+            }
+            path.segments
+                .iter()
+                .find(|s| {
+                    s.relationship.length.is_none()
+                        && s.relationship
+                            .variable
+                            .as_deref()
+                            .is_some_and(|v| v.eq_ignore_case(variable))
+                })
+                .map(|s| s.relationship.types.clone())
+                .unwrap_or_default()
+        }
         LogicalOperator::Union { inputs } => inputs
             .iter()
             .flat_map(|input| bound_relationship_types(input, variable))
@@ -314,8 +331,8 @@ pub(crate) fn bound_relationship_types(op: &LogicalOperator, variable: &str) -> 
         | LogicalOperator::Limit { input, .. }
         | LogicalOperator::Offset { input, .. }
         | LogicalOperator::Distinct { input }
+        | LogicalOperator::OptionalEdgeSeed { input, .. }
         | LogicalOperator::VariableLengthExpand { input, .. }
-        | LogicalOperator::PathMatch { input, .. }
         | LogicalOperator::ShortestPath { input, .. }
         | LogicalOperator::ListComprehension { input, .. }
         | LogicalOperator::PathExists { input, .. } => bound_relationship_types(input, variable),
@@ -443,7 +460,8 @@ fn analyze_operator(
         | LogicalOperator::Sort { input, .. }
         | LogicalOperator::Limit { input, .. }
         | LogicalOperator::Offset { input, .. }
-        | LogicalOperator::Distinct { input } => {
+        | LogicalOperator::Distinct { input }
+        | LogicalOperator::OptionalEdgeSeed { input, .. } => {
             analyze_operator(input, analysis, rel_counter, types)?;
         }
         LogicalOperator::Join { left, right, .. }

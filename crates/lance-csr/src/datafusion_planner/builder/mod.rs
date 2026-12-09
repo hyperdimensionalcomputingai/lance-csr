@@ -70,7 +70,10 @@ impl DataFusionPlanner {
             LogicalOperator::Project { input, projections } => {
                 self.build_project(ctx, input, projections)
             }
-            LogicalOperator::Distinct { input } => self.build_distinct(ctx, input),
+            LogicalOperator::Distinct { input } => self.build_distinct(ctx, input, None),
+            LogicalOperator::OptionalEdgeSeed { input, fields } => {
+                self.build_distinct(ctx, input, Some(fields))
+            }
             LogicalOperator::Sort { input, sort_items } => self.build_sort(ctx, input, sort_items),
             LogicalOperator::Limit { input, count } => self.build_limit(ctx, input, count),
             LogicalOperator::Offset { input, offset } => self.build_offset(ctx, input, offset),

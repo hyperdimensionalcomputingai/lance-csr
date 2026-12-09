@@ -79,6 +79,13 @@ produces zero rows with columns for the possible tables' primary keys and config
 For a pattern that can match several node tables, project the properties you need (for example,
 `RETURN b.id`). A whole-node projection needs to identify the table each result belongs to.
 
+A fixed-length relationship variable carried into an `OPTIONAL MATCH` keeps its original edge.
+For example, after `MATCH (s)-[c:CITED_IN]->(d)`, the pattern
+`OPTIONAL MATCH (x)-[c]->(d)` binds `x` to the source of that citation. If the optional
+clause's `WHERE` rejects the citation, the row keeps `s`, `c` and `d`, with `x` null.
+After `WITH c AS edge`, `collect(edge)` collects the original citations, including
+the citation from an outer row whose optional hop found no match.
+
 ### `UNION` and `UNION ALL`
 
 `UNION` removes duplicate rows; `UNION ALL` keeps them. Each branch has its own variable scope, `ORDER BY`,
