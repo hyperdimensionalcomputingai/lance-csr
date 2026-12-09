@@ -688,12 +688,15 @@ impl<'a> LogicalPlanner<'a> {
         let typed: HashSet<_> = relationships
             .iter()
             .filter(|r| !r.types.is_empty())
-            .filter_map(|r| r.variable.as_ref())
+            .filter_map(|r| r.variable.as_deref().map(str::to_lowercase))
             .collect();
         let untyped: Vec<_> = relationships
             .iter()
             .filter(|r| {
-                r.types.is_empty() && r.variable.as_ref().is_none_or(|v| !typed.contains(v))
+                r.types.is_empty()
+                    && r.variable
+                        .as_ref()
+                        .is_none_or(|v| !typed.contains(&v.to_lowercase()))
             })
             .collect();
         // An untyped relationship otherwise takes every configured type (`infer_labels`),
@@ -1258,8 +1261,6 @@ impl<'a> LogicalPlanner<'a> {
 
     /// A relationship variable written again without a type (`(c)-[r]->(d)`) takes the types
     /// it was first written with, so its endpoints get labels and it plans as the same edge.
-    // shortcut: types are remembered by name for the whole query, even once WITH drops the
-    // variable; scope them like `variables` if a query reuses a name for a new relationship.
     fn reuse_relationship_types(&mut self, patterns: &[GraphPattern]) -> Result<Vec<GraphPattern>> {
         fn relationships(patterns: &mut [GraphPattern]) -> Vec<&mut RelationshipPattern> {
             patterns
@@ -1285,7 +1286,8 @@ impl<'a> LogicalPlanner<'a> {
                 continue;
             };
             let variable_length = rel.length.is_some();
-            if let Some(earlier_variable_length) = seen.insert(var.clone(), variable_length) {
+            if let Some(earlier_variable_length) = seen.insert(var.to_lowercase(), variable_length)
+            {
                 if variable_length || earlier_variable_length {
                     return Err(GraphError::UnsupportedFeature {
                         feature: format!(
@@ -1299,7 +1301,7 @@ impl<'a> LogicalPlanner<'a> {
         for rel in relationships(&mut patterns) {
             if let Some(var) = rel.variable.as_ref().filter(|_| !rel.types.is_empty()) {
                 self.relationship_types
-                    .entry(var.clone())
+                    .entry(var.to_lowercase())
                     .or_insert_with(|| rel.types.clone());
             }
         }
@@ -1308,7 +1310,7 @@ impl<'a> LogicalPlanner<'a> {
                 if let Some(types) = rel
                     .variable
                     .as_ref()
-                    .and_then(|v| self.relationship_types.get(v))
+                    .and_then(|v| self.relationship_types.get(&v.to_lowercase()))
                 {
                     rel.types = types.clone();
                 }
@@ -2769,7 +2771,7 @@ impl<'a> LogicalPlanner<'a> {
                             }
                         }
                         _ => {
-                            if let Some(types) = self.relationship_types.get(var) {
+                            if let Some(types) = self.relationship_types.get(&var.to_lowercase()) {
                                 let endpoints = types
                                     .iter()
                                     .flat_map(|t| self.config.relationship_mappings_for_type(t))
@@ -2856,6 +2858,7 @@ impl<'a> LogicalPlanner<'a> {
             };
         }
         self.seed_source = saved;
+        let mut relationship_types = HashMap::new();
         for item in &items {
             let alias = match (&item.alias, &item.expression) {
                 (Some(alias), ValueExpression::Variable(var)) => {
@@ -2865,9 +2868,6 @@ impl<'a> LogicalPlanner<'a> {
                     }
                     if let Some(label) = self.path_labels.get(var).cloned() {
                         self.path_labels.insert(alias.clone(), label);
-                    }
-                    if let Some(types) = self.relationship_types.get(var).cloned() {
-                        self.relationship_types.insert(alias.clone(), types);
                     }
                     Some(alias.clone())
                 }
@@ -2880,12 +2880,18 @@ impl<'a> LogicalPlanner<'a> {
                 (None, ValueExpression::Variable(var)) => Some(var.clone()),
                 (None, _) => None,
             };
+            if let (Some(alias), ValueExpression::Variable(var)) = (&alias, &item.expression) {
+                if let Some(types) = self.relationship_types.get(&var.to_lowercase()) {
+                    relationship_types.insert(alias.to_lowercase(), types.clone());
+                }
+            }
             let mut expression = item.expression.clone();
             if !matches!(expression, ValueExpression::Variable(_)) {
                 self.resolve_value(&mut expression);
             }
             projections.push(ProjectionItem { expression, alias });
         }
+        self.relationship_types = relationship_types;
         // Which outputs are lists of node ids: `collect(node)`, or such a list carried on.
         let mut node_lists = HashMap::new();
         for item in &items {

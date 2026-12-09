@@ -27,6 +27,7 @@ pub struct SemanticAnalyzer {
     current_scope: ScopeType,
     catalog: Option<Arc<dyn crate::GraphSourceCatalog>>,
     expression_types: HashMap<String, ExpressionType>,
+    unsupported_relationship_reuse: Option<GraphError>,
 }
 
 /// Information about a variable in the query
@@ -78,6 +79,7 @@ impl SemanticAnalyzer {
             current_scope: ScopeType::Match,
             catalog: None,
             expression_types: HashMap::new(),
+            unsupported_relationship_reuse: None,
         }
     }
 
@@ -200,6 +202,11 @@ impl SemanticAnalyzer {
             }
         }
 
+        // Keep this error typed instead of wrapping it in the combined planning error.
+        if let Some(error) = self.unsupported_relationship_reuse.take() {
+            return Err(error);
+        }
+
         // Phase 7: Schema validation
         self.validate_schema(&mut warnings);
 
@@ -296,12 +303,10 @@ impl SemanticAnalyzer {
                 for segment in &path.segments {
                     // Validate relationship length constraints if present
                     self.validate_length_range(&segment.relationship)?;
-                    // The end node first: a rejected relationship must not also leave it
-                    // undefined, which would add a misleading error for later clauses.
-                    self.register_node_variable(&segment.end_node)?;
                     if let Some(rel_var) = &segment.relationship.variable {
                         self.register_relationship_variable(rel_var, &segment.relationship)?;
                     }
+                    self.register_node_variable(&segment.end_node)?;
                 }
                 if let Some(path_var) = path
                     .variable
@@ -384,16 +389,18 @@ impl SemanticAnalyzer {
                     location: snafu::Location::new(file!(), line!(), column!()),
                 });
             }
-            // `WITH r AS edge` keeps the original name. Reusing the new name in a
-            // pattern would need every planning step to follow the rename.
-            if existing.name.to_lowercase() != var_name_lower {
-                return Err(GraphError::UnsupportedFeature {
-                    feature: format!(
-                        "reusing relationship '{var_name}' in a pattern after WITH renamed it; \
-                         keep its original name (WITH {0}) and use [{0}]",
-                        existing.name
-                    ),
-                    location: snafu::Location::new(file!(), line!(), column!()),
+            // WITH preserves the original binding's name in VariableInfo.
+            let original = &existing.name;
+            if original.to_lowercase() != var_name_lower {
+                self.unsupported_relationship_reuse.get_or_insert_with(|| {
+                    GraphError::UnsupportedFeature {
+                        feature: format!(
+                            "A relationship alias from `WITH` can’t be used in a later pattern. \
+                             Keep `{}` in `WITH` and use it as the relationship variable.",
+                            original.replace('`', "``")
+                        ),
+                        location: snafu::Location::new(file!(), line!(), column!()),
+                    }
                 });
             }
             for rel_type in &rel.types {
@@ -1253,37 +1260,28 @@ mod tests {
     #[test]
     fn renamed_relationship_is_rejected_only_in_a_pattern() {
         let first = "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) ";
-        let errors = |tail: &str| {
-            let query = crate::parser::parse_cypher_query(&format!("{first}{tail}")).unwrap();
-            SemanticAnalyzer::new(test_config())
-                .analyze(&query, &HashMap::new())
-                .unwrap()
-                .errors
+        let analyze = |query: &str| {
+            let query = crate::parser::parse_cypher_query(query).unwrap();
+            SemanticAnalyzer::new(test_config()).analyze(&query, &HashMap::new())
         };
-        for tail in [
-            "WITH n, r AS edge MATCH (n)-[edge]->(x) RETURN x",
-            "WITH n, r AS edge OPTIONAL MATCH (n)-[edge:KNOWS]->(x) RETURN x",
-            "WITH n, r AS e WITH n, e AS edge MATCH (n)-[edge]->(x) RETURN x",
+        for query in [
+            format!("{first}WITH n, r AS e WITH n, e AS edge MATCH (n)-[edge]->(x) RETURN x"),
+            format!("{first}WITH n, r AS edge RETURN [(n)-[edge]->(x) | x.id] AS ids"),
+            format!(
+                "RETURN 1 AS id UNION {first}WITH n, r AS edge \
+                     WHERE EXISTS {{ MATCH (n)-[edge]->(x) }} RETURN n.id AS id"
+            ),
         ] {
-            let errors = errors(tail);
-            // Only this error: later clauses must not report the end node as undefined.
-            assert_eq!(errors.len(), 1, "{tail}: {errors:?}");
-            assert!(
-                errors[0].ends_with(
-                    "reusing relationship 'edge' in a pattern after WITH renamed it; \
-                     keep its original name (WITH r) and use [r]"
-                ),
-                "{tail}: {errors:?}"
+            let error = analyze(&query).unwrap_err();
+            assert!(matches!(error, GraphError::UnsupportedFeature { .. }));
+            assert_eq!(
+                error.to_string(),
+                "Unsupported Cypher feature: A relationship alias from `WITH` can’t be used \
+                 in a later pattern. Keep `r` in `WITH` and use it as the relationship variable."
             );
         }
-        for tail in [
-            "WITH n, r OPTIONAL MATCH (n)-[r]->(x) RETURN x",
-            "WITH n, r AS R MATCH (n)-[r]->(x) RETURN x",
-            "WITH r AS edge WHERE edge.src_id > 0 RETURN type(edge) AS t, collect(edge) AS all",
-            "WITH n, r AS edge WITH n MATCH (n)-[edge]->(x) RETURN x",
-        ] {
-            assert_eq!(errors(tail), Vec::<String>::new(), "{tail}");
-        }
+        let rebound = format!("{first}WITH n, r AS edge WITH n MATCH (n)-[edge]->(x) RETURN x");
+        assert!(analyze(&rebound).unwrap().errors.is_empty());
     }
 
     // Helper: analyze a query that only has a single RETURN expression

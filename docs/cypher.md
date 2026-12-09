@@ -211,10 +211,9 @@ RETURN length(p), nodes(p)
   registered direction. Within a single node table, a directed reuse after an undirected first match follows
   the traversed direction. Reusing a relationship variable inside a
   variable-length segment is unsupported.
-- **Renamed relationships:** a relationship renamed by `WITH` (`WITH r AS edge`) can't be reused in a later
-  pattern; `MATCH (n)-[edge]->(x)` raises `ValueError`. Keep the original name instead: `WITH r` and
-  `MATCH (n)-[r]->(x)`. The new name works everywhere else, such as `edge.w`, `type(edge)` and
-  `count(edge)`.
+- **Renamed relationships:** `WITH n, r AS edge` followed by `MATCH (n)-[edge]->(x)` raises
+  `NotImplementedError` in Python. To reuse the relationship in a pattern, write `WITH n, r` and
+  `MATCH (n)-[r]->(x)`. The alias still works in expressions such as `edge.w`, `type(edge)` and `collect(edge)`.
 - **`count(r)`:** counts rows where `r` matched (an unmatched `OPTIONAL MATCH` counts `0`). `count(DISTINCT r)`
   compares all of `r`'s columns, so identical parallel edges count once.
 

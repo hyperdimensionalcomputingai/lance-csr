@@ -47,6 +47,7 @@ def test_one_match_binds_each_relationship_once(use_csr, query, expected):
 
 # A->B (w 10) and B->C (w 20).
 CHAIN = pa.table({"src": [1, 2], "dst": [2, 3], "w": [10, 20]})
+BOUND_EDGE = "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) "
 SAME = "MATCH (a:Person)-[r:KNOWS]->(b:Person), "
 ENDS = " RETURN a.name AS a, b.name AS b, c.name AS c, d.name AS d ORDER BY a, c"
 AB, BC = ("A", "B"), ("B", "C")
@@ -85,10 +86,7 @@ def test_reused_relationship_variable_is_the_same_edge(use_csr, query, expected)
 @pytest.mark.parametrize("edge", ["r", "r:KNOWS"])
 def test_optional_keeps_the_bound_relationship(use_csr, edge):
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
-    query = (
-        "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) WITH n, r "
-        f"OPTIONAL MATCH (n)-[{edge}]->(x) "
-    )
+    query = BOUND_EDGE + f"WITH n, r OPTIONAL MATCH (n)-[{edge}]->(x) "
     # Each of the four people is paired with both edges before the optional hop.
     # Only the edge's own source can supply x. The other rows keep their edge.
     rows = engine.execute(
@@ -107,22 +105,76 @@ def test_optional_keeps_the_bound_relationship(use_csr, edge):
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
-@pytest.mark.parametrize("clause", ["MATCH", "OPTIONAL MATCH"])
-def test_renamed_relationship_cannot_be_reused_in_a_pattern(use_csr, clause):
+@pytest.mark.parametrize(
+    ("clause", "original", "alias"),
+    [("MATCH", "r", "edge"), ("OPTIONAL MATCH", "friendship edge", "friendship")],
+)
+def test_renamed_relationship_cannot_be_reused_in_a_pattern(
+    use_csr, clause, original, alias
+):
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
-    first = "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) WITH n, r AS edge "
-    with pytest.raises(ValueError) as error:
-        engine.execute(first + f"{clause} (n)-[edge]->(x) RETURN x.id AS x")
-    message = str(error.value)
-    assert message.endswith(
-        "reusing relationship 'edge' in a pattern after WITH renamed it; "
-        "keep its original name (WITH r) and use [r]"
-    ), message
-    # Outside a pattern the new name works as usual.
+    with pytest.raises(NotImplementedError) as error:
+        engine.execute(
+            f"MATCH (n:Person) MATCH (a:Person)-[`{original}`:KNOWS]->(b) "
+            f"WITH n, `{original}` AS {alias} {clause} p=(n)-[{alias}]->(x) RETURN p"
+        )
+    assert str(error.value) == (
+        "Unsupported Cypher feature: "
+        "A relationship alias from `WITH` can’t be used in a later pattern. "
+        f"Keep `{original}` in `WITH` and use it as the relationship variable."
+    )
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("projection", ["r", "r AS R"])
+def test_relationship_reuse_ignores_case(use_csr, projection):
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
+    first = BOUND_EDGE + f"WITH n, {projection} "
+    tail = " (n)-[R]->(x) RETURN x.id AS x ORDER BY x"
+    matched = [{"x": 2}, {"x": 3}]
+    assert engine.execute(first + "MATCH" + tail).to_pylist() == matched
+    assert (
+        engine.execute(first + "OPTIONAL MATCH" + tail).to_pylist()
+        == matched + [{"x": None}] * 6
+    )
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_renamed_relationship_can_be_used_as_a_value(use_csr):
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
+    first = "MATCH (:Person)-[r:KNOWS]->(:Person) WITH r AS edge WHERE edge.w > 10 "
+    assert engine.execute(first + "RETURN edge").to_pylist() == [
+        {"edge__src": 2, "edge__dst": 3, "edge__w": 20}
+    ]
     (row,) = engine.execute(
-        first + "WHERE edge.w > 10 RETURN collect(edge.w) AS w, count(edge) AS n"
+        first + "RETURN type(edge) AS kind, collect(edge) AS edges, count(edge) AS n"
     ).to_pylist()
-    assert row == {"w": [20] * 4, "n": 4}
+    assert row == {"kind": "KNOWS", "edges": [{"src": 2, "dst": 3, "w": 20}], "n": 1}
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_dropped_relationship_alias_can_bind_a_different_type(use_csr):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .rel_table("KNOWS", "Person", "Person", "src", "dst")
+        .rel_table("FOLLOWS", "Person", "Person", "src", "dst")
+        .build()
+    )
+    engine = CypherEngine(
+        config,
+        {
+            "Person": PEOPLE,
+            "KNOWS": CHAIN,
+            "FOLLOWS": pa.table({"src": [4], "dst": [2]}),
+        },
+        use_csr=use_csr,
+    )
+    query = BOUND_EDGE + (
+        "WITH n, r AS edge WITH n MATCH (n)-[edge]->(x) "
+        "RETURN DISTINCT n.id AS n ORDER BY n"
+    )
+    assert engine.execute(query).to_pylist() == [{"n": 1}, {"n": 2}, {"n": 4}]
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
