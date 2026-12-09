@@ -32,6 +32,7 @@ use datafusion::physical_plan::{
 use futures::{lock::Mutex, StreamExt};
 
 use crate::ast::{PropertyValue, RelationshipDirection};
+use crate::case_insensitive::EqIgnoreCase;
 use crate::csr_expand::{
     cooperative_yield, mask_after, Adjacency, CompiledFilter, EdgeFilterState, EdgeRows, Neighbors,
 };
@@ -1104,6 +1105,26 @@ async fn csr_candidates(
     Ok(candidates)
 }
 
+/// WITH may carry a node as a record. Only IDs from this boundary's table can
+/// seed the walk, since two tables may use the same numeric ID.
+fn record_node_ids(node: &StructArray, label: &str) -> Option<Int64Array> {
+    let identity = node
+        .column_by_name(crate::path_value::IDENTITY)?
+        .as_struct_opt()?;
+    let labels = identity.column_by_name("label")?.as_string_opt::<i32>()?;
+    let ids = identity
+        .column_by_name("id")?
+        .as_primitive_opt::<arrow::datatypes::Int64Type>()?;
+    Some(Int64Array::from_iter((0..node.len()).map(|row| {
+        (node.is_valid(row)
+            && identity.is_valid(row)
+            && labels.is_valid(row)
+            && ids.is_valid(row)
+            && labels.value(row).eq_ignore_case(label))
+        .then(|| ids.value(row))
+    })))
+}
+
 struct Pending {
     batch: RecordBatch,
     graph: Arc<Ready>,
@@ -1119,13 +1140,31 @@ impl Pending {
         let keys = spec
             .bindings
             .iter()
-            .map(|b| {
-                batch
-                    .schema()
-                    .index_of(&b.id_column)
-                    .ok()
-                    .map(|_| id_column(&batch, &b.id_column))
-                    .transpose()
+            .enumerate()
+            .map(|(boundary, b)| {
+                if batch.column_by_name(&b.id_column).is_some() {
+                    return id_column(&batch, &b.id_column).map(Some);
+                }
+                if let Some(node) = batch
+                    .column_by_name(&b.variable.to_lowercase())
+                    .filter(|a| crate::path_value::entity_kind(a.data_type()) == Some("node"))
+                {
+                    let Some(ids) = record_node_ids(node.as_struct(), &spec.nodes[b.label].label)
+                    else {
+                        return datafusion::common::exec_err!(
+                            "invalid identity for bound path node '{}'",
+                            b.variable
+                        );
+                    };
+                    return Ok(Some(ids));
+                }
+                if boundary == 0 || spec.shortest.is_some() {
+                    return datafusion::common::exec_err!(
+                        "missing bound path node '{}'",
+                        b.variable
+                    );
+                }
+                Ok(None)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {

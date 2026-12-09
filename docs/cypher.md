@@ -210,7 +210,8 @@ RETURN length(p), nodes(p)
   When the two node tables differ, directed reuse follows the relationship's
   registered direction. Within a single node table, a directed reuse after an undirected first match follows
   the traversed direction. Reusing a relationship variable inside a
-  variable-length segment is unsupported.
+  variable-length segment is unsupported. If `WITH` drops `r`, a later `MATCH ()-[r]->()` can bind any
+  relationship type. Each arm of a `UNION` also binds its own variables.
 - **Renamed relationships:** `WITH n, r AS edge` followed by `MATCH (n)-[edge]->(x)` raises
   `NotImplementedError` in Python. To reuse the relationship in a pattern, write `WITH n, r` and
   `MATCH (n)-[r]->(x)`. The alias still works in expressions such as `edge.w`, `type(edge)` and `collect(edge)`.

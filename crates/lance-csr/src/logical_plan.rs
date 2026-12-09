@@ -655,50 +655,76 @@ impl<'a> LogicalPlanner<'a> {
         let mut query = query.clone();
         drop_unread_path_variables(&mut query);
         let query = &query;
-        let mut relationships = Vec::new();
+        let mut untyped = Vec::new();
         let mut named_trail = false;
         let mut untyped_trail = false;
         query.for_each_query(&mut |scope| {
-            for clause in scope.all_reading_clauses() {
-                if let ReadingClause::Match(m) = clause {
+            // Each UNION arm starts fresh. WITH carries only its projected bindings.
+            let mut typed = HashSet::new();
+            let mut stage = |projection: Option<&WithClause>, clauses: &[ReadingClause]| {
+                if let Some(with) = projection {
+                    typed = with
+                        .items
+                        .iter()
+                        .filter_map(|item| {
+                            let ValueExpression::Variable(var) = &item.expression else {
+                                return None;
+                            };
+                            typed
+                                .contains(&var.to_lowercase())
+                                .then(|| item.alias.as_ref().unwrap_or(var).to_lowercase())
+                        })
+                        .collect();
+                }
+                for clause in clauses {
+                    let ReadingClause::Match(m) = clause else {
+                        continue;
+                    };
+                    let mut candidates = Vec::new();
                     for pattern in &m.patterns {
-                        if let GraphPattern::Path(path) = pattern {
-                            // The shared walk cannot bind a relationship variable.
-                            // Choose the inventory before splitting the path by type.
-                            if path.needs_trail_across_segments()
-                                && path
-                                    .segments
-                                    .iter()
-                                    .any(|s| s.relationship.variable.is_some())
-                            {
-                                named_trail = true;
-                                untyped_trail |= path
-                                    .segments
-                                    .iter()
-                                    .any(|s| s.relationship.types.is_empty());
+                        let GraphPattern::Path(path) = pattern else {
+                            continue;
+                        };
+                        if path.needs_trail_across_segments()
+                            && path
+                                .segments
+                                .iter()
+                                .any(|s| s.relationship.variable.is_some())
+                        {
+                            named_trail = true;
+                            untyped_trail |= path
+                                .segments
+                                .iter()
+                                .any(|s| s.relationship.types.is_empty());
+                        }
+                        for segment in &path.segments {
+                            let rel = &segment.relationship;
+                            if rel.types.is_empty() {
+                                candidates.push(rel);
+                            } else if let Some(var) = &rel.variable {
+                                typed.insert(var.to_lowercase());
                             }
-                            relationships
-                                .extend(path.segments.iter().map(|s| s.relationship.clone()));
                         }
                     }
+                    // A MATCH can write the type after its first use of the variable.
+                    untyped.extend(
+                        candidates
+                            .into_iter()
+                            .filter(|r| {
+                                r.variable
+                                    .as_ref()
+                                    .is_none_or(|v| !typed.contains(&v.to_lowercase()))
+                            })
+                            .cloned(),
+                    );
                 }
+            };
+            stage(None, &scope.reading_clauses);
+            stage(scope.with_clause.as_ref(), &scope.post_with_reading_clauses);
+            for later in &scope.further_with_stages {
+                stage(Some(&later.with_clause), &later.reading_clauses);
             }
         });
-        // A reused relationship variable takes its types from where it was written with them.
-        let typed: HashSet<_> = relationships
-            .iter()
-            .filter(|r| !r.types.is_empty())
-            .filter_map(|r| r.variable.as_deref().map(str::to_lowercase))
-            .collect();
-        let untyped: Vec<_> = relationships
-            .iter()
-            .filter(|r| {
-                r.types.is_empty()
-                    && r.variable
-                        .as_ref()
-                        .is_none_or(|v| !typed.contains(&v.to_lowercase()))
-            })
-            .collect();
         // An untyped relationship otherwise takes every configured type (`infer_labels`),
         // and branching pins each branch's labels, so it plans as typed alternation.
         // For a fully typed residual trail elsewhere, preserve its existing route:
@@ -2972,7 +2998,7 @@ impl<'a> LogicalPlanner<'a> {
 /// rather than only its properties. An untyped relationship's route returns those as
 /// records with every label's properties; typed alternation returns columns. A direct
 /// type or labels call on an unshadowed fixed-length relationship needs only its type.
-fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> bool {
+fn reads_entity_whole(query: &CypherQuery, untyped: &[RelationshipPattern]) -> bool {
     use serde_json::Value;
 
     fn visit<'a>(
@@ -3009,10 +3035,10 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> 
     let mut read = HashSet::new();
     visit(&ast, &mut |fields| {
         if let Some(var) = fields.get("Variable").and_then(Value::as_str) {
-            read.insert(var);
+            read.insert(var.to_lowercase());
         }
         if let Some(var) = fields.get("variable").and_then(Value::as_str) {
-            bound.insert(var);
+            bound.insert(var.to_lowercase());
             // A property is a read. Any binding other than a fixed-length relationship
             // can give this name a different meaning in another scope.
             if !(fields.contains_key("property")
@@ -3033,7 +3059,6 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[&RelationshipPattern]) -> 
     if kinds.is_empty() {
         return true;
     }
-    let bound: HashSet<_> = bound.into_iter().map(str::to_lowercase).collect();
     let mut whole = false;
     visit(&ast, &mut |fields| {
         if fields
@@ -4515,6 +4540,21 @@ mod tests {
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN a.id, b.id", false),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN type(r)", false),
             (&labeled, "MATCH (a:A)-[r]->(b) RETURN labels(r)", false),
+            (
+                &labeled,
+                "MATCH (a:A)-[r:T]->(b) WITH a,r MATCH (a)-[r]->(c) RETURN c.id",
+                false,
+            ),
+            (
+                &labeled,
+                "MATCH (a:A)-[r:T]->(b) WITH a,r AS R MATCH (a)-[R]->(c) RETURN c.id",
+                false,
+            ),
+            (
+                &labeled,
+                "MATCH (a:A)-[r:T]->(b) WITH a MATCH (a)-[r]->(c) RETURN r",
+                true,
+            ),
             (
                 &labeled,
                 "MATCH (:A)-[r]->(:A)<-[:T*1..2]-(c:A) RETURN c.id, type(r)",
