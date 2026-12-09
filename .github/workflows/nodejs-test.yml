@@ -5,16 +5,20 @@ on:
       - main
     paths:
       - nodejs/**
-      - crates/**
+      - crates/lance-csr/**
+      - crates/lance-csr-node/**
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/nodejs-test.yml
   pull_request:
     paths:
       - nodejs/**
-      - crates/**
+      - crates/lance-csr/**
+      - crates/lance-csr-node/**
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/nodejs-test.yml
 
 concurrency:
