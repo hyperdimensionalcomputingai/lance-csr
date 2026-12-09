@@ -296,13 +296,12 @@ impl SemanticAnalyzer {
                 for segment in &path.segments {
                     // Validate relationship length constraints if present
                     self.validate_length_range(&segment.relationship)?;
-                    // Register relationship variable if present
+                    // The end node first: a rejected relationship must not also leave it
+                    // undefined, which would add a misleading error for later clauses.
+                    self.register_node_variable(&segment.end_node)?;
                     if let Some(rel_var) = &segment.relationship.variable {
                         self.register_relationship_variable(rel_var, &segment.relationship)?;
                     }
-
-                    // Register end node
-                    self.register_node_variable(&segment.end_node)?;
                 }
                 if let Some(path_var) = path
                     .variable
@@ -1267,10 +1266,13 @@ mod tests {
             "WITH n, r AS e WITH n, e AS edge MATCH (n)-[edge]->(x) RETURN x",
         ] {
             let errors = errors(tail);
+            // Only this error: later clauses must not report the end node as undefined.
+            assert_eq!(errors.len(), 1, "{tail}: {errors:?}");
             assert!(
-                errors
-                    .iter()
-                    .any(|e| e.contains("keep its original name (WITH r)")),
+                errors[0].ends_with(
+                    "reusing relationship 'edge' in a pattern after WITH renamed it; \
+                     keep its original name (WITH r) and use [r]"
+                ),
                 "{tail}: {errors:?}"
             );
         }

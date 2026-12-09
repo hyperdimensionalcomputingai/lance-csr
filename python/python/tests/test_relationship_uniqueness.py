@@ -111,8 +111,13 @@ def test_optional_keeps_the_bound_relationship(use_csr, edge):
 def test_renamed_relationship_cannot_be_reused_in_a_pattern(use_csr, clause):
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": CHAIN}, use_csr=use_csr)
     first = "MATCH (n:Person) MATCH (a:Person)-[r:KNOWS]->(b) WITH n, r AS edge "
-    with pytest.raises(ValueError, match=r"keep its original name \(WITH r\)"):
+    with pytest.raises(ValueError) as error:
         engine.execute(first + f"{clause} (n)-[edge]->(x) RETURN x.id AS x")
+    message = str(error.value)
+    assert message.endswith(
+        "reusing relationship 'edge' in a pattern after WITH renamed it; "
+        "keep its original name (WITH r) and use [r]"
+    ), message
     # Outside a pattern the new name works as usual.
     (row,) = engine.execute(
         first + "WHERE edge.w > 10 RETURN collect(edge.w) AS w, count(edge) AS n"
