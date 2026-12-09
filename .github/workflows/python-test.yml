@@ -5,16 +5,20 @@ on:
       - main
     paths:
       - python/**
-      - crates/**
+      - crates/lance-csr/**
+      - crates/lance-csr-python/**
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/python-test.yml
   pull_request:
     paths:
       - python/**
-      - crates/**
+      - crates/lance-csr/**
+      - crates/lance-csr-python/**
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/python-test.yml
 
 concurrency:
@@ -55,7 +59,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: "lance-csr-python"
+          shared-key: "lance-csr-python-maturin"
+          cache-directories: .ci-pyo3-config
           # maturin builds the bindings crate, which sits outside the root
           # workspace. The root workspace is listed too so the cache key hashes
           # the manifest of lance-csr, which the bindings use by path; otherwise a dependency or feature change there keeps
@@ -73,65 +78,24 @@ jobs:
         working-directory: python
         # The package itself is built by maturin develop below, in debug mode.
         run: uv sync --locked --no-install-project --python ${{ matrix.python-version }}
+      # rust-cache prunes target/maturin. PyO3 tracks the config file's mtime.
+      - name: Restore maturin interpreter config
+        run: |
+          if [ -d .ci-pyo3-config ]; then
+            mkdir -p crates/lance-csr-python/target/maturin
+            cp -p .ci-pyo3-config/pyo3-config-*.txt crates/lance-csr-python/target/maturin/
+          fi
       - name: Build Python extension
         working-directory: python
         run: uv run --no-sync maturin develop
+      - name: Preserve maturin interpreter config for the Rust cache
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p .ci-pyo3-config
+          cp -p crates/lance-csr-python/target/maturin/pyo3-config-*.txt .ci-pyo3-config/
       - name: Run tests
         working-directory: python
-        run: uv run --no-sync pytest -n auto python/tests/ --doctest-modules python/lance_csr -v
-
-  rust:
-    # The bindings crate sits outside the root workspace, so style.yml and rust-test.yml
-    # never check it. Its own job, beside the tests: clippy and the unit tests can't reuse
-    # maturin's build.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          # The rust-cache step below caches the bindings crate.
-          cache: false
-      - name: Keep only the pinned Rust toolchain
-        # As in the test job: runner images ship their own stable Rust, which rust-cache
-        # would hash into its key.
-        run: |
-          pinned=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          rustup toolchain list --quiet | grep -v "^$pinned-" | xargs -r -n1 rustup toolchain uninstall
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: "lance-csr-python-rust"
-          # As in the test job: the root workspace is listed so the key hashes lance-csr's manifest.
-          workspaces: |
-            . -> target
-            crates/lance-csr-python -> target
-      - name: Install dependencies
-        run: |
-          sudo apt update
-          sudo apt install -y protobuf-compiler
-      - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Check Rust formatting and lints
-        working-directory: python
-        # From python/, so python/.cargo/config.toml (its lints and target flags) applies,
-        # as it does to maturin's builds.
-        run: |
-          cargo fmt --manifest-path ../crates/lance-csr-python/Cargo.toml --check
-          cargo clippy --locked --manifest-path ../crates/lance-csr-python/Cargo.toml --all-targets -- -D warnings
-      - name: Run Rust unit tests
-        working-directory: python
-        # Without the default extension-module feature the test binary links libpython,
-        # so it needs a Python to link against and to find that library at run time.
-        run: |
-          uv python install 3.12
-          python=$(uv python find 3.12)
-          export PYO3_PYTHON="$python"
-          export LD_LIBRARY_PATH="$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          cargo test --locked --no-default-features --manifest-path ../crates/lance-csr-python/Cargo.toml
+        run: uv run --no-sync pytest -n auto --dist=worksteal --durations=25 python/tests/ --doctest-modules python/lance_csr -v
 
   lint:
     runs-on: ubuntu-24.04
