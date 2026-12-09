@@ -972,3 +972,44 @@ async fn returned_properties_keep_field_metadata() {
         }
     }
 }
+
+/// A typed relationship is planned as flat columns, so `collect(r)` gathers its properties
+/// as maps. An unmatched OPTIONAL relationship is skipped, as Cypher's collect skips nulls.
+#[tokio::test]
+async fn collect_typed_relationship() {
+    use arrow::util::display::array_value_to_string;
+    let cases = [
+        (
+            "MATCH (a:Person)-[r:KNOWS]->(b) WITH r ORDER BY r.src_id \
+             RETURN collect(r) AS edges",
+            vec!["[{src_id: 1, dst_id: 2}, {src_id: 1, dst_id: 2}, {src_id: 3, dst_id: 4}]"],
+        ),
+        (
+            "MATCH (a:Person)-[r:KNOWS]->(b) RETURN size(collect(DISTINCT r)) AS edges",
+            vec!["2"],
+        ),
+        (
+            "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->(b) \
+             WITH a, collect(r) AS edges RETURN size(edges) AS edges ORDER BY a.id",
+            vec!["2", "0", "1", "0"],
+        ),
+    ];
+    for use_csr in [false, true] {
+        let sources = HashMap::from([
+            ("Person".to_string(), EngineSource::Arrow(people())),
+            (
+                "KNOWS".to_string(),
+                EngineSource::Arrow(knows(&[(1, 2), (1, 2), (3, 4)])),
+            ),
+        ]);
+        let engine = CypherEngine::new(config(), sources, use_csr).await.unwrap();
+        for (query, expected) in &cases {
+            let result = engine.execute(query, HashMap::new()).await.unwrap();
+            let edges = result.column_by_name("edges").unwrap();
+            let values: Vec<_> = (0..edges.len())
+                .map(|i| array_value_to_string(edges, i).unwrap())
+                .collect();
+            assert_eq!(&values, expected, "use_csr={use_csr}: {query}");
+        }
+    }
+}
