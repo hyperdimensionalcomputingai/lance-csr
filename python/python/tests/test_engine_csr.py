@@ -191,16 +191,23 @@ def rows(table):
     return sorted(table.to_pylist(), key=lambda r: [str(v) for v in r.values()])
 
 
-@pytest.fixture(params=["arrow", "lance"])
-def datasets(request, tmp_path):
+@pytest.fixture(scope="module", params=["arrow", "lance"])
+def datasets(request, tmp_path_factory):
     if request.param == "arrow":
         return {"Person": PEOPLE, "KNOWS": KNOWS}
+    root = tmp_path_factory.mktemp("engine_csr")
     return {
-        "Person": lance.write_dataset(PEOPLE, tmp_path / "person.lance"),
-        "KNOWS": lance.write_dataset(
-            KNOWS, tmp_path / "knows.lance", max_rows_per_file=4
-        ),
+        "Person": lance.write_dataset(PEOPLE, root / "person.lance"),
+        "KNOWS": lance.write_dataset(KNOWS, root / "knows.lance", max_rows_per_file=4),
     }
+
+
+@pytest.fixture(scope="module")
+def engines(datasets):
+    return (
+        CypherEngine(CONFIG, datasets, use_csr=True),
+        CypherEngine(CONFIG, datasets),
+    )
 
 
 def test_target_columns_read_once_over_many_batches(tmp_path):
@@ -234,9 +241,8 @@ def test_target_columns_read_once_over_many_batches(tmp_path):
 
 
 @pytest.mark.parametrize("query", QUERIES)
-def test_csr_matches_join_path(datasets, query):
-    csr = CypherEngine(CONFIG, datasets, use_csr=True)
-    join = CypherEngine(CONFIG, datasets)
+def test_csr_matches_join_path(engines, query):
+    csr, join = engines
     assert rows(csr.execute(query)) == rows(join.execute(query))
 
 
@@ -516,11 +522,10 @@ def test_lance_node_table_with_deleted_rows(tmp_path):
     person.delete("id = 2 OR id = 5")
     person = lance.dataset(tmp_path / "person.lance")
     datasets = {"Person": person, "KNOWS": KNOWS}
+    csr = CypherEngine(CONFIG, datasets, use_csr=True)
+    join = CypherEngine(CONFIG, datasets)
     for query in QUERIES:
-        csr = CypherEngine(CONFIG, datasets, use_csr=True)
-        assert rows(csr.execute(query)) == rows(
-            CypherEngine(CONFIG, datasets).execute(query)
-        ), query
+        assert rows(csr.execute(query)) == rows(join.execute(query)), query
 
 
 def test_duplicate_node_ids_fall_back_to_join():
@@ -594,12 +599,10 @@ def test_node_index_rebuilt_only_when_node_version_changes(tmp_path):
         ),
     ],
 )
-def test_target_take_fetches_only_used_columns(datasets, query, taken):
-    csr = CypherEngine(CONFIG, datasets, use_csr=True)
+def test_target_take_fetches_only_used_columns(engines, query, taken):
+    csr, join = engines
     assert taken in physical_plan(csr, query)
-    assert rows(csr.execute(query)) == rows(
-        CypherEngine(CONFIG, datasets).execute(query)
-    )
+    assert rows(csr.execute(query)) == rows(join.execute(query))
 
 
 def test_target_filter_runs_before_the_take(datasets):

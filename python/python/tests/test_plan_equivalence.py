@@ -56,13 +56,14 @@ def physical(engine: CypherEngine, query: str) -> str:
     )
 
 
-@pytest.fixture(params=["arrow", "lance"])
-def engine(request, tmp_path):
+@pytest.fixture(scope="module", params=["arrow", "lance"])
+def engine(request, tmp_path_factory):
     datasets = {"Person": PEOPLE, "KNOWS": KNOWS}
     if request.param == "lance":
+        root = tmp_path_factory.mktemp("plan_equivalence")
         datasets = {
-            "Person": lance.write_dataset(PEOPLE, tmp_path / "person.lance"),
-            "KNOWS": lance.write_dataset(KNOWS, tmp_path / "knows.lance"),
+            "Person": lance.write_dataset(PEOPLE, root / "person.lance"),
+            "KNOWS": lance.write_dataset(KNOWS, root / "knows.lance"),
         }
     return CypherEngine(CONFIG, datasets, use_csr=True)
 

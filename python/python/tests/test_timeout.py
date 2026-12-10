@@ -41,9 +41,9 @@ def test_zero_timeout_then_engine_reuse(engine, method):
 
 
 def test_native_reader_deadline_expires_while_idle(engine):
-    reader = engine.execute_batches(QUERY, timeout=1.0)
+    reader = engine.execute_batches(QUERY, timeout=0.5)
     assert isinstance(reader, pa.RecordBatchReader)
-    time.sleep(1.05)
+    time.sleep(0.55)
     with pytest.raises(pa.ArrowInvalid, match="Query timeout exceeded"):
         reader.read_next_batch()
     reader.close()
@@ -55,10 +55,10 @@ def test_stream_keeps_one_deadline_between_reads(tmp_path):
         TABLES["Person"], tmp_path / "people.lance", max_rows_per_file=4000
     )
     engine = CypherEngine(CONFIG, {"Person": dataset})
-    reader = engine.execute_batches(QUERY, timeout=1.0)
+    reader = engine.execute_batches(QUERY, timeout=0.5)
     first = reader.read_next_batch()
     assert 0 < first.num_rows < 20_000
-    time.sleep(1.05)
+    time.sleep(0.55)
     with pytest.raises(pa.ArrowInvalid, match="Query timeout exceeded"):
         reader.read_all()
 

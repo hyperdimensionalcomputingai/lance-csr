@@ -9,7 +9,7 @@ import pytest
 from lance_csr import CypherEngine, GraphConfig
 
 
-@pytest.fixture(params=[False, True], ids=["join", "csr"])
+@pytest.fixture(scope="module", params=[False, True], ids=["join", "csr"])
 def engine(request):
     config = (
         GraphConfig.builder()
@@ -173,8 +173,8 @@ def test_entity_function_invalid_arguments(engine, query):
         engine.execute(query)
 
 
-@pytest.fixture(params=["arrow", "lance"])
-def interest_graph(request, tmp_path):
+@pytest.fixture(scope="module", params=["arrow", "lance"])
+def interest_graph(request, tmp_path_factory):
     builder = GraphConfig.builder().node_table("Entity", "id")
     tables = {"Entity": pa.table({"id": [1, 2, 3]})}
     for kind, src, fraction in [
@@ -192,11 +192,11 @@ def interest_graph(request, tmp_path):
                 "label": ["another property"],
             }
         )
-    sources = (
-        tables
-        if request.param == "arrow"
-        else {k: lance.write_dataset(v, tmp_path / k) for k, v in tables.items()}
-    )
+    if request.param == "arrow":
+        sources = tables
+    else:
+        root = tmp_path_factory.mktemp("entity_functions")
+        sources = {k: lance.write_dataset(v, root / k) for k, v in tables.items()}
     return builder.build(), sources
 
 

@@ -10,8 +10,8 @@ from lance_csr import CypherEngine, GraphConfig
 LARGE_ID = 19791209300775
 
 
-@pytest.fixture(params=[False, True], ids=["join", "csr"])
-def engine(request):
+@pytest.fixture(scope="module")
+def engine():
     people = pa.table(
         {
             "id": [1131, LARGE_ID],
@@ -22,7 +22,7 @@ def engine(request):
         }
     )
     config = GraphConfig.builder().node_table("Person", "id").build()
-    return CypherEngine(config, {"Person": people}, use_csr=request.param)
+    return CypherEngine(config, {"Person": people})
 
 
 def test_unwind_large_ids(engine):

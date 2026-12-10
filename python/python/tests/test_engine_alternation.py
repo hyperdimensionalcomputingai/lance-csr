@@ -40,12 +40,13 @@ def config():
     return builder.build()
 
 
-@pytest.fixture(params=["arrow", "lance"])
-def datasets(request, tmp_path):
+@pytest.fixture(scope="module", params=["arrow", "lance"])
+def datasets(request, tmp_path_factory):
     if request.param == "arrow":
         return TABLES
+    root = tmp_path_factory.mktemp("engine_alternation")
     return {
-        name: lance.write_dataset(table, tmp_path / f"{name}.lance")
+        name: lance.write_dataset(table, root / f"{name}.lance")
         for name, table in TABLES.items()
     }
 

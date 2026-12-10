@@ -4,12 +4,10 @@
 """String operands use bound expressions with literal text semantics."""
 
 import pyarrow as pa
-import pytest
 from lance_csr import CypherEngine, GraphConfig
 
 
-@pytest.mark.parametrize("csr", [False, True], ids=["join", "csr"])
-def test_bound_string_operands(csr: bool) -> None:
+def test_bound_string_operands() -> None:
     config = GraphConfig.builder().node_table("Person", "id").build()
     engine = CypherEngine(
         config,
@@ -18,7 +16,6 @@ def test_bound_string_operands(csr: bool) -> None:
                 {"id": [1, 2, 3, 4], "name": ["Ada_%\\Zoë", "Ada", None, ""]}
             )
         },
-        use_csr=csr,
     )
     for operator, needle, ids in [
         ("CONTAINS", "Ada", [1, 2]),

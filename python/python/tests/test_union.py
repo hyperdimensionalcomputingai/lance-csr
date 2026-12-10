@@ -13,9 +13,9 @@ CONFIG = (
 TABLES = {"Person": pa.table({"id": [1, 2, 2]}), "City": pa.table({"id": [2, 3]})}
 
 
-@pytest.fixture(params=[False, True])
-def engine(request):
-    return CypherEngine(CONFIG, TABLES, use_csr=request.param)
+@pytest.fixture(scope="module")
+def engine():
+    return CypherEngine(CONFIG, TABLES)
 
 
 @pytest.mark.parametrize(

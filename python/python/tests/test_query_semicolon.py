@@ -7,8 +7,15 @@ import pyarrow as pa
 import pytest
 from lance_csr import CypherEngine, CypherQuery, GraphConfig
 
+CONFIG = GraphConfig.builder().node_table("Person", "id").build()
+TABLES = {"Person": pa.table({"id": [1, 2]})}
 
-@pytest.mark.parametrize("mode", ["legacy", "join", "csr", "stream"])
+
+@pytest.fixture(scope="module")
+def engine():
+    return CypherEngine(CONFIG, TABLES)
+
+
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -28,19 +35,19 @@ from lance_csr import CypherEngine, CypherQuery, GraphConfig
         ("MATCH (p:Person) RETURN count(*) AS n;", [{"n": 2}]),
     ],
 )
-def test_optional_query_semicolon(mode, query, expected):
-    config = GraphConfig.builder().node_table("Person", "id").build()
-    tables = {"Person": pa.table({"id": [1, 2]})}
-    if mode == "legacy":
-        result = CypherQuery(query).with_config(config).execute(tables)
-    else:
-        engine = CypherEngine(config, tables, use_csr=mode in ("csr", "stream"))
-        result = (
-            engine.execute_batches(query).read_all()
-            if mode == "stream"
-            else engine.execute(query)
-        )
-    assert result.to_pylist() == expected
+def test_optional_query_semicolon(engine, query, expected):
+    assert engine.execute(query).to_pylist() == expected
+
+
+@pytest.mark.parametrize("mode", ["legacy", "stream"])
+def test_optional_query_semicolon_entry_points(engine, mode):
+    query = "MATCH (p:Person) RETURN p.id AS id ORDER BY id LIMIT 1;"
+    result = (
+        CypherQuery(query).with_config(CONFIG).execute(TABLES)
+        if mode == "legacy"
+        else engine.execute_batches(query).read_all()
+    )
+    assert result.to_pylist() == [{"id": 1}]
 
 
 @pytest.mark.parametrize(

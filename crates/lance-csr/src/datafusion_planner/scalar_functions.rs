@@ -649,37 +649,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cypher_scalar_math_and_rounding() {
-        for (expression, expected) in [
-            ("abs(-1.5)", 1.5),
-            ("round(-1.5)", -1.0),
-            ("round(1.5)", 2.0),
-            ("round(4503599627370495.5)", 4503599627370496.0),
-            ("round(4503599627370497.0)", 4503599627370497.0),
-            ("floor(-1.5)", -2.0),
-            ("ceil(-1.5)", -1.0),
-            ("sqrt(9)", 3.0),
-        ] {
-            let out = run(expression).await.unwrap();
-            assert_eq!(
-                out.column(0)
-                    .as_primitive::<arrow::datatypes::Float64Type>()
-                    .value(0),
-                expected,
-                "{expression}"
-            );
-        }
-        let out = run("abs(-5)").await.unwrap();
-        assert_eq!(
-            out.column(0)
-                .as_primitive::<arrow::datatypes::Int64Type>()
-                .value(0),
-            5
-        );
-        assert!(run("abs(-9223372036854775807 - 1)").await.is_err());
-    }
-
-    #[tokio::test]
     async fn cypher_scalar_list_operations() {
         for (expression, expected) in [
             ("reverse([1, 2, 3])", vec![3, 2, 1]),

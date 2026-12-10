@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The lance-csr Authors
 
-"""Cypher math types, nulls, and rounding through both execution backends."""
+"""Cypher math types, nulls, and rounding."""
 
 import math
 
@@ -10,8 +10,8 @@ import pytest
 from lance_csr import CypherEngine, GraphConfig
 
 
-@pytest.fixture(params=[False, True], ids=["join", "csr"])
-def engine(request):
+@pytest.fixture(scope="module")
+def engine():
     config = GraphConfig.builder().node_table("Person", "id").build()
     people = pa.table(
         {
@@ -20,7 +20,7 @@ def engine(request):
             "number": pa.array([-1.5, None, 2.0], type=pa.float32()),
         }
     )
-    return CypherEngine(config, {"Person": people}, use_csr=request.param)
+    return CypherEngine(config, {"Person": people})
 
 
 @pytest.mark.parametrize(

@@ -195,7 +195,37 @@ def test_lookup_projected_away_is_dropped():
     assert got == [("a", 0), ("b", 0), ("c", 1)]
 
 
-@pytest.mark.parametrize("lazy", [False, True])
+@pytest.fixture(scope="module", params=[False, True], ids=["memory", "lance"])
+def many_groups_engines(request, tmp_path_factory):
+    # From Lance, with deleted rows, the lookup must still match the join path.
+    lazy = request.param
+    n = 20000
+    people = pa.table(
+        {
+            "id": list(range(n)),
+            "name": [None if i % 11 == 0 else f"p{i}" for i in range(n)],
+            "age": [i % 90 for i in range(n)],
+        }
+    )
+    knows = pa.table(
+        {
+            "src": pa.array([i % n for i in range(2 * n)], pa.int64()),
+            "dst": pa.array([(i * 7 + 3) % n for i in range(2 * n)], pa.int64()),
+        }
+    )
+    if lazy:
+        root = tmp_path_factory.mktemp("engine_with")
+        lance.write_dataset(people, root / "p.lance", max_rows_per_file=3000)
+        lance.dataset(root / "p.lance").delete("id % 13 = 0")
+        people = lance.dataset(root / "p.lance")
+    datasets = {"Person": people, "KNOWS": knows}
+    return (
+        lazy,
+        CypherEngine(CONFIG, datasets, use_csr=True),
+        CypherEngine(CONFIG, datasets),
+    )
+
+
 @pytest.mark.parametrize(
     ("query", "lance_lookup"),
     [
@@ -235,31 +265,9 @@ def test_lookup_projected_away_is_dropped():
         ),
     ],
 )
-def test_node_lookup_over_many_groups(tmp_path, lazy, query, lance_lookup):
-    # From Lance, with deleted rows, the lookup must still match the join path.
-    n = 20000
-    people = pa.table(
-        {
-            "id": list(range(n)),
-            "name": [None if i % 11 == 0 else f"p{i}" for i in range(n)],
-            "age": [i % 90 for i in range(n)],
-        }
-    )
-    knows = pa.table(
-        {
-            "src": pa.array([i % n for i in range(2 * n)], pa.int64()),
-            "dst": pa.array([(i * 7 + 3) % n for i in range(2 * n)], pa.int64()),
-        }
-    )
-    if lazy:
-        lance.write_dataset(people, tmp_path / "p.lance", max_rows_per_file=3000)
-        lance.dataset(tmp_path / "p.lance").delete("id % 13 = 0")
-        people = lance.dataset(tmp_path / "p.lance")
-    datasets = {"Person": people, "KNOWS": knows}
-    csr = CypherEngine(CONFIG, datasets, use_csr=True)
+def test_node_lookup_over_many_groups(many_groups_engines, query, lance_lookup):
+    lazy, csr, join = many_groups_engines
     plan = csr.explain(query)
     assert ("NodeLookupExec" in plan) is (lance_lookup or not lazy), plan
     by_id = lambda t: sorted(t.to_pylist(), key=lambda r: r["id"])  # noqa: E731
-    assert by_id(csr.execute(query)) == by_id(
-        CypherEngine(CONFIG, datasets).execute(query)
-    )
+    assert by_id(csr.execute(query)) == by_id(join.execute(query))

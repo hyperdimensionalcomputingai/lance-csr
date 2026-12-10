@@ -29,13 +29,13 @@ def citation_config(pairs):
     return builder.build()
 
 
-@pytest.fixture(params=["memory", "lazy"])
-def datasets(request, tmp_path):
+@pytest.fixture(scope="module", params=["memory", "lazy"])
+def datasets(request, tmp_path_factory):
     if request.param == "memory":
         return TABLES
+    root = tmp_path_factory.mktemp("multi_pair_relationships")
     return {
-        name: lance.write_dataset(table, tmp_path / name)
-        for name, table in TABLES.items()
+        name: lance.write_dataset(table, root / name) for name, table in TABLES.items()
     }
 
 
