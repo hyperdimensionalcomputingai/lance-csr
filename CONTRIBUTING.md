@@ -42,6 +42,17 @@ these answers before you start, so that we can agree on the approach before you 
 
 Every code change also needs the usual checks to pass; see [Set up, test and lint](#set-up-test-and-lint).
 
+### Writing regression tests
+
+Before adding a regression test or expanding a `pytest.mark.parametrize` matrix, be able to answer two
+questions:
+
+- **What bug does this test catch?** Avoid duplicating assertions that already live in a Rust unit test or
+  another Python test module unless they exercise a distinct binding, type conversion, or execution path.
+- **Which observable result or code path does each parameter vary?** Do not parametrize over storage modes
+  (`arrow`/`lance`), `use_csr`, or query parameters that the code under test ignores, and scope read-only
+  Lance fixtures to the module so datasets are not rewritten for every case.
+
 ## The benchmark suites
 
 A pull request that claims a performance improvement, or says a change doesn't slow anything down, reports

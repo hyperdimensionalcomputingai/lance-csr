@@ -3,6 +3,8 @@
 
 """Named paths walking the CSR return what the edge inventory returns."""
 
+from functools import cache
+
 import lance
 import numpy as np
 import pyarrow as pa
@@ -75,9 +77,11 @@ def rows(engine, query):
     )
 
 
-def lance_tables(tmp_path, tables, deleted):
+def lance_tables(tmp_path, tables, deleted, *, max_rows_per_file=5):
     datasets = {
-        name: lance.write_dataset(table, tmp_path / name, max_rows_per_file=5)
+        name: lance.write_dataset(
+            table, tmp_path / name, max_rows_per_file=max_rows_per_file
+        )
         for name, table in tables.items()
     }
     for name, predicate in deleted.items():
@@ -120,6 +124,7 @@ def test_filtered_walk_checks_reached_edges_before_switching_to_a_mask(tmp_path)
             ),
         },
         {"R": "dst = 7"},
+        max_rows_per_file=512,
     )
     config = (
         GraphConfig.builder()
@@ -197,7 +202,14 @@ def test_path_values_are_built_only_when_read(use_csr):
     )
 
 
-@pytest.mark.parametrize("use_csr", [False, True])
+@cache
+def _memory_engines():
+    return (
+        CypherEngine(CONFIG, DATA, use_csr=False),
+        CypherEngine(CONFIG, DATA, use_csr=True),
+    )
+
+
 @pytest.mark.parametrize(
     "condition",
     [
@@ -208,19 +220,32 @@ def test_path_values_are_built_only_when_read(use_csr):
         "NOT e.day = 2",
     ],
 )
-def test_relationship_conditions_prune_only_failing_paths(use_csr, condition):
+def test_relationship_conditions_prune_only_failing_paths(condition):
     # Under OR, all() and none() are checked only after the walk.
-    engine = CypherEngine(CONFIG, DATA, use_csr=use_csr)
+    inventory, csr = _memory_engines()
     match = "MATCH p = (a:P)-[:R|S*1..3]-(b:P) "
-    for w in [5.0, 10.0]:  # a second binding reuses the cached plan
+    # Only the `$w` predicate reads the parameter; running two values tests plan reuse.
+    bindings = [{"w": 5.0}, {"w": 10.0}] if "$w" in condition else [None]
+    for params in bindings:
         for kind in ["all", "none"]:
             pruned = f"{kind}(e IN relationships(p) WHERE {condition})"
-            got = engine.execute(f"{match} WHERE {pruned} {PATH}", {"w": w})
             kept = f"{match} WHERE {pruned} OR a.id IS NULL {PATH}"
-            want = engine.execute(kept, {"w": w})
-            assert sorted(map(repr, got.to_pylist())) == sorted(
-                map(repr, want.to_pylist())
-            ), (pruned, w)
+            want = sorted(map(repr, inventory.execute(kept, params).to_pylist()))
+            for label, engine in [("inventory", inventory), ("csr", csr)]:
+                got = engine.execute(f"{match} WHERE {pruned} {PATH}", params)
+                assert sorted(map(repr, got.to_pylist())) == want, (
+                    label,
+                    pruned,
+                    params,
+                )
+
+
+@cache
+def _expected_end_anchored(pattern):
+    inventory, _ = _memory_engines()
+    ret = f"{PATH}, b.id AS b"
+    everything = inventory.execute(f"MATCH p = {pattern.format(end='')} {ret}")
+    return sorted(repr(r) for r in everything.to_pylist() if r["b"] == 3)
 
 
 @pytest.mark.parametrize("use_csr", [False, True], ids=["inventory", "csr"])
@@ -234,10 +259,10 @@ def test_relationship_conditions_prune_only_failing_paths(use_csr, condition):
 )
 @pytest.mark.parametrize("anchor", ["inline", "where"])
 def test_named_path_walked_from_its_end_keeps_written_order(use_csr, pattern, anchor):
-    engine = CypherEngine(CONFIG, DATA, use_csr=use_csr)
+    inventory, csr = _memory_engines()
+    engine = csr if use_csr else inventory
     ret = f"{PATH}, b.id AS b"
-    everything = engine.execute(f"MATCH p = {pattern.format(end='')} {ret}")
-    expected = sorted(repr(r) for r in everything.to_pylist() if r["b"] == 3)
+    expected = _expected_end_anchored(pattern)
     if anchor == "inline":
         query = f"MATCH p = {pattern.format(end=' {id: 3}')} {ret}"
     else:

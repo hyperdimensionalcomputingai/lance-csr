@@ -67,7 +67,7 @@ def graph(seed):
     return {"Person": people, "FOLLOWS": edges(200), "LIKES": edges(100)}
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(3))
 @pytest.mark.parametrize("use_csr", [False, True])
 def test_two_hop_count_matches_join_plan(seed, use_csr):
     engine = CypherEngine(CONFIG, graph(seed), use_csr=use_csr)

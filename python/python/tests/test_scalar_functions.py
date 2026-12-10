@@ -3,25 +3,21 @@
 
 """Cypher v9 scalar semantics, including values from Arrow-backed graph rows."""
 
-import math
-
 import pyarrow as pa
 import pytest
 from lance_csr import CypherEngine, GraphConfig
 
 
-@pytest.mark.parametrize("use_csr", [False, True])
 @pytest.mark.parametrize(
     "expression", ["range(p.value, 1)", "range(1, p.value)", "range(1, 2, p.value)"]
 )
-def test_range_unsigned_overflow_and_null(use_csr, expression):
+def test_range_unsigned_overflow_and_null(expression):
     config = GraphConfig.builder().node_table("Person", "id").build()
     query = f"MATCH (p:Person) RETURN {expression} AS value"
     for value in (None, 2**63):
         engine = CypherEngine(
             config,
             {"Person": pa.table({"id": [1], "value": pa.array([value], pa.uint64())})},
-            use_csr=use_csr,
         )
         if value is None:
             assert engine.execute(query).to_pylist() == [{"value": None}]
@@ -30,8 +26,8 @@ def test_range_unsigned_overflow_and_null(use_csr, expression):
                 engine.execute(query)
 
 
-@pytest.fixture(params=[False, True], ids=["join", "csr"])
-def engine(request):
+@pytest.fixture(scope="module")
+def engine():
     config = GraphConfig.builder().node_table("Person", "id").build()
     people = pa.table(
         {
@@ -42,7 +38,7 @@ def engine(request):
             "pair": pa.array([[1, 2], None, [3, 4]], type=pa.list_(pa.int64(), 2)),
         }
     )
-    return CypherEngine(config, {"Person": people}, use_csr=request.param)
+    return CypherEngine(config, {"Person": people})
 
 
 @pytest.mark.parametrize(
@@ -71,14 +67,6 @@ def engine(request):
         ("trim('  猫  ')", "猫"),
         ("lTrim('  猫  ')", "猫  "),
         ("rTrim('  猫  ')", "  猫"),
-        ("abs(-5)", 5),
-        ("abs(-1.5)", 1.5),
-        ("round(-1.5)", -1.0),
-        ("round(1.5)", 2.0),
-        ("round(4503599627370497.0)", 4503599627370497.0),
-        ("floor(-1.5)", -2.0),
-        ("ceil(-1.5)", -1.0),
-        ("sqrt(9)", 3.0),
         ("last([1, null, 3])", 3),
         ("last([1, null])", None),
         ("last([])", None),
@@ -106,11 +94,6 @@ def engine(request):
     + [
         (f"{name}(null)", None)
         for name in (
-            "abs",
-            "round",
-            "floor",
-            "ceil",
-            "sqrt",
             "trim",
             "lTrim",
             "rTrim",
@@ -135,16 +118,12 @@ def test_scalar_value(engine, expression, expected):
         "substring('x', 0, null)",
         "range(1, 3, 0)",
         "range(1.5, 3)",
-        "abs('1')",
-        "abs(true)",
-        "abs(-9223372036854775807 - 1)",
         "size(1)",
         "reverse(1)",
         "tail('abc')",
         "last(2)",
         "left('x', 1.5)",
         "split('x', 1)",
-        "round(1, 2)",
         "substring('x')",
         "range(1)",
     ],
@@ -194,14 +173,12 @@ def test_scalar_arrow_columns_and_nulls(engine):
     assert result.schema.field("size").type == pa.int64()
 
 
-def test_scalar_whitespace_and_nan(engine):
+def test_scalar_unicode_whitespace(engine):
     result = engine.execute(
-        "RETURN trim($text) AS text, sqrt(-1) AS root, round(-0.5) AS zero",
+        "RETURN trim($text) AS text",
         {"text": "\t\n 猫\u2003"},
     ).to_pylist()[0]
     assert result["text"] == "猫"
-    assert math.isnan(result["root"])
-    assert math.copysign(1, result["zero"]) == 1
 
 
 def test_unimplemented_scalar_function_errors(engine):

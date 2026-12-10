@@ -19,9 +19,9 @@ TABLES = {
 }
 
 
-@pytest.fixture(params=[False, True], ids=["join", "csr"])
-def engine(request):
-    return CypherEngine(CONFIG, TABLES, use_csr=request.param)
+@pytest.fixture(scope="module")
+def engine():
+    return CypherEngine(CONFIG, TABLES)
 
 
 def test_list_ids_and_streams(engine):

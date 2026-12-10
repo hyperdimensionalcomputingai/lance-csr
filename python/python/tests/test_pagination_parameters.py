@@ -11,9 +11,9 @@ CONFIG = GraphConfig.builder().node_table("Person", "id").build()
 TABLES = {"Person": pa.table({"id": [1, 2, 3, 4]})}
 
 
-@pytest.fixture(params=[False, True])
-def engine(request):
-    return CypherEngine(CONFIG, TABLES, use_csr=request.param)
+@pytest.fixture(scope="module")
+def engine():
+    return CypherEngine(CONFIG, TABLES)
 
 
 @pytest.mark.parametrize(
