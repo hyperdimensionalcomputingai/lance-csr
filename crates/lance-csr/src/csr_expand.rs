@@ -69,9 +69,12 @@ mod prune_columns;
 mod trail_walk;
 use lance_table::format::Fragment;
 pub use node_lookup::NodeLookupNode;
+pub(crate) use path_exists::PathExistsExec;
 pub use path_exists::{Hop, PathExistsNode};
 pub use prune_columns::PruneCsrTargetColumns;
-pub(crate) use trail_walk::{Tie, TrailCursor, TrailWalk, TrailWalkNode, WalkSegmentSpec};
+pub(crate) use trail_walk::{
+    Tie, TrailCursor, TrailWalk, TrailWalkExec, TrailWalkNode, WalkSegmentSpec,
+};
 
 /// Yield after bounded CPU work without requiring a particular async runtime.
 pub(crate) async fn cooperative_yield() {
@@ -620,6 +623,12 @@ impl fmt::Debug for Adjacency {
     }
 }
 
+fn int64_values(array: &ArrayRef, label: &str) -> Result<Int64Array> {
+    let array = cast(array, &DataType::Int64)
+        .map_err(|e| exec_error(format!("{} is not an integer: {}", label, e)))?;
+    Ok(array.as_primitive::<Int64Type>().clone())
+}
+
 fn int64_column(batch: &RecordBatch, name: &str) -> Result<Int64Array> {
     let (idx, _) = batch
         .schema()
@@ -628,9 +637,7 @@ fn int64_column(batch: &RecordBatch, name: &str) -> Result<Int64Array> {
         .enumerate()
         .find(|(_, f)| f.name().eq_ignore_ascii_case(name))
         .ok_or_else(|| exec_error(format!("Edge column '{}' not found", name)))?;
-    let array = cast(batch.column(idx), &DataType::Int64)
-        .map_err(|e| exec_error(format!("Edge column '{}' is not an integer: {}", name, e)))?;
-    Ok(array.as_primitive::<Int64Type>().clone())
+    int64_values(batch.column(idx), &format!("Edge column '{}'", name))
 }
 
 /// Integer types whose values round-trip through `i64` without loss.
@@ -1101,20 +1108,67 @@ impl TargetColumns {
     }
 }
 
+/// Threshold-triggered one-time async cache shared across an operator's partitions.
+/// The per-chunk fast path (`get` / `should_build`) is synchronous so hot chunks pay no
+/// future-polling overhead until the threshold is crossed.
+pub(crate) struct AdaptiveOnce<T> {
+    count: std::sync::atomic::AtomicU64,
+    value: std::sync::OnceLock<T>,
+    building: futures::lock::Mutex<()>,
+}
+
+impl<T> Default for AdaptiveOnce<T> {
+    fn default() -> Self {
+        Self {
+            count: std::sync::atomic::AtomicU64::new(0),
+            value: std::sync::OnceLock::new(),
+            building: futures::lock::Mutex::new(()),
+        }
+    }
+}
+
+impl<T> AdaptiveOnce<T> {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    #[inline(always)]
+    pub(crate) fn should_build(&self, delta: u64, threshold: u64) -> bool {
+        self.value.get().is_none()
+            && self
+                .count
+                .fetch_add(delta, std::sync::atomic::Ordering::Relaxed)
+                + delta
+                >= threshold
+    }
+
+    #[cold]
+    pub(crate) async fn get_or_try_init<E, F, Fut>(&self, init: F) -> std::result::Result<&T, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
+    {
+        let _building = self.building.lock().await;
+        if let Some(existing) = self.value.get() {
+            return Ok(existing);
+        }
+        let built = init().await?;
+        let _ = self.value.set(built);
+        Ok(self.value.get().expect("just initialized"))
+    }
+}
+
 /// Shared by an operator's partitions: target rows fetched so far, and the target
 /// columns once that count made one sequential read worthwhile. `None` once set
 /// means the table is in memory and gathers directly.
 #[derive(Default)]
-struct TargetScanState {
-    fetched: std::sync::atomic::AtomicU64,
-    columns: std::sync::OnceLock<Option<Arc<TargetColumns>>>,
-    building: futures::lock::Mutex<()>,
-}
+struct TargetScanState(AdaptiveOnce<Option<Arc<TargetColumns>>>);
 
 impl fmt::Debug for TargetScanState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("TargetScanState")
-            .field("scanned", &self.columns.get().is_some_and(Option::is_some))
+            .field("scanned", &self.0.get().is_some_and(Option::is_some))
             .finish()
     }
 }
@@ -1134,10 +1188,6 @@ fn read_once_after(rows: &NodeRows, batch_size: usize) -> u64 {
 }
 
 impl TargetScanState {
-    /// Count `fetched` more rows of `rows`, read `columns` of the whole table once the
-    /// count reaches `scan_after`, and return that read when there is one. A batch that
-    /// crosses the threshold already uses the read. `CsrExpandExec` inlines the same
-    /// steps: calling this per chunk measured about 2% slower on a hop over 1.6M edges.
     async fn read_once(
         &self,
         rows: &NodeRows,
@@ -1145,20 +1195,18 @@ impl TargetScanState {
         fetched: u64,
         scan_after: u64,
     ) -> datafusion::common::Result<Option<Arc<TargetColumns>>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.columns.get().is_none()
-            && self.fetched.fetch_add(fetched, Relaxed) + fetched >= scan_after
-        {
-            let _building = self.building.lock().await;
-            if self.columns.get().is_none() {
-                let columns = rows
-                    .scan_columns(columns)
-                    .await
-                    .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-                let _ = self.columns.set(columns.map(Arc::new));
-            }
+        if self.0.should_build(fetched, scan_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    let cols = rows
+                        .scan_columns(columns)
+                        .await
+                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+                    Ok::<_, datafusion::common::DataFusionError>(cols.map(Arc::new))
+                })
+                .await?;
         }
-        Ok(self.columns.get().cloned().flatten())
+        Ok(self.0.get().cloned().flatten())
     }
 }
 
@@ -1465,11 +1513,7 @@ impl EdgeMask {
 /// Shared by an operator's partitions: edges expanded before the relationship filter
 /// ran, and the filter's mask once that count made a full read worthwhile.
 #[derive(Default)]
-pub(crate) struct EdgeFilterState {
-    expanded: std::sync::atomic::AtomicU64,
-    mask: std::sync::OnceLock<Arc<EdgeMask>>,
-    building: futures::lock::Mutex<()>,
-}
+pub(crate) struct EdgeFilterState(AdaptiveOnce<Arc<EdgeMask>>);
 
 impl EdgeFilterState {
     /// Count `checked` more edges and, once the count reaches `mask_after`, read
@@ -1482,16 +1526,14 @@ impl EdgeFilterState {
         checked: u64,
         mask_after: u64,
     ) -> Result<Option<&Arc<EdgeMask>>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.mask.get().is_none()
-            && self.expanded.fetch_add(checked, Relaxed) + checked >= mask_after
-        {
-            let _building = self.building.lock().await;
-            if self.mask.get().is_none() {
-                let _ = self.mask.set(Arc::new(rows.mask(filter).await?));
-            }
+        if self.0.should_build(checked, mask_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    Ok::<_, GraphError>(Arc::new(rows.mask(filter).await?))
+                })
+                .await?;
         }
-        Ok(self.mask.get())
+        Ok(self.0.get())
     }
 
     /// Which of `edge_rows` pass `filter`: the filter columns of just these rows, until
@@ -1526,7 +1568,7 @@ pub(crate) fn mask_after(rows: &EdgeRows, neighbors: &Neighbors) -> u64 {
 impl fmt::Debug for EdgeFilterState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("EdgeFilterState")
-            .field("masked", &self.mask.get().is_some())
+            .field("masked", &self.0.get().is_some())
             .finish()
     }
 }
@@ -1595,11 +1637,7 @@ impl EdgeColumns {
 /// those columns once that count made one read worthwhile. `None` once set means
 /// [`EdgeRows::scan_columns`] declined, and chunks keep fetching their own rows.
 #[derive(Default)]
-struct EdgeScanState {
-    fetched: std::sync::atomic::AtomicU64,
-    columns: std::sync::OnceLock<Option<Arc<EdgeColumns>>>,
-    building: futures::lock::Mutex<()>,
-}
+struct EdgeScanState(AdaptiveOnce<Option<Arc<EdgeColumns>>>);
 
 impl EdgeScanState {
     /// Count `fetched` more edges of `edge`, read its output columns whole once the count
@@ -1611,25 +1649,21 @@ impl EdgeScanState {
         fetched: u64,
         scan_after: u64,
     ) -> Result<Option<Arc<EdgeColumns>>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.columns.get().is_none()
-            && !edge.columns.is_empty()
-            && self.fetched.fetch_add(fetched, Relaxed) + fetched >= scan_after
-        {
-            let _building = self.building.lock().await;
-            if self.columns.get().is_none() {
-                let columns = edge.rows.scan_columns(&edge.columns).await?;
-                let _ = self.columns.set(columns.map(Arc::new));
-            }
+        if !edge.columns.is_empty() && self.0.should_build(fetched, scan_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    Ok::<_, GraphError>(edge.rows.scan_columns(&edge.columns).await?.map(Arc::new))
+                })
+                .await?;
         }
-        Ok(self.columns.get().cloned().flatten())
+        Ok(self.0.get().cloned().flatten())
     }
 }
 
 impl fmt::Debug for EdgeScanState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("EdgeScanState")
-            .field("scanned", &self.columns.get().is_some_and(Option::is_some))
+            .field("scanned", &self.0.get().is_some_and(Option::is_some))
             .finish()
     }
 }
@@ -1781,8 +1815,11 @@ impl CompiledFilter {
         columns.sort_unstable();
         columns.dedup();
         let schema = Arc::new(table.project(&columns)?);
-        let predicate =
-            state.create_physical_expr(filter, &DFSchema::try_from(schema.as_ref().clone())?)?;
+        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+        let mut coercer =
+            datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter::new(&df_schema);
+        let filter = filter.rewrite(&mut coercer)?.data;
+        let predicate = state.create_physical_expr(filter, &df_schema)?;
         Ok(Self {
             predicate,
             columns,
@@ -1898,6 +1935,28 @@ impl AdjacencyCatalog {
 
     pub fn nodes(&self, label: &str) -> Option<&Arc<NodeRows>> {
         self.nodes.get(&label.to_lowercase())
+    }
+
+    /// Resolve a relationship table's CSR adjacency for `direction`, attaching the
+    /// opposite direction on directed hops so closing edges can read the shorter end.
+    pub(crate) fn neighbors(
+        &self,
+        table: &str,
+        direction: &crate::ast::RelationshipDirection,
+    ) -> Option<Neighbors> {
+        let directed = |outgoing: bool| {
+            self.get(table, outgoing)
+                .cloned()
+                .map(|a| Neighbors::directed(a).with_back(self.get(table, !outgoing).cloned()))
+        };
+        match direction {
+            crate::ast::RelationshipDirection::Outgoing => directed(true),
+            crate::ast::RelationshipDirection::Incoming => directed(false),
+            crate::ast::RelationshipDirection::Undirected => self
+                .get(table, true)
+                .zip(self.get(table, false))
+                .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
+        }
     }
 }
 
@@ -2053,9 +2112,9 @@ pub struct CsrExpandNode {
     /// Closing edge: input column holding the already-bound target id. Only neighbours
     /// equal to it are kept, replacing a filter after a full expansion.
     closing_column: Option<String>,
-    traversal: Option<Arc<crate::csr_traversal::Traversal>>,
+    traversal: Option<Arc<TrailWalk>>,
     /// When set, one row per input row with its neighbours' count and the self-loops
-    /// among them (see [`CsrExpandNode::degrees`]) instead of one row per neighbour.
+    /// among them (see [`CsrExpandNode::degrees_plan`]) instead of one row per neighbour.
     degrees: Option<[Field; 2]>,
     /// OPTIONAL MATCH: an input row with no neighbour is kept once, with nulls for the
     /// columns this node adds (see [`CsrExpandNode::into_outer`]).
@@ -2159,11 +2218,17 @@ impl CsrExpandNode {
     }
 
     /// `plan`, a hop over a fused target with at most a filter on the target above it
-    /// (and column-only projections), as one row per input row: the input columns, then
-    /// `count` (neighbours with a target row that pass the filter) and `loops` (those
-    /// equal to the input key). The node's degree in `plan`'s direction, without a row
-    /// per edge for a hash aggregate to group again. `None` for any other plan.
-    fn degrees(plan: &LogicalPlan, count: &str, loops: &str) -> Option<LogicalPlan> {
+    /// (and column-only projections), lowered to an in-place CSR degree count projecting
+    /// `[key as key_alias, count]` (and `loops` when `include_loops` is true). `None` for
+    /// any other plan.
+    pub(crate) fn degrees_plan(
+        plan: &LogicalPlan,
+        key: &str,
+        key_alias: &str,
+        count: &str,
+        loops: &str,
+        include_loops: bool,
+    ) -> Option<LogicalPlan> {
         let mut plan = PushCsrTargetFilters
             .rewrite(
                 plan.clone(),
@@ -2198,9 +2263,18 @@ impl CsrExpandNode {
         counted
             .count_degrees([count, loops].map(|n| Field::new(n, DataType::Int64, false)))
             .ok()?;
-        Some(LogicalPlan::Extension(Extension {
+        let degrees = LogicalPlan::Extension(Extension {
             node: Arc::new(counted),
-        }))
+        });
+        let column = |name: &str| Expr::Column(Column::new_unqualified(name));
+        let mut columns = vec![column(key).alias(key_alias), column(count)];
+        if include_loops {
+            columns.push(column(loops));
+        }
+        LogicalPlanBuilder::from(degrees)
+            .project(columns)
+            .and_then(|b| b.build())
+            .ok()
     }
 
     fn count_degrees(&mut self, fields: [Field; 2]) -> Result<()> {
@@ -2222,7 +2296,7 @@ impl CsrExpandNode {
         self
     }
 
-    pub(crate) fn with_traversal(mut self, traversal: crate::csr_traversal::Traversal) -> Self {
+    pub(crate) fn with_traversal(mut self, traversal: TrailWalk) -> Self {
         self.traversal = Some(Arc::new(traversal));
         self
     }
@@ -2391,7 +2465,60 @@ impl PartialOrd for CsrExpandNode {
         }
         (&self.key_column, names(&self.endpoints))
             .partial_cmp(&(&other.key_column, names(&other.endpoints)))
+            .filter(|order| *order != Ordering::Equal || self == other)
     }
+}
+
+/// Collect every `Expr::Placeholder` leaf in `expr`, in tree order.
+pub(crate) fn placeholders(expr: Option<&Expr>) -> Vec<Expr> {
+    let mut found = Vec::new();
+    if let Some(expr) = expr {
+        expr.apply(|e| {
+            if matches!(e, Expr::Placeholder(_)) {
+                found.push(e.clone());
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .expect("visiting does not fail");
+    }
+    found
+}
+
+/// Replace every `Expr::Placeholder` leaf in `expr` with the next item from `values`.
+pub(crate) fn replace_placeholders(
+    expr: Expr,
+    values: &mut impl Iterator<Item = Expr>,
+) -> datafusion::common::Result<Expr> {
+    Ok(expr
+        .transform_up(|e| match e {
+            Expr::Placeholder(_) => Ok(Transformed::yes(values.next().ok_or_else(|| {
+                datafusion::common::internal_datafusion_err!("missing bound placeholder value")
+            })?)),
+            other => Ok(Transformed::no(other)),
+        })?
+        .data)
+}
+
+/// Shared projection-pushdown helper for single-input graph extension nodes: keeps
+/// requested input columns plus the named key columns required by the operator.
+pub(super) fn necessary_input_columns<'a>(
+    input: &LogicalPlan,
+    output_columns: &[usize],
+    required_names: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<Vec<usize>>> {
+    let schema = input.schema();
+    let input_width = schema.fields().len();
+    let mut needed: Vec<usize> = output_columns
+        .iter()
+        .copied()
+        .filter(|&i| i < input_width)
+        .collect();
+    for name in required_names {
+        needed.push(schema.index_of_column_by_name(None, name)?);
+    }
+    needed.sort_unstable();
+    needed.dedup();
+    Some(vec![needed])
 }
 
 // DataFusion formats every extension node while planning it; printing the input plan
@@ -2416,7 +2543,10 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
     }
 
     fn expressions(&self) -> Vec<Expr> {
-        vec![]
+        placeholders(self.target_filter.as_ref())
+            .into_iter()
+            .chain(placeholders(self.edge_filter.as_ref()))
+            .collect()
     }
 
     /// Filters on input columns may move below the expansion; filters on the
@@ -2426,32 +2556,13 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
     }
 
     /// Projection pushdown: the input only needs the requested input columns plus
-    /// the key; the two appended columns are computed here.
+    /// the key; the appended columns are computed here.
     fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
-        let input_width = self.input.schema().fields().len();
-        let key = self
-            .input
-            .schema()
-            .index_of_column_by_name(None, &self.key_column)?;
-        let closing = self
-            .closing_column
-            .as_deref()
-            .map(|c| self.input.schema().index_of_column_by_name(None, c));
-        let closing = match closing {
-            Some(None) => return None,
-            Some(Some(i)) => Some(i),
-            None => None,
-        };
-        let mut needed: Vec<usize> = output_columns
-            .iter()
-            .copied()
-            .filter(|&i| i < input_width)
-            .chain(std::iter::once(key))
-            .chain(closing)
-            .collect();
-        needed.sort_unstable();
-        needed.dedup();
-        Some(vec![needed])
+        necessary_input_columns(
+            &self.input,
+            output_columns,
+            std::iter::once(self.key_column.as_str()).chain(self.closing_column.as_deref()),
+        )
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -2486,7 +2597,8 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
             write!(f, ", match={}", column)?;
         }
         if let Some(walk) = &self.traversal {
-            write!(f, ", iterative hops={}..{}", walk.min_hops, walk.max_hops)?;
+            let (min_hops, max_hops) = walk.hop_bounds();
+            write!(f, ", iterative hops={}..{}", min_hops, max_hops)?;
         }
         if let Some([count, loops]) = &self.degrees {
             write!(f, ", degrees=[{}, {}]", count.name(), loops.name())?;
@@ -2499,17 +2611,28 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
 
     fn with_exprs_and_inputs(
         &self,
-        _exprs: Vec<Expr>,
+        exprs: Vec<Expr>,
         inputs: Vec<LogicalPlan>,
     ) -> datafusion::common::Result<Self> {
         let input = inputs.into_iter().next().expect("CsrExpand has one input");
-        self.rebuilt(
-            input,
-            self.endpoints.clone(),
-            self.target.clone(),
-            self.edge.clone(),
-        )
-        .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))
+        let mut node = self
+            .rebuilt(
+                input,
+                self.endpoints.clone(),
+                self.target.clone(),
+                self.edge.clone(),
+            )
+            .map_err(|e| datafusion::common::DataFusionError::Plan(e.to_string()))?;
+        if !exprs.is_empty() {
+            let mut values = exprs.into_iter();
+            if let Some(filter) = node.target_filter.take() {
+                node.target_filter = Some(replace_placeholders(filter, &mut values)?);
+            }
+            if let Some(filter) = node.edge_filter.take() {
+                node.edge_filter = Some(replace_placeholders(filter, &mut values)?);
+            }
+        }
+        Ok(node)
     }
 }
 
@@ -2534,7 +2657,7 @@ pub struct CsrExpandExec {
     /// The same, for the named relationship's output columns.
     edge_columns_state: Arc<EdgeScanState>,
     closing_column: Option<String>,
-    traversal: Option<Arc<crate::csr_traversal::Traversal>>,
+    traversal: Option<Arc<TrailWalk>>,
     /// Count each input row's neighbours instead of emitting them.
     degrees: bool,
     /// Keep each input row without a neighbour once, with null added columns.
@@ -2562,7 +2685,7 @@ impl CsrExpandExec {
         target_filter: Option<CompiledFilter>,
         edge_filter: Option<CompiledFilter>,
         closing_column: Option<String>,
-        traversal: Option<Arc<crate::csr_traversal::Traversal>>,
+        traversal: Option<Arc<TrailWalk>>,
         degrees: bool,
         outer: bool,
         schema: SchemaRef,
@@ -2771,6 +2894,12 @@ impl BatchExpansion {
         } else {
             None
         };
+        let limit = batch_size.max(1);
+        let edge_mask = if ROWS {
+            self.edge_mask.as_deref()
+        } else {
+            None
+        };
         'rows: while row < self.keys.len() {
             let i = row;
             let previous_work = work;
@@ -2824,26 +2953,9 @@ impl BatchExpansion {
                         let edge_row = edges[position.forward];
                         position.forward += 1;
                         work += 1;
-                        if ROWS
-                            && self
-                                .edge_mask
-                                .as_ref()
-                                .is_some_and(|m| !m.contains(edge_row))
-                        {
-                            continue;
-                        }
-                        if let Some(target) = target {
-                            let Some(target_row) = target.rows.position(neighbor) else {
-                                continue;
-                            };
-                            chunk.target_positions.push(target_row);
-                        }
-                        chunk.rows.push(i as u32);
-                        chunk.neighbor_values.push(neighbor);
-                        if ROWS {
-                            chunk.edge_rows.push(edge_row);
-                        }
-                        if chunk.rows.len() == batch_size.max(1) {
+                        if chunk.push_match::<ROWS>(
+                            i as u32, neighbor, edge_row, edge_mask, target, limit,
+                        ) {
                             break 'rows;
                         }
                     }
@@ -2856,14 +2968,6 @@ impl BatchExpansion {
                         let Some((neighbor, edge_row)) = candidate else {
                             continue;
                         };
-                        if ROWS
-                            && self
-                                .edge_mask
-                                .as_ref()
-                                .is_some_and(|m| !m.contains(edge_row))
-                        {
-                            continue;
-                        }
                         if wanted.is_some_and(|w| w != neighbor as i64) {
                             continue;
                         }
@@ -2872,18 +2976,9 @@ impl BatchExpansion {
                         } else {
                             neighbor as i64
                         };
-                        if let Some(target) = target {
-                            let Some(target_row) = target.rows.position(neighbor) else {
-                                continue;
-                            };
-                            chunk.target_positions.push(target_row);
-                        }
-                        chunk.rows.push(i as u32);
-                        chunk.neighbor_values.push(neighbor);
-                        if ROWS {
-                            chunk.edge_rows.push(edge_row);
-                        }
-                        if chunk.rows.len() == batch_size.max(1) {
+                        if chunk.push_match::<ROWS>(
+                            i as u32, neighbor, edge_row, edge_mask, target, limit,
+                        ) {
                             break 'rows;
                         }
                     }
@@ -2908,12 +3003,11 @@ impl BatchExpansion {
 
     async fn next_path_chunk(
         &mut self,
-        graph: &crate::csr_traversal::Traversal,
+        walk: &TrailWalk,
         target: Option<&TargetLookup>,
         batch_size: usize,
     ) -> ExpandedRows {
         let mut chunk = ExpandedRows::default();
-        let walk = graph.walk();
         let limit = batch_size.max(1);
         let mut ends = Vec::new();
         let mut source_work = 0_usize;
@@ -2976,6 +3070,34 @@ struct ExpandedRows {
 }
 
 impl ExpandedRows {
+    /// Append one surviving edge match to this chunk; returns true when `limit` is reached.
+    #[inline(always)]
+    fn push_match<const ROWS: bool>(
+        &mut self,
+        row: u32,
+        neighbor: i64,
+        edge_row: u64,
+        edge_mask: Option<&EdgeMask>,
+        target: Option<&TargetLookup>,
+        limit: usize,
+    ) -> bool {
+        if ROWS && edge_mask.is_some_and(|m| !m.contains(edge_row)) {
+            return false;
+        }
+        if let Some(target) = target {
+            let Some(target_row) = target.rows.position(neighbor) else {
+                return false;
+            };
+            self.target_positions.push(target_row);
+        }
+        self.rows.push(row);
+        self.neighbor_values.push(neighbor);
+        if ROWS {
+            self.edge_rows.push(edge_row);
+        }
+        self.rows.len() == limit
+    }
+
     /// Keep the rows whose entry in `keep` is true.
     fn retain(&mut self, keep: &[bool]) {
         retain_by_mask(&mut self.rows, keep);
@@ -3001,6 +3123,7 @@ async fn materialize(
     matched: Option<&mut [bool]>,
 ) -> datafusion::common::Result<RecordBatch> {
     let mut expanded = expanded;
+    let mut reused_edge: Vec<(usize, ArrayRef)> = Vec::new();
     if let (Some(edge), Some(filter)) = (edge, edge_filter) {
         // Fetch only the relationship filter's columns and drop failing edges first.
         let columns = edge
@@ -3008,11 +3131,18 @@ async fn materialize(
             .take(&expanded.edge_rows, &filter.columns)
             .await
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-        expanded.retain(&filter.keep(columns)?);
+        let keep = filter.keep(columns.clone())?;
+        let mask = arrow::array::BooleanArray::from(keep.clone());
+        for (array, &column) in columns.into_iter().zip(&filter.columns) {
+            if edge.columns.contains(&column) {
+                reused_edge.push((column, filter_array(array.as_ref(), &mask)?));
+            }
+        }
+        expanded.retain(&keep);
     }
     let reused = match (target, target_filter) {
         (Some(target), Some(filter)) => {
-            filter_targets(target, scanned, filter, &mut expanded).await?
+            filter_targets(target, scanned, filter, &mut expanded, &mut reused_edge).await?
         }
         _ => vec![],
     };
@@ -3072,13 +3202,41 @@ async fn materialize(
     if let Some(edge) = edge {
         // Counted here, after the filters, so only edges that are fetched count.
         let read = edge_state.read_once(edge, edge_rows.len() as u64, edge_scan_after);
-        let fetched = match read.await {
-            Ok(Some(scanned)) => scanned.take(&edge_rows),
-            Ok(None) => edge.rows.take(&edge_rows, &edge.columns).await,
-            Err(e) => Err(e),
+        match read.await {
+            Ok(Some(scanned)) => {
+                let fetched = scanned
+                    .take(&edge_rows)
+                    .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+                columns.extend(fetched);
+            }
+            Ok(None) => {
+                let fetch: Vec<usize> = edge
+                    .columns
+                    .iter()
+                    .copied()
+                    .filter(|&c| !reused_edge.iter().any(|(column, _)| *column == c))
+                    .collect();
+                let mut fetched = if fetch.is_empty() {
+                    Vec::new()
+                } else {
+                    edge.rows
+                        .take(&edge_rows, &fetch)
+                        .await
+                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?
+                }
+                .into_iter();
+                for &c in &edge.columns {
+                    columns.push(
+                        if let Some((_, array)) = reused_edge.iter().find(|(col, _)| *col == c) {
+                            array.clone()
+                        } else {
+                            fetched.next().expect("one fetched array per edge column")
+                        },
+                    );
+                }
+            }
+            Err(e) => return Err(datafusion::common::DataFusionError::External(Box::new(e))),
         }
-        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-        columns.extend(fetched);
     }
     Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
@@ -3091,6 +3249,7 @@ async fn filter_targets(
     scanned: Option<&TargetColumns>,
     filter: &CompiledFilter,
     expanded: &mut ExpandedRows,
+    reused_edge: &mut [(usize, ArrayRef)],
 ) -> datafusion::common::Result<Vec<(usize, ArrayRef)>> {
     let fetch: Vec<_> = filter
         .columns
@@ -3133,6 +3292,9 @@ async fn filter_targets(
             reused.push((column, filter_array(candidates.column(i), mask)?));
         }
     }
+    for (_, array) in reused_edge {
+        *array = filter_array(array.as_ref(), mask)?;
+    }
     expanded.retain(&keep);
     Ok(reused)
 }
@@ -3170,7 +3332,8 @@ impl DisplayAs for CsrExpandExec {
             write!(f, ", match={}", column)?;
         }
         if let Some(walk) = &self.traversal {
-            write!(f, ", iterative hops={}..{}", walk.min_hops, walk.max_hops)?;
+            let (min_hops, max_hops) = walk.hop_bounds();
+            write!(f, ", iterative hops={}..{}", min_hops, max_hops)?;
         }
         if self.degrees {
             let names: Vec<_> = self.schema.fields().iter().rev().take(2).collect();
@@ -3425,24 +3588,26 @@ impl ExecutionPlan for CsrExpandExec {
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
                             expansion.matched = outer.then(|| vec![false; rows]);
-                            let undecided =
-                                edges_known && edge_columns_state.columns.get().is_none();
+                            let undecided = edges_known && edge_columns_state.0.get().is_none();
                             if let Some(edge) = edge.as_deref().filter(|_| undecided) {
                                 let keys = expansion.keys.iter().flatten();
                                 let expected: u64 =
                                     keys.map(|key| adjacency.degree_bound(key) as u64).sum();
-                                edge_columns_state
-                                    .read_once(edge, 0, edge_scan_after.saturating_sub(expected))
-                                    .await
-                                    .map_err(|e| {
-                                        datafusion::common::DataFusionError::External(Box::new(e))
-                                    })?;
+                                Box::pin(edge_columns_state.read_once(
+                                    edge,
+                                    0,
+                                    edge_scan_after.saturating_sub(expected),
+                                ))
+                                .await
+                                .map_err(|e| {
+                                    datafusion::common::DataFusionError::External(Box::new(e))
+                                })?;
                             }
                             pending = Some(expansion);
                         }
                         let expansion = pending.as_mut().expect("input batch just set");
                         // Once built, the mask filters edges during expansion instead.
-                        let mask = edge_filter.as_ref().and(edge_state.mask.get().cloned());
+                        let mask = edge_filter.as_ref().and(edge_state.0.get().cloned());
                         let mut filter = if mask.is_some() {
                             None
                         } else {
@@ -3474,24 +3639,19 @@ impl ExecutionPlan for CsrExpandExec {
                         }
                         let mut chunk = chunk;
                         if let (Some(edge), Some(compiled)) = (&edge, filter) {
-                            // Decide before fetching: a chunk that crosses the threshold is
-                            // filtered by the new mask, without its own scattered fetch.
-                            // Same rule as `EdgeFilterState::mask_if_due`, kept inline: awaiting
-                            // that helper here slowed IC12 by 10% and custom query 30 by 6%.
-                            use std::sync::atomic::Ordering::Relaxed;
+                            // Synchronous fast-path check; cold boxed async init keeps the
+                            // per-chunk `try_unfold` future small.
                             let expanded = chunk.rows.len() as u64;
-                            if edge_state.expanded.fetch_add(expanded, Relaxed) + expanded
-                                >= mask_after
-                            {
-                                let _building = edge_state.building.lock().await;
-                                if edge_state.mask.get().is_none() {
+                            if edge_state.0.should_build(expanded, mask_after) {
+                                Box::pin(edge_state.0.get_or_try_init(|| async {
                                     let mask = edge.rows.mask(compiled).await.map_err(|e| {
                                         datafusion::common::DataFusionError::External(Box::new(e))
                                     })?;
-                                    let _ = edge_state.mask.set(Arc::new(mask));
-                                }
+                                    Ok::<_, datafusion::common::DataFusionError>(Arc::new(mask))
+                                }))
+                                .await?;
                             }
-                            if let Some(mask) = edge_state.mask.get() {
+                            if let Some(mask) = edge_state.0.get() {
                                 let keep: Vec<bool> =
                                     chunk.edge_rows.iter().map(|&r| mask.contains(r)).collect();
                                 chunk.retain(&keep);
@@ -3500,16 +3660,10 @@ impl ExecutionPlan for CsrExpandExec {
                         }
                         if let Some(target) = target.as_deref().filter(|_| !scan_columns.is_empty())
                         {
-                            // Same decision as the edge mask: this chunk already uses the read.
-                            use std::sync::atomic::Ordering::Relaxed;
                             let fetched = chunk.target_positions.len() as u64;
-                            if target_state.columns.get().is_none()
-                                && target_state.fetched.fetch_add(fetched, Relaxed) + fetched
-                                    >= scan_after
-                            {
-                                let _building = target_state.building.lock().await;
-                                if target_state.columns.get().is_none() {
-                                    let columns =
+                            if target_state.0.should_build(fetched, scan_after) {
+                                Box::pin(target_state.0.get_or_try_init(|| async {
+                                    let cols =
                                         target.rows.scan_columns(&scan_columns).await.map_err(
                                             |e| {
                                                 datafusion::common::DataFusionError::External(
@@ -3517,17 +3671,24 @@ impl ExecutionPlan for CsrExpandExec {
                                                 )
                                             },
                                         )?;
-                                    let _ = target_state.columns.set(columns.map(Arc::new));
-                                }
+                                    Ok::<_, datafusion::common::DataFusionError>(cols.map(Arc::new))
+                                }))
+                                .await?;
                             }
                         }
-                        let scanned = target_state.columns.get().cloned().flatten();
+                        let scanned = target_state.0.get().cloned().flatten();
                         if let Some((counts, loops)) = expansion.degrees.as_mut() {
                             if let (Some(target), Some(compiled)) =
                                 (target.as_deref(), target_filter.as_deref())
                             {
-                                filter_targets(target, scanned.as_deref(), compiled, &mut chunk)
-                                    .await?;
+                                filter_targets(
+                                    target,
+                                    scanned.as_deref(),
+                                    compiled,
+                                    &mut chunk,
+                                    &mut [],
+                                )
+                                .await?;
                             }
                             for (&row, &neighbor) in chunk.rows.iter().zip(&chunk.neighbor_values) {
                                 let key = expansion.keys.value(row as usize);
@@ -3608,10 +3769,6 @@ impl ExtensionPlanner for CsrExtensionPlanner {
         }
         if let Some(node) = node.as_any().downcast_ref::<TrailWalkNode>() {
             return Ok(Some(trail_walk::plan_trail_walk(node, physical_inputs)));
-        }
-        if node.as_any().is::<HopDegreesNode>() {
-            // Not lowered by `CountCsrDegrees`: run the aggregate it wraps.
-            return Ok(Some(physical_inputs[0].clone()));
         }
         let Some(node) = node.as_any().downcast_ref::<CsrExpandNode>() else {
             return Ok(None);
@@ -3750,129 +3907,6 @@ impl OptimizerRule for PushCsrTargetFilters {
                     Some(rest) => LogicalPlanBuilder::from(rebuilt).filter(rest)?.build()?,
                     None => rebuilt,
                 },
-            ))
-        })
-    }
-}
-
-/// A hop's per-node count: an aggregate grouping a hop by its key, `count(*)` as `count`
-/// and, optionally, the rows whose other end is the key as `loops`. [`CountCsrDegrees`]
-/// replaces it with [`CsrExpandNode::degrees`] when the hop qualifies, and otherwise
-/// with the aggregate. It is lowered in the optimizer rather than when planning, as the
-/// hop's target filter may hold query parameters, bound only after planning.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd)]
-pub struct HopDegreesNode {
-    aggregate: LogicalPlan,
-    key: String,
-    count: String,
-    loops: String,
-}
-
-impl HopDegreesNode {
-    pub fn new(aggregate: LogicalPlan, key: &str, count: &str, loops: &str) -> Self {
-        Self {
-            aggregate,
-            key: key.to_string(),
-            count: count.to_string(),
-            loops: loops.to_string(),
-        }
-    }
-
-    /// The degree plan with the aggregate's output columns, if the hop qualifies.
-    fn lowered(&self) -> Option<LogicalPlan> {
-        let LogicalPlan::Aggregate(aggregate) = &self.aggregate else {
-            return None;
-        };
-        let degrees = CsrExpandNode::degrees(&aggregate.input, &self.count, &self.loops)?;
-        let column = |name: &str| Expr::Column(Column::new_unqualified(name));
-        let fields = self.aggregate.schema().fields();
-        let mut columns = vec![column(&self.key).alias(fields[0].name())];
-        columns.extend(fields[1..].iter().map(|f| column(f.name())));
-        LogicalPlanBuilder::from(degrees)
-            .project(columns)
-            .and_then(|b| b.build())
-            .ok()
-    }
-}
-
-impl std::fmt::Debug for HopDegreesNode {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        UserDefinedLogicalNodeCore::fmt_for_explain(self, f)
-    }
-}
-
-impl UserDefinedLogicalNodeCore for HopDegreesNode {
-    fn name(&self) -> &str {
-        "HopDegrees"
-    }
-
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![&self.aggregate]
-    }
-
-    fn schema(&self) -> &DFSchemaRef {
-        self.aggregate.schema()
-    }
-
-    fn expressions(&self) -> Vec<Expr> {
-        vec![]
-    }
-
-    /// Keeps filters above, so that the aggregate stays the node's input.
-    fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
-        self.aggregate
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect()
-    }
-
-    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
-        Some(vec![output_columns.to_vec()])
-    }
-
-    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "HopDegrees: key={}", self.key)
-    }
-
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<Expr>,
-        inputs: Vec<LogicalPlan>,
-    ) -> datafusion::common::Result<Self> {
-        let aggregate = inputs.into_iter().next().expect("HopDegrees has one input");
-        Ok(Self {
-            aggregate,
-            ..self.clone()
-        })
-    }
-}
-
-/// Optimizer rule: lower each [`HopDegreesNode`], after [`PushCsrTargetFilters`] has
-/// moved the hop's target filter into its CSR node.
-#[derive(Debug, Default)]
-pub struct CountCsrDegrees;
-
-impl OptimizerRule for CountCsrDegrees {
-    fn name(&self) -> &str {
-        "count_csr_degrees"
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
-    ) -> datafusion::common::Result<Transformed<LogicalPlan>> {
-        plan.transform_up(|node| {
-            let LogicalPlan::Extension(ext) = &node else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(hop) = ext.node.as_any().downcast_ref::<HopDegreesNode>() else {
-                return Ok(Transformed::no(node));
-            };
-            Ok(Transformed::yes(
-                hop.lowered().unwrap_or_else(|| hop.aggregate.clone()),
             ))
         })
     }
@@ -4404,7 +4438,7 @@ mod tests {
                     .unwrap(),
             ),
         );
-        let walk = crate::csr_traversal::Traversal::new(
+        let walk = TrailWalk::single_segment(
             &config,
             &catalog,
             &["KNOWS".into()],
@@ -5258,14 +5292,14 @@ mod tests {
                     [keep]
                 );
             }
-            assert!(lazy.mask.get().is_none());
+            assert!(lazy.0.get().is_none());
             // By mask: the first check crosses the threshold.
             let masked = EdgeFilterState::default();
             assert_eq!(
                 masked.keep(&rows, &addresses, &compiled, 1).await.unwrap(),
                 expected
             );
-            assert!(masked.mask.get().is_some());
+            assert!(masked.0.get().is_some());
         }
     }
 }

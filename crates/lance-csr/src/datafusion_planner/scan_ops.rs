@@ -39,6 +39,55 @@ pub(super) fn source_column(schema: &arrow_schema::Schema, name: &str) -> Expr {
 use super::DataFusionPlanner;
 
 impl DataFusionPlanner {
+    /// Scan a node table source, apply inline property filters, and qualify columns as `var__col`.
+    pub(crate) fn scan_node_source(
+        &self,
+        source: Arc<dyn datafusion::logical_expr::TableSource>,
+        label: &str,
+        variable: &str,
+        properties: &HashMap<String, PropertyValue>,
+    ) -> Result<LogicalPlan> {
+        let schema = source.schema();
+        let normalized_label = label.to_lowercase();
+        let mut builder = LogicalPlanBuilder::scan(&normalized_label, source, None)
+            .map_err(|e| self.plan_error(&format!("Failed to scan node source '{}'", label), e))?;
+
+        if !properties.is_empty() {
+            let filter_exprs: Vec<Expr> = properties
+                .iter()
+                .map(|(k, v)| {
+                    let lit_expr = self
+                        .unresolved_value_expr(&crate::ast::ValueExpression::Literal(v.clone()));
+                    Expr::BinaryExpr(BinaryExpr {
+                        left: Box::new(source_column(&schema, k)),
+                        op: Operator::Eq,
+                        right: Box::new(lit_expr),
+                    })
+                })
+                .collect();
+            let combined_filter = datafusion::logical_expr::utils::conjunction(filter_exprs)
+                .ok_or_else(|| crate::error::GraphError::internal("non-empty property filters"))?;
+            builder = builder
+                .filter(combined_filter)
+                .map_err(|e| self.plan_error("Failed to apply property filters", e))?;
+        }
+
+        let qualified_exprs: Vec<Expr> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let qualified_name = qualify_column(variable, field.name());
+                col(Column::new_unqualified(field.name())).alias(&qualified_name)
+            })
+            .collect();
+
+        builder
+            .project(qualified_exprs)
+            .map_err(|e| self.plan_error("Failed to project qualified columns", e))?
+            .build()
+            .map_err(|e| self.plan_error("Failed to build scan plan", e))
+    }
+
     /// Build a qualified node scan with property filters and column aliasing
     pub(crate) fn build_scan(
         &self,
@@ -47,67 +96,10 @@ impl DataFusionPlanner {
         label: &str,
         properties: &HashMap<String, PropertyValue>,
     ) -> Result<LogicalPlan> {
-        // Try to use catalog if available
         if let Some(cat) = &self.catalog {
-            // Catalog exists - check if label is registered
             if let Some(source) = cat.node_source(label) {
-                // Get schema before moving source
-                let schema = source.schema();
-                // Normalize label for table scan (case-insensitive)
-                let normalized_label = label.to_lowercase();
-                let mut builder = LogicalPlanBuilder::scan(&normalized_label, source, None)
-                    .map_err(|e| {
-                        self.plan_error(&format!("Failed to scan node source '{}'", label), e)
-                    })?;
-
-                // Combine property filters into single predicate for efficiency
-                if !properties.is_empty() {
-                    let filter_exprs: Vec<Expr> = properties
-                        .iter()
-                        .map(|(k, v)| {
-                            let lit_expr = self.unresolved_value_expr(
-                                &crate::ast::ValueExpression::Literal(v.clone()),
-                            );
-                            Expr::BinaryExpr(BinaryExpr {
-                                left: Box::new(source_column(&schema, k)),
-                                op: Operator::Eq,
-                                right: Box::new(lit_expr),
-                            })
-                        })
-                        .collect();
-
-                    // Combine with AND if multiple filters
-                    let combined_filter =
-                        datafusion::logical_expr::utils::conjunction(filter_exprs).ok_or_else(
-                            || crate::error::GraphError::internal("non-empty property filters"),
-                        )?;
-
-                    builder = builder
-                        .filter(combined_filter)
-                        .map_err(|e| self.plan_error("Failed to apply property filters", e))?;
-                }
-
-                // Create qualified column aliases: variable__property
-                // Normalize both variable and field names for case-insensitive behavior
-                let qualified_exprs: Vec<Expr> = schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        let qualified_name = qualify_column(variable, field.name());
-                        col(Column::new_unqualified(field.name())).alias(&qualified_name)
-                    })
-                    .collect();
-
-                // Add projection with qualified aliases
-                builder = builder
-                    .project(qualified_exprs)
-                    .map_err(|e| self.plan_error("Failed to project qualified columns", e))?;
-
-                return builder
-                    .build()
-                    .map_err(|e| self.plan_error("Failed to build scan plan", e));
+                return self.scan_node_source(source, label, variable, properties);
             } else {
-                // Catalog exists but label not found - fail fast
                 return Err(crate::error::GraphError::ConfigError {
                     message: crate::error::unknown_node_label_message(label),
                     location: snafu::Location::new(file!(), line!(), column!()),
@@ -116,16 +108,12 @@ impl DataFusionPlanner {
         }
 
         // No catalog attached - create empty source fallback for flexibility
-        // This allows planners created with DataFusionPlanner::new() to work
-        // without requiring a catalog, though they won't have actual data sources
         let empty_source = Arc::new(crate::SimpleTableSource::empty());
         let normalized_label = label.to_lowercase();
-        let builder =
-            LogicalPlanBuilder::scan(&normalized_label, empty_source, None).map_err(|e| {
+        LogicalPlanBuilder::scan(&normalized_label, empty_source, None)
+            .map_err(|e| {
                 self.plan_error(&format!("Failed to create table scan for '{}'", label), e)
-            })?;
-
-        builder
+            })?
             .build()
             .map_err(|e| self.plan_error("Failed to build scan plan", e))
     }

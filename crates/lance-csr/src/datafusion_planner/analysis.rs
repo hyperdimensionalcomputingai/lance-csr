@@ -176,8 +176,8 @@ fn note_relationship_types(op: &LogicalOperator, demand: &mut TypeDemand) {
         requested,
         hops_above,
     } = demand;
-    use crate::ast::{transform_boolean_values, transform_value, ValueExpression as V};
-    let mut note = |value: &mut V| {
+    use crate::ast::{visit_boolean_values, visit_value, ValueExpression as V};
+    let mut note = |value: &V| {
         if let V::ScalarFunction { name, args } = value {
             if name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("labels") {
                 if let [V::Variable(variable)] = args.as_slice() {
@@ -187,17 +187,15 @@ fn note_relationship_types(op: &LogicalOperator, demand: &mut TypeDemand) {
         }
     };
     match op {
-        LogicalOperator::Filter { predicate, .. } => {
-            transform_boolean_values(&mut predicate.clone(), &mut note)
-        }
+        LogicalOperator::Filter { predicate, .. } => visit_boolean_values(predicate, &mut note),
         LogicalOperator::Sort { sort_items, .. } => {
             for item in sort_items {
-                transform_value(&mut item.expression.clone(), &mut note);
+                visit_value(&item.expression, &mut note);
             }
         }
         LogicalOperator::Project { projections, .. } => {
             for item in projections {
-                transform_value(&mut item.expression.clone(), &mut note);
+                visit_value(&item.expression, &mut note);
             }
             if !requested.is_empty() {
                 for item in projections {
@@ -235,16 +233,14 @@ fn note_relationship_types(op: &LogicalOperator, demand: &mut TypeDemand) {
                 }
             }
         }
-        LogicalOperator::Unwind { expression, .. } => {
-            transform_value(&mut expression.clone(), &mut note)
-        }
+        LogicalOperator::Unwind { expression, .. } => visit_value(expression, &mut note),
         LogicalOperator::ListComprehension {
             list, keep, map, ..
         } => {
-            transform_value(&mut list.clone(), &mut note);
-            transform_value(&mut map.clone(), &mut note);
+            visit_value(list, &mut note);
+            visit_value(map, &mut note);
             if let Some(predicate) = keep {
-                transform_boolean_values(&mut predicate.clone(), &mut note);
+                visit_boolean_values(predicate, &mut note);
             }
         }
         _ => {}

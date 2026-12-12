@@ -127,9 +127,10 @@ fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
         .collect();
     needed.sort_unstable();
     needed.dedup();
+    let pruned_input = prune(input.clone(), &needed)?.data;
     let mut plan = LogicalPlan::Sort(Sort {
         expr: keys,
-        input: Arc::new(prune(input.clone(), &needed)?.data),
+        input: Arc::new(pruned_input.clone()),
         fetch: sort.fetch,
     });
     // One lookup per node; a column still present is read below the sort.
@@ -148,7 +149,13 @@ fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
         }
     }
     if lookups.is_empty() {
-        return Ok(None);
+        // Reuse the already-pruned input instead of discarding it and re-traversing.
+        let proj = Projection::try_new(projection.expr.clone(), Arc::new(pruned_input))?;
+        return Ok(Some(LogicalPlan::Sort(Sort {
+            expr: sort.expr.clone(),
+            input: Arc::new(LogicalPlan::Projection(proj)),
+            fetch: sort.fetch,
+        })));
     }
     for mut columns in lookups {
         columns.sort_unstable_by_key(|c| c.column);
@@ -231,14 +238,14 @@ fn hop_wide_columns(plan: &LogicalPlan, found: &mut HashMap<String, Option<LateC
     };
     match hop.and_then(|h| h.target.as_ref().filter(|_| h.degrees.is_none())) {
         None => {
+            let input_names: HashSet<&str> = plan
+                .inputs()
+                .iter()
+                .flat_map(|i| i.schema().fields().iter().map(|f| f.name().as_str()))
+                .collect();
             for field in plan.schema().fields() {
-                let name = field.name();
-                if !plan
-                    .inputs()
-                    .iter()
-                    .any(|i| i.schema().fields().iter().any(|f| f.name() == name))
-                {
-                    found.insert(name.clone(), None);
+                if !input_names.contains(field.name().as_str()) {
+                    found.insert(field.name().clone(), None);
                 }
             }
         }

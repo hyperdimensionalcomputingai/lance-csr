@@ -88,6 +88,248 @@ impl CypherQuery {
         }
     }
 
+    /// Visit every top-level value and predicate expression in this query scope
+    /// (excluding UNION branches; combine with [`Self::for_each_query`] for all branches).
+    pub(crate) fn for_each_scope_expr<'a>(&'a self, f: &mut dyn FnMut(ExprRef<'a>)) {
+        fn visit_clauses<'a>(clauses: &'a [ReadingClause], f: &mut dyn FnMut(ExprRef<'a>)) {
+            for clause in clauses {
+                match clause {
+                    ReadingClause::Match(m) => {
+                        if let Some(w) = &m.where_clause {
+                            f(ExprRef::Boolean(&w.expression));
+                        }
+                    }
+                    ReadingClause::Unwind(u) => f(ExprRef::Value(&u.expression)),
+                }
+            }
+        }
+        fn visit_order<'a>(order_by: &'a Option<OrderByClause>, f: &mut dyn FnMut(ExprRef<'a>)) {
+            for item in order_by.iter().flat_map(|o| &o.items) {
+                f(ExprRef::Value(&item.expression));
+            }
+        }
+        fn visit_with<'a>(with: &'a WithClause, f: &mut dyn FnMut(ExprRef<'a>)) {
+            for item in &with.items {
+                f(ExprRef::Value(&item.expression));
+            }
+            visit_order(&with.order_by, f);
+            if let Some(w) = &with.where_clause {
+                f(ExprRef::Boolean(&w.expression));
+            }
+        }
+        visit_clauses(&self.reading_clauses, f);
+        if let Some(w) = &self.where_clause {
+            f(ExprRef::Boolean(&w.expression));
+        }
+        if let Some(w) = &self.with_clause {
+            visit_with(w, f);
+        }
+        visit_clauses(&self.post_with_reading_clauses, f);
+        if let Some(w) = &self.post_with_where_clause {
+            f(ExprRef::Boolean(&w.expression));
+        }
+        for stage in &self.further_with_stages {
+            visit_with(&stage.with_clause, f);
+            visit_clauses(&stage.reading_clauses, f);
+            if let Some(w) = &stage.where_clause {
+                f(ExprRef::Boolean(&w.expression));
+            }
+        }
+        for item in &self.return_clause.items {
+            f(ExprRef::Value(&item.expression));
+        }
+        visit_order(&self.order_by, f);
+    }
+
+    /// Visit every relationship pattern in this query, including those inside expressions
+    /// (`PatternExists`, `PatternComprehension`) and UNION branches.
+    pub(crate) fn for_each_relationship_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut RelationshipPattern),
+    ) {
+        fn in_patterns(patterns: &mut [GraphPattern], f: &mut dyn FnMut(&mut RelationshipPattern)) {
+            for pattern in patterns {
+                if let GraphPattern::Path(path) = pattern {
+                    for seg in &mut path.segments {
+                        f(&mut seg.relationship);
+                    }
+                }
+            }
+        }
+        fn in_bool(expr: &mut BooleanExpression, f: &mut dyn FnMut(&mut RelationshipPattern)) {
+            match expr {
+                BooleanExpression::Comparison { left, right, .. } => {
+                    in_val(left, f);
+                    in_val(right, f);
+                }
+                BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
+                    in_bool(a, f);
+                    in_bool(b, f);
+                }
+                BooleanExpression::Not(inner) => in_bool(inner, f),
+                BooleanExpression::PatternExists {
+                    patterns,
+                    where_clause,
+                } => {
+                    in_patterns(patterns, f);
+                    if let Some(w) = where_clause {
+                        in_bool(w, f);
+                    }
+                }
+                BooleanExpression::In { expression, list } => {
+                    in_val(expression, f);
+                    list.iter_mut().for_each(|v| in_val(v, f));
+                }
+                BooleanExpression::Member { expression, list } => {
+                    in_val(expression, f);
+                    in_val(list, f);
+                }
+                BooleanExpression::Like { expression, .. }
+                | BooleanExpression::ILike { expression, .. }
+                | BooleanExpression::Contains { expression, .. }
+                | BooleanExpression::StartsWith { expression, .. }
+                | BooleanExpression::EndsWith { expression, .. }
+                | BooleanExpression::IsNull(expression)
+                | BooleanExpression::IsNotNull(expression) => in_val(expression, f),
+                BooleanExpression::Exists(_) => {}
+            }
+        }
+        fn in_val(expr: &mut ValueExpression, f: &mut dyn FnMut(&mut RelationshipPattern)) {
+            match expr {
+                ValueExpression::ScalarFunction { args, .. }
+                | ValueExpression::AggregateFunction { args, .. } => {
+                    args.iter_mut().for_each(|a| in_val(a, f));
+                }
+                ValueExpression::Arithmetic { left, right, .. }
+                | ValueExpression::VectorDistance { left, right, .. }
+                | ValueExpression::VectorSimilarity { left, right, .. } => {
+                    in_val(left, f);
+                    in_val(right, f);
+                }
+                ValueExpression::Case { whens, otherwise } => {
+                    for (cond, then) in whens {
+                        in_bool(cond, f);
+                        in_val(then, f);
+                    }
+                    if let Some(e) = otherwise {
+                        in_val(e, f);
+                    }
+                }
+                ValueExpression::Boolean(b) => in_bool(b, f),
+                ValueExpression::Map(entries) => {
+                    entries.iter_mut().for_each(|(_, v)| in_val(v, f));
+                }
+                ValueExpression::Field { base, .. } => in_val(base, f),
+                ValueExpression::ListComprehension {
+                    list, filter, map, ..
+                } => {
+                    in_val(list, f);
+                    if let Some(b) = filter {
+                        in_bool(b, f);
+                    }
+                    if let Some(m) = map {
+                        in_val(m, f);
+                    }
+                }
+                ValueExpression::PatternComprehension {
+                    pattern,
+                    filter,
+                    map,
+                    ..
+                } => {
+                    for seg in &mut pattern.segments {
+                        f(&mut seg.relationship);
+                    }
+                    if let Some(b) = filter {
+                        in_bool(b, f);
+                    }
+                    in_val(map, f);
+                }
+                ValueExpression::Reduce {
+                    initial,
+                    list,
+                    expression,
+                    ..
+                } => {
+                    in_val(initial, f);
+                    in_val(list, f);
+                    in_val(expression, f);
+                }
+                ValueExpression::ListPredicate {
+                    list, predicate, ..
+                } => {
+                    in_val(list, f);
+                    in_val(predicate, f);
+                }
+                ValueExpression::Variable(_)
+                | ValueExpression::LocalVariable(_)
+                | ValueExpression::Property(_)
+                | ValueExpression::Literal(_)
+                | ValueExpression::Parameter(_)
+                | ValueExpression::VectorLiteral(_) => {}
+            }
+        }
+        fn visit_clauses(
+            clauses: &mut [ReadingClause],
+            f: &mut dyn FnMut(&mut RelationshipPattern),
+        ) {
+            for clause in clauses {
+                match clause {
+                    ReadingClause::Match(m) => {
+                        in_patterns(&mut m.patterns, f);
+                        if let Some(w) = &mut m.where_clause {
+                            in_bool(&mut w.expression, f);
+                        }
+                    }
+                    ReadingClause::Unwind(u) => in_val(&mut u.expression, f),
+                }
+            }
+        }
+        fn visit_order(
+            order_by: &mut Option<OrderByClause>,
+            f: &mut dyn FnMut(&mut RelationshipPattern),
+        ) {
+            for item in order_by.iter_mut().flat_map(|o| &mut o.items) {
+                in_val(&mut item.expression, f);
+            }
+        }
+        fn visit_with(with: &mut WithClause, f: &mut dyn FnMut(&mut RelationshipPattern)) {
+            for item in &mut with.items {
+                in_val(&mut item.expression, f);
+            }
+            visit_order(&mut with.order_by, f);
+            if let Some(w) = &mut with.where_clause {
+                in_bool(&mut w.expression, f);
+            }
+        }
+        visit_clauses(&mut self.reading_clauses, f);
+        visit_clauses(&mut self.post_with_reading_clauses, f);
+        for w in self
+            .where_clause
+            .iter_mut()
+            .chain(&mut self.post_with_where_clause)
+        {
+            in_bool(&mut w.expression, f);
+        }
+        if let Some(w) = &mut self.with_clause {
+            visit_with(w, f);
+        }
+        for stage in &mut self.further_with_stages {
+            visit_with(&mut stage.with_clause, f);
+            visit_clauses(&mut stage.reading_clauses, f);
+            if let Some(w) = &mut stage.where_clause {
+                in_bool(&mut w.expression, f);
+            }
+        }
+        for item in &mut self.return_clause.items {
+            in_val(&mut item.expression, f);
+        }
+        visit_order(&mut self.order_by, f);
+        for branch in &mut self.union_branches {
+            branch.query.for_each_relationship_mut(f);
+        }
+    }
+
     /// Extract all node labels referenced in the query
     pub fn get_node_labels(&self) -> Vec<String> {
         let mut labels = Vec::new();
@@ -334,6 +576,17 @@ pub enum RelationshipDirection {
     Incoming,
     /// Undirected relationship (-)
     Undirected,
+}
+
+impl RelationshipDirection {
+    /// Flip a relationship's direction (`Outgoing` <-> `Incoming`, `Undirected` unchanged).
+    pub(crate) fn reversed(&self) -> Self {
+        match self {
+            Self::Outgoing => Self::Incoming,
+            Self::Incoming => Self::Outgoing,
+            Self::Undirected => Self::Undirected,
+        }
+    }
 }
 
 /// Length range for variable-length paths
@@ -826,29 +1079,170 @@ pub(crate) fn mark_locals(expr: &mut ValueExpression, names: &[&str]) {
     });
 }
 
+/// A borrowed value or predicate expression, for unified read-only AST traversal.
+#[derive(Clone, Copy)]
+pub(crate) enum ExprRef<'a> {
+    Value(&'a ValueExpression),
+    Boolean(&'a BooleanExpression),
+}
+
+/// Pre-order traversal over a [`ValueExpression`] or [`BooleanExpression`] and all nested
+/// expressions. Returning `false` from `f` skips descending into that node's children.
+pub(crate) fn walk_expr<'a>(expr: ExprRef<'a>, f: &mut dyn FnMut(ExprRef<'a>) -> bool) {
+    if !f(expr) {
+        return;
+    }
+    match expr {
+        ExprRef::Value(v) => match v {
+            ValueExpression::ScalarFunction { args, .. }
+            | ValueExpression::AggregateFunction { args, .. } => {
+                args.iter().for_each(|a| walk_expr(ExprRef::Value(a), f))
+            }
+            ValueExpression::Arithmetic { left, right, .. }
+            | ValueExpression::VectorDistance { left, right, .. }
+            | ValueExpression::VectorSimilarity { left, right, .. } => {
+                walk_expr(ExprRef::Value(left), f);
+                walk_expr(ExprRef::Value(right), f);
+            }
+            ValueExpression::Case { whens, otherwise } => {
+                for (condition, then) in whens {
+                    walk_expr(ExprRef::Boolean(condition), f);
+                    walk_expr(ExprRef::Value(then), f);
+                }
+                if let Some(e) = otherwise {
+                    walk_expr(ExprRef::Value(e), f);
+                }
+            }
+            ValueExpression::Boolean(b) => walk_expr(ExprRef::Boolean(b), f),
+            ValueExpression::Map(entries) => entries
+                .iter()
+                .for_each(|(_, v)| walk_expr(ExprRef::Value(v), f)),
+            ValueExpression::Field { base, .. } => walk_expr(ExprRef::Value(base), f),
+            ValueExpression::ListComprehension {
+                list, filter, map, ..
+            } => {
+                walk_expr(ExprRef::Value(list), f);
+                if let Some(b) = filter {
+                    walk_expr(ExprRef::Boolean(b), f);
+                }
+                if let Some(m) = map {
+                    walk_expr(ExprRef::Value(m), f);
+                }
+            }
+            ValueExpression::PatternComprehension { filter, map, .. } => {
+                if let Some(b) = filter {
+                    walk_expr(ExprRef::Boolean(b), f);
+                }
+                walk_expr(ExprRef::Value(map), f);
+            }
+            ValueExpression::Reduce {
+                initial,
+                list,
+                expression,
+                ..
+            } => {
+                walk_expr(ExprRef::Value(initial), f);
+                walk_expr(ExprRef::Value(list), f);
+                walk_expr(ExprRef::Value(expression), f);
+            }
+            ValueExpression::ListPredicate {
+                list, predicate, ..
+            } => {
+                walk_expr(ExprRef::Value(list), f);
+                walk_expr(ExprRef::Value(predicate), f);
+            }
+            ValueExpression::Variable(_)
+            | ValueExpression::LocalVariable(_)
+            | ValueExpression::Property(_)
+            | ValueExpression::Literal(_)
+            | ValueExpression::Parameter(_)
+            | ValueExpression::VectorLiteral(_) => {}
+        },
+        ExprRef::Boolean(b) => match b {
+            BooleanExpression::Comparison { left, right, .. } => {
+                walk_expr(ExprRef::Value(left), f);
+                walk_expr(ExprRef::Value(right), f);
+            }
+            BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
+                walk_expr(ExprRef::Boolean(a), f);
+                walk_expr(ExprRef::Boolean(b), f);
+            }
+            BooleanExpression::Not(inner) => walk_expr(ExprRef::Boolean(inner), f),
+            BooleanExpression::PatternExists {
+                where_clause: Some(w),
+                ..
+            } => walk_expr(ExprRef::Boolean(w), f),
+            BooleanExpression::In { expression, list } => {
+                walk_expr(ExprRef::Value(expression), f);
+                list.iter().for_each(|v| walk_expr(ExprRef::Value(v), f));
+            }
+            BooleanExpression::Member { expression, list } => {
+                walk_expr(ExprRef::Value(expression), f);
+                walk_expr(ExprRef::Value(list), f);
+            }
+            BooleanExpression::Like { expression, .. }
+            | BooleanExpression::ILike { expression, .. }
+            | BooleanExpression::Contains { expression, .. }
+            | BooleanExpression::StartsWith { expression, .. }
+            | BooleanExpression::EndsWith { expression, .. }
+            | BooleanExpression::IsNull(expression)
+            | BooleanExpression::IsNotNull(expression) => walk_expr(ExprRef::Value(expression), f),
+            BooleanExpression::Exists(_) | BooleanExpression::PatternExists { .. } => {}
+        },
+    }
+}
+
+/// Read-only counterpart to [`transform_value`] (skips `PatternExists` subqueries).
+pub(crate) fn visit_value<'a>(expr: &'a ValueExpression, f: &mut dyn FnMut(&'a ValueExpression)) {
+    walk_expr(ExprRef::Value(expr), &mut |node| match node {
+        ExprRef::Value(v) => {
+            f(v);
+            true
+        }
+        ExprRef::Boolean(b) => !matches!(b, BooleanExpression::PatternExists { .. }),
+    });
+}
+
+/// [`visit_value`] over every value in a predicate (skips `PatternExists` subqueries).
+pub(crate) fn visit_boolean_values<'a>(
+    expr: &'a BooleanExpression,
+    f: &mut dyn FnMut(&'a ValueExpression),
+) {
+    walk_expr(ExprRef::Boolean(expr), &mut |node| match node {
+        ExprRef::Value(v) => {
+            f(v);
+            true
+        }
+        ExprRef::Boolean(b) => !matches!(b, BooleanExpression::PatternExists { .. }),
+    });
+}
+
+/// Visit every [`BooleanExpression`] inside `expr`, including nested predicates inside
+/// `Case`, `Boolean`, comprehensions, and `PatternExists.where_clause`.
+pub(crate) fn visit_booleans<'a>(
+    expr: &'a BooleanExpression,
+    f: &mut dyn FnMut(&'a BooleanExpression),
+) {
+    walk_expr(ExprRef::Boolean(expr), &mut |node| {
+        if let ExprRef::Boolean(b) = node {
+            f(b);
+        }
+        true
+    });
+}
+
 /// Expressions that need relational planning rather than scalar lambda execution.
 pub(crate) fn needs_relational_evaluation(expr: &ValueExpression) -> bool {
-    fn boolean_has_pattern(expr: &BooleanExpression) -> bool {
-        match expr {
-            BooleanExpression::PatternExists { .. } => true,
-            BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
-                boolean_has_pattern(a) || boolean_has_pattern(b)
-            }
-            BooleanExpression::Not(b) => boolean_has_pattern(b),
-            _ => false,
-        }
-    }
     let mut found = false;
-    transform_value(&mut expr.clone(), &mut |value| {
-        found |= match value {
-            ValueExpression::PatternComprehension { .. }
-            | ValueExpression::ListComprehension { .. } => true,
-            ValueExpression::Boolean(b) => boolean_has_pattern(b),
-            ValueExpression::Case { whens, .. } => {
-                whens.iter().any(|(b, _)| boolean_has_pattern(b))
-            }
-            _ => false,
-        };
+    walk_expr(ExprRef::Value(expr), &mut |node| {
+        found |= matches!(
+            node,
+            ExprRef::Value(
+                ValueExpression::PatternComprehension { .. }
+                    | ValueExpression::ListComprehension { .. }
+            ) | ExprRef::Boolean(BooleanExpression::PatternExists { .. })
+        );
+        !found
     });
     found
 }
@@ -918,5 +1312,38 @@ mod tests {
         let prop_ref = PropertyRef::new("n", "name");
         assert_eq!(prop_ref.variable, "n");
         assert_eq!(prop_ref.property, "name");
+    }
+
+    #[test]
+    fn for_each_relationship_mut_visits_every_relationship_once() {
+        let queries = [
+            (
+                "MATCH (s:Entity) RETURN size([(s)-[:CITED_IN]->(d:Document) | d.k]) > 0 AS v",
+                vec!["CITED_IN"],
+            ),
+            (
+                "MATCH (s:Entity) \
+                 RETURN CASE WHEN size([(s)-[:A]->(d:Document) | d.k]) > 0 \
+                             THEN size([(s)-[:B]->(d:Document) | d.k]) \
+                             ELSE 0 END AS v",
+                vec!["A", "B"],
+            ),
+            (
+                "MATCH (a:P)-[:TOP]->(b:P) \
+                 RETURN CASE WHEN EXISTS { \
+                     MATCH (b)-[:OUTER]->(c:P) \
+                     WHERE EXISTS { MATCH (c)-[:INNER]->(d:P) } \
+                 } THEN 1 ELSE 0 END AS v",
+                vec!["TOP", "OUTER", "INNER"],
+            ),
+        ];
+        for (cypher, expected) in queries {
+            let mut query = crate::parser::parse_cypher_query(cypher).unwrap();
+            let mut visited: Vec<String> = Vec::new();
+            query.for_each_relationship_mut(&mut |rel| {
+                visited.push(rel.types.join("|"));
+            });
+            assert_eq!(visited, expected, "{cypher}");
+        }
     }
 }

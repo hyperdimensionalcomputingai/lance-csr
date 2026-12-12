@@ -119,7 +119,6 @@ impl DataFusionPlanner {
                         location: snafu::Location::new(file!(), line!(), column!()),
                     }
                 })?;
-                let nodes = self.build_scan(ctx, variable, label, &Default::default())?;
                 let with_ids = exploded
                     .project(vec![
                         datafusion::logical_expr::wildcard(),
@@ -135,24 +134,13 @@ impl DataFusionPlanner {
                     .as_ref()
                     .and_then(|a| a.nodes(label))
                     .filter(|rows| rows.in_memory());
-                let prefix = format!("{}__", variable.to_lowercase());
-                let wanted: Option<Vec<(String, String)>> = rows.and_then(|rows| {
-                    nodes
+                if let Some(rows) = rows {
+                    let wanted: Vec<(String, String)> = rows
                         .schema()
                         .fields()
                         .iter()
-                        .map(|f| {
-                            let suffix = f.name().strip_prefix(&prefix)?;
-                            let column = rows
-                                .schema()
-                                .fields()
-                                .iter()
-                                .find(|c| c.name().eq_ignore_ascii_case(suffix))?;
-                            Some((f.name().clone(), column.name().clone()))
-                        })
-                        .collect()
-                });
-                if let (Some(rows), Some(wanted)) = (rows, wanted) {
+                        .map(|f| (qualify_column(variable, f.name()), f.name().clone()))
+                        .collect();
                     let lookup = crate::csr_expand::NodeLookupNode::try_new(
                         with_ids
                             .build()
@@ -166,6 +154,7 @@ impl DataFusionPlanner {
                         node: std::sync::Arc::new(lookup),
                     })
                 } else {
+                    let nodes = self.build_scan(ctx, variable, label, &Default::default())?;
                     let joined = with_ids
                         .join(
                             nodes,

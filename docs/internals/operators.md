@@ -1,8 +1,7 @@
 # Custom operators
 
 Every graph operator in lance-csr is a DataFusion extension: a logical node that implements
-`UserDefinedLogicalNodeCore`, lowered by `CsrExtensionPlanner` to its own `ExecutionPlan`. The exception is
-`HopDegreesNode`, which the optimizer replaces (see [two-hop counts](optimizer.md#two-hop-counts-from-degrees)). This page covers each one,
+`UserDefinedLogicalNodeCore`, lowered by `CsrExtensionPlanner` to its own `ExecutionPlan`. This page covers each one,
 with the plans `engine.explain(query)` prints for it. Hops that the CSR cannot express fall back to DataFusion
 hash joins (the `use_csr=False` plan below).
 

@@ -115,6 +115,37 @@ pub(crate) struct TrailWalk {
 }
 
 impl TrailWalk {
+    /// Single-segment variable-length walk (`-[:T1|T2*min..max]->`). Every intermediate
+    /// label needs a node index, matching joins which drop dangling edges at every hop.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn single_segment(
+        config: &crate::config::GraphConfig,
+        catalog: &AdjacencyCatalog,
+        types: &[String],
+        direction: &RelationshipDirection,
+        source_label: &str,
+        target_label: &str,
+        min_hops: u32,
+        max_hops: u32,
+    ) -> Option<Self> {
+        if types.is_empty() {
+            return None;
+        }
+        let segment = WalkSegmentSpec {
+            types,
+            direction,
+            end_label: target_label,
+            min: min_hops,
+            max: max_hops,
+            tie: None,
+        };
+        Self::new(config, catalog, source_label, &[segment])
+    }
+
+    pub(crate) fn hop_bounds(&self) -> (u32, u32) {
+        self.segments.first().map_or((0, 0), |s| (s.min, s.max))
+    }
+
     /// `None` when a type has no CSR for its direction or a label has no node index.
     pub(crate) fn new(
         config: &crate::config::GraphConfig,
@@ -550,19 +581,11 @@ impl UserDefinedLogicalNodeCore for TrailWalkNode {
 
     /// The input only needs the requested input columns, the start and the bound ends.
     fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
-        let schema = self.input.schema();
-        let width = schema.fields().len();
-        let mut needed: Vec<usize> = output_columns
-            .iter()
-            .copied()
-            .filter(|&i| i < width)
-            .collect();
-        for column in std::iter::once(&self.start).chain(&self.bound) {
-            needed.push(schema.index_of_column_by_name(None, column)?);
-        }
-        needed.sort_unstable();
-        needed.dedup();
-        Some(vec![needed])
+        necessary_input_columns(
+            &self.input,
+            output_columns,
+            std::iter::once(self.start.as_str()).chain(self.bound.iter().map(String::as_str)),
+        )
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1016,5 +1039,258 @@ mod tests {
             tie: None,
         }];
         assert!(TrailWalk::new(&config, &catalog, "N", &specs).is_none());
+    }
+
+    async fn typed_graph() -> (crate::config::GraphConfig, AdjacencyCatalog) {
+        let config = crate::config::GraphConfig::builder()
+            .node_table("Tag", "id")
+            .node_table("Class", "id")
+            .rel_table("hasType", "Tag", "Class", "src", "dst")
+            .rel_table("isSubclass", "Class", "Class", "src", "dst")
+            .build()
+            .unwrap();
+        let mut catalog = AdjacencyCatalog::default();
+        for (name, ids) in [("Tag", vec![1, 2]), ("Class", vec![1, 2, 3])] {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids))]).unwrap();
+            catalog.insert_nodes(
+                name,
+                Arc::new(NodeRows::from_batch(batch, "id").unwrap().unwrap()),
+            );
+        }
+        for (name, src, dst) in [
+            ("hasType", vec![1, 1, 2, 1], vec![1, 1, 2, 99]),
+            ("isSubclass", vec![1, 2, 3], vec![2, 3, 1]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("src", DataType::Int64, false),
+                Field::new("dst", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(src)),
+                    Arc::new(Int64Array::from(dst)),
+                ],
+            )
+            .unwrap();
+            for (outgoing, from, to) in [(true, "src", "dst"), (false, "dst", "src")] {
+                let stream = Box::pin(RecordBatchStreamAdapter::new(
+                    schema.clone(),
+                    futures::stream::iter([Ok(batch.clone())]),
+                ));
+                catalog.insert(
+                    name,
+                    outgoing,
+                    Arc::new(Adjacency::build(stream, from, to).await.unwrap()),
+                );
+            }
+        }
+        (config, catalog)
+    }
+
+    async fn next_end(cursor: &mut TrailCursor, walk: &TrailWalk) -> Option<i64> {
+        let mut ends = Vec::new();
+        cursor
+            .next_group(walk, &[], 1, &mut ends)
+            .await
+            .then(|| ends[0])
+    }
+
+    #[tokio::test]
+    async fn single_segment_keeps_duplicates_skips_missing_and_handles_cycles() {
+        let (config, catalog) = typed_graph().await;
+        let walk = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["hasType".into(), "isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Tag",
+            "Class",
+            0,
+            3,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&walk, 1);
+        let mut out = Vec::new();
+        while let Some(key) = next_end(&mut cursor, &walk).await {
+            out.push(key);
+            assert!(cursor.depth() <= 4);
+        }
+        out.sort();
+        assert_eq!(out, vec![1, 1, 2, 2, 3, 3]);
+        assert_eq!(cursor.depth(), 0);
+
+        let cycle = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Class",
+            "Class",
+            0,
+            20,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&cycle, 1);
+        for depth in 0..=3 {
+            assert_eq!(next_end(&mut cursor, &cycle).await, Some(1 + depth % 3));
+            assert_eq!(cursor.depth(), depth as usize + 1);
+        }
+        assert_eq!(next_end(&mut cursor, &cycle).await, None);
+
+        assert!(TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &[],
+            &RelationshipDirection::Outgoing,
+            "Tag",
+            "Class",
+            1,
+            2,
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn single_segment_batches_and_yields_on_tombstones() {
+        let (config, mut catalog) = typed_graph().await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1; 5000])),
+                Arc::new(Int64Array::from(vec![1; 5000])),
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(batch)]),
+        ));
+        let base = Adjacency::build(stream, "src", "dst").await.unwrap();
+        catalog.insert(
+            "hasType",
+            true,
+            Arc::new(base.with_changes(&[], &{
+                let mut removed = crate::csr_expand::RemovedRows::default();
+                removed.rows(0, 0..4999);
+                removed
+            })),
+        );
+        let walk = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["hasType".into()],
+            &RelationshipDirection::Outgoing,
+            "Tag",
+            "Class",
+            1,
+            1,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&walk, 1);
+        let mut pending = Box::pin(next_end(&mut cursor, &walk));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        drop(pending);
+        assert_eq!(next_end(&mut cursor, &walk).await, Some(1));
+        assert_eq!(next_end(&mut cursor, &walk).await, None);
+    }
+
+    #[tokio::test]
+    async fn single_segment_last_hop_groups_ends_up_to_the_limit() {
+        let (config, catalog) = typed_graph().await;
+        // Tag 1 has two parallel hasType edges to Class 1: one group, two ends.
+        let walk = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["hasType".into()],
+            &RelationshipDirection::Outgoing,
+            "Tag",
+            "Class",
+            1,
+            1,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&walk, 1);
+        let mut ends = Vec::new();
+        assert!(cursor.next_group(&walk, &[], 8, &mut ends).await);
+        assert_eq!(ends, vec![1, 1]);
+        assert!(!cursor.next_group(&walk, &[], 8, &mut ends).await);
+    }
+
+    #[tokio::test]
+    async fn single_segment_batches_intermediate_ends_resumes_and_restarts() {
+        let (config, catalog) = typed_graph().await;
+        let walk = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Class",
+            "Class",
+            0,
+            20,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&walk, 1);
+        let mut ends = Vec::new();
+        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert_eq!(ends, [1, 2]);
+        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert_eq!(ends, [3, 1]);
+        assert!(!cursor.next_group(&walk, &[], 2, &mut ends).await);
+        cursor.restart(&walk, 2);
+        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert_eq!(ends, [2, 3]);
+        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert_eq!(ends, [1, 2]);
+        assert!(!cursor.next_group(&walk, &[], 2, &mut ends).await);
+
+        // Exact zero-hop case returns only the starting node once.
+        let zero = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Class",
+            "Class",
+            0,
+            0,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&zero, 2);
+        assert_eq!(next_end(&mut cursor, &zero).await, Some(2));
+        assert_eq!(next_end(&mut cursor, &zero).await, None);
+    }
+
+    #[tokio::test]
+    async fn single_segment_yields_when_no_candidate_can_match_target_label() {
+        let (config, mut catalog) = typed_graph().await;
+        let adjacency = catalog.get("isSubclass", true).unwrap().with_changes(
+            &(0..4096).map(|row| (1, 1, row)).collect::<Vec<_>>(),
+            &Default::default(),
+        );
+        catalog.insert("isSubclass", true, Arc::new(adjacency));
+        let walk = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Class",
+            "Tag",
+            1,
+            2,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&walk, 1);
+        let mut pending = Box::pin(next_end(&mut cursor, &walk));
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert!(cursor.depth() <= 3);
     }
 }

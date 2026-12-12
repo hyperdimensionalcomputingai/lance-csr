@@ -75,9 +75,12 @@ pub(crate) fn reorder_patterns(
                 best
             }
         });
-    let (paths, order) = graph.traverse_from(start, fan_out);
     // Without fan-out, the text's hop order is kept whenever its start is.
-    if start == textual_start && (fan_out.is_none() || order.is_sorted()) {
+    if start == textual_start && fan_out.is_none() {
+        return None;
+    }
+    let (paths, order) = graph.traverse_from(start, fan_out);
+    if start == textual_start && order.is_sorted() {
         return None;
     }
     Some(paths)
@@ -173,7 +176,7 @@ fn name(node: &NodePattern) -> &str {
 }
 
 /// The top-level `AND` conjuncts of a predicate.
-fn conjuncts(expr: &BooleanExpression) -> Vec<&BooleanExpression> {
+pub(crate) fn conjuncts(expr: &BooleanExpression) -> Vec<&BooleanExpression> {
     match expr {
         BooleanExpression::And(left, right) => {
             let mut out = conjuncts(left);
@@ -219,20 +222,31 @@ pub(crate) fn implied_by_disjunctions(predicate: &BooleanExpression) -> Vec<Bool
     };
     let mut implied = Vec::new();
     for conjunct in conjuncts(predicate) {
-        let branches: Vec<_> = disjuncts(conjunct).into_iter().map(conjuncts).collect();
+        let branches: Vec<_> = disjuncts(conjunct)
+            .into_iter()
+            .map(|d| {
+                conjuncts(d)
+                    .into_iter()
+                    .map(|c| {
+                        let mut vars = HashSet::new();
+                        boolean_variables(c, &mut vars);
+                        (c, copyable(c), vars)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         if branches.len() < 2 {
             continue;
         }
-        let mut variables = HashSet::new();
-        boolean_variables(conjunct, &mut variables);
-        let mut variables: Vec<_> = variables.into_iter().collect();
+        let mut variables: Vec<_> = branches
+            .iter()
+            .flatten()
+            .flat_map(|(_, _, vars)| vars.iter().copied())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
         variables.sort_unstable();
         for dropped in variables {
-            let reads = |c: &BooleanExpression| {
-                let mut names = HashSet::new();
-                boolean_variables(c, &mut names);
-                names.contains(dropped)
-            };
             // Each branch keeps its copyable conjuncts that don't read `dropped`; a branch
             // left with none implies nothing, and neither does a branch that lost none.
             let mut weakened = false;
@@ -240,8 +254,8 @@ pub(crate) fn implied_by_disjunctions(predicate: &BooleanExpression) -> Vec<Bool
             for branch in &branches {
                 let kept: Vec<_> = branch
                     .iter()
-                    .filter(|c| copyable(c) && !reads(c))
-                    .map(|c| (*c).clone())
+                    .filter(|(_, can_copy, vars)| *can_copy && !vars.contains(dropped))
+                    .map(|(c, _, _)| (*c).clone())
                     .collect();
                 weakened |= kept.len() < branch.len();
                 let Some(kept) = kept
@@ -328,138 +342,78 @@ fn is_constant(expr: &ValueExpression) -> bool {
 }
 
 pub(crate) fn boolean_variables<'a>(expr: &'a BooleanExpression, out: &mut HashSet<&'a str>) {
-    match expr {
-        // A subquery says nothing about how selective one variable is.
-        BooleanExpression::PatternExists { .. } => {}
-        BooleanExpression::Comparison { left, right, .. } => {
-            value_variables(left, out);
-            value_variables(right, out);
-        }
-        BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
-            boolean_variables(a, out);
-            boolean_variables(b, out);
-        }
-        BooleanExpression::Not(inner) => boolean_variables(inner, out),
-        BooleanExpression::Exists(p) => {
-            out.insert(p.variable.as_str());
-        }
-        BooleanExpression::In { expression, list } => {
-            value_variables(expression, out);
-            list.iter().for_each(|v| value_variables(v, out));
-        }
-        BooleanExpression::Member { expression, list } => {
-            value_variables(expression, out);
-            value_variables(list, out);
-        }
-        BooleanExpression::Like { expression, .. }
-        | BooleanExpression::ILike { expression, .. }
-        | BooleanExpression::Contains { expression, .. }
-        | BooleanExpression::StartsWith { expression, .. }
-        | BooleanExpression::EndsWith { expression, .. }
-        | BooleanExpression::IsNull(expression)
-        | BooleanExpression::IsNotNull(expression) => value_variables(expression, out),
-    }
+    collect_expr_vars(crate::ast::ExprRef::Boolean(expr), false, out);
 }
 
-fn value_variables<'a>(expr: &'a ValueExpression, out: &mut HashSet<&'a str>) {
-    match expr {
-        ValueExpression::Variable(v) => {
-            out.insert(v.as_str());
+/// Every variable referenced anywhere inside `expr`, including correlated references
+/// nested inside `PatternExists` subqueries under both value and Boolean roots (for
+/// liveness checks rather than selectivity estimation).
+pub(crate) fn all_referenced_variables<'a>(
+    expr: crate::ast::ExprRef<'a>,
+    out: &mut HashSet<&'a str>,
+) {
+    collect_expr_vars(expr, true, out);
+}
+
+fn collect_expr_vars<'a>(
+    expr: crate::ast::ExprRef<'a>,
+    include_exists: bool,
+    out: &mut HashSet<&'a str>,
+) {
+    use crate::ast::ExprRef;
+    crate::ast::walk_expr(expr, &mut |node| match node {
+        // Selectivity skips subqueries; liveness enters them (and any nested EXISTS).
+        ExprRef::Boolean(BooleanExpression::PatternExists { patterns, .. }) => {
+            if include_exists {
+                out.extend(pattern_variables(patterns));
+            }
+            include_exists
         }
-        ValueExpression::Property(p) => {
+        ExprRef::Boolean(BooleanExpression::Exists(p)) => {
             out.insert(p.variable.as_str());
+            true
         }
-        ValueExpression::ScalarFunction { args, .. }
-        | ValueExpression::AggregateFunction { args, .. } => {
-            args.iter().for_each(|a| value_variables(a, out));
+        ExprRef::Value(ValueExpression::Variable(v)) => {
+            out.insert(v.as_str());
+            true
         }
-        ValueExpression::Arithmetic { left, right, .. }
-        | ValueExpression::VectorDistance { left, right, .. }
-        | ValueExpression::VectorSimilarity { left, right, .. } => {
-            value_variables(left, out);
-            value_variables(right, out);
+        ExprRef::Value(
+            ValueExpression::Property(p)
+            | ValueExpression::Literal(crate::ast::PropertyValue::Property(p)),
+        ) => {
+            out.insert(p.variable.as_str());
+            true
         }
-        ValueExpression::Case { whens, otherwise } => {
-            for (condition, then) in whens {
-                boolean_variables(condition, out);
-                value_variables(then, out);
+        ExprRef::Value(ValueExpression::Literal(crate::ast::PropertyValue::Variable(v))) => {
+            out.insert(v.as_str());
+            true
+        }
+        ExprRef::Value(ValueExpression::PatternComprehension { pattern, .. }) => {
+            out.extend(pattern.start_node.variable.as_deref());
+            for seg in &pattern.segments {
+                out.extend(seg.relationship.variable.as_deref());
+                out.extend(seg.end_node.variable.as_deref());
             }
-            if let Some(otherwise) = otherwise {
-                value_variables(otherwise, out);
-            }
+            true
         }
-        ValueExpression::Boolean(b) => boolean_variables(b, out),
-        ValueExpression::Map(entries) => entries.iter().for_each(|(_, v)| value_variables(v, out)),
-        ValueExpression::Field { base, .. } => value_variables(base, out),
-        ValueExpression::PatternComprehension {
-            pattern,
-            filter,
-            map,
-        } => {
-            let nodes = std::iter::once(&pattern.start_node)
-                .chain(pattern.segments.iter().map(|s| &s.end_node));
-            out.extend(nodes.filter_map(|n| n.variable.as_deref()));
-            if let Some(b) = filter {
-                boolean_variables(b, out);
-            }
-            value_variables(map, out);
-        }
-        ValueExpression::ListComprehension {
-            list, filter, map, ..
-        } => {
-            value_variables(list, out);
-            if let Some(b) = filter {
-                boolean_variables(b, out);
-            }
-            if let Some(m) = map {
-                value_variables(m, out);
-            }
-        }
-        ValueExpression::Reduce {
-            initial,
-            list,
-            expression,
-            ..
-        } => {
-            value_variables(initial, out);
-            value_variables(list, out);
-            value_variables(expression, out);
-        }
-        ValueExpression::ListPredicate {
-            list, predicate, ..
-        } => {
-            value_variables(list, out);
-            value_variables(predicate, out);
-        }
-        ValueExpression::LocalVariable(_)
-        | ValueExpression::Literal(_)
-        | ValueExpression::Parameter(_)
-        | ValueExpression::VectorLiteral(_) => {}
-    }
+        _ => true,
+    });
 }
 
 /// The variables written in `expr`'s pattern predicates, which `boolean_variables` skips.
-// shortcut: a pattern predicate inside a value (`CASE WHEN (a)-->(b) ...`) is not
-// visited; extend this if OPTIONAL MATCH ... WHERE needs it.
 pub(crate) fn exists_variables<'a>(expr: &'a BooleanExpression, out: &mut HashSet<&'a str>) {
-    match expr {
-        BooleanExpression::PatternExists {
+    crate::ast::visit_booleans(expr, &mut |b| {
+        if let BooleanExpression::PatternExists {
             patterns,
             where_clause,
-        } => {
+        } = b
+        {
             out.extend(pattern_variables(patterns));
             if let Some(w) = where_clause {
                 boolean_variables(w, out);
-                exists_variables(w, out);
             }
         }
-        BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
-            exists_variables(a, out);
-            exists_variables(b, out);
-        }
-        BooleanExpression::Not(inner) => exists_variables(inner, out),
-        _ => {}
-    }
+    });
 }
 
 /// The node and relationship variables written in `patterns`.

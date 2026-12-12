@@ -743,7 +743,7 @@ pub(crate) fn bind_boolean(
 /// Check if a ValueExpression contains an aggregate function
 pub(crate) fn contains_aggregate(expr: &ValueExpression) -> bool {
     let mut found = false;
-    crate::ast::transform_value(&mut expr.clone(), &mut |value| {
+    crate::ast::visit_value(expr, &mut |value| {
         found |= matches!(value, ValueExpression::AggregateFunction { .. });
     });
     found

@@ -19,7 +19,7 @@ repartition above it can't split that batch, and a `CollectLeft` hash join keeps
 `collect(...)` and `UNWIND` expand to 152,000 messages in one partition.
 
 The physical rule `SpreadExpandInput` (`spread_expand_input`) runs just before DataFusion's final sanity check. It
-follows each `CsrExpandExec`'s input down through operators that keep the same number of partitions, stopping at
+follows each `CsrExpandExec`, `TrailWalkExec`, `PathExistsExec`, or `ShortestPathExec`'s input down through operators that keep the same number of partitions, stopping at
 any other repartition. Where it reaches a `RoundRobinBatch` repartition fed by one partition, it inserts a
 `SliceBatchesExec` below it. That operator cuts the first batches it sees into zero-copy slices until it has emitted
 about one per output partition, and then passes later batches through whole, so a stream that already has many

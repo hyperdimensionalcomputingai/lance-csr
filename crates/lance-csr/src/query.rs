@@ -210,6 +210,27 @@ pub(crate) async fn collect_batch(
     })
 }
 
+/// Bind scalar parameter values into a template plan, refreshing any shared
+/// `PathMatch` source caches so each execution owns its own raw batches.
+pub(crate) fn bind_plan_parameters(
+    plan: datafusion::logical_expr::LogicalPlan,
+    values: HashMap<String, datafusion::common::ScalarValue>,
+    refresh_path_sources: bool,
+) -> Result<datafusion::logical_expr::LogicalPlan> {
+    plan.with_param_values(values)
+        .and_then(|plan| {
+            if refresh_path_sources {
+                crate::path_match::refresh_path_sources(plan)
+            } else {
+                Ok(plan)
+            }
+        })
+        .map_err(|error| GraphError::PlanError {
+            message: format!("Failed to bind query parameters: {error}"),
+            location: snafu::Location::new(file!(), line!(), column!()),
+        })
+}
+
 /// Scalar parameter values, or `None` when any is a container.
 pub(crate) fn scalar_values(
     parameters: &HashMap<String, serde_json::Value>,
@@ -983,7 +1004,6 @@ impl CypherQuery {
     )> {
         use crate::InMemoryCatalog;
         use datafusion::datasource::{DefaultTableSource, MemTable};
-        use datafusion::execution::context::SessionContext;
         use std::sync::Arc;
 
         if datasets.is_empty() {
@@ -994,12 +1014,7 @@ impl CypherQuery {
         }
 
         // Create session context and catalog
-        let ctx = SessionContext::new_with_state(crate::cross_join_order::install(
-            datafusion::execution::session_state::SessionStateBuilder::new()
-                .with_default_features()
-                .with_query_planner(Arc::new(crate::csr_expand::CsrQueryPlanner))
-                .build(),
-        ));
+        let ctx = crate::engine::build_session_context(None);
         let mut catalog = InMemoryCatalog::new();
 
         // Register all datasets as tables
@@ -1065,7 +1080,6 @@ impl CypherQuery {
     )> {
         use crate::InMemoryCatalog;
         use datafusion::datasource::{DefaultTableSource, TableProvider};
-        use datafusion::execution::context::SessionContext;
         use lance::datafusion::LanceTableProvider;
         use std::sync::Arc;
 
@@ -1094,12 +1108,7 @@ impl CypherQuery {
             });
         }
 
-        let ctx = SessionContext::new_with_state(crate::cross_join_order::install(
-            datafusion::execution::session_state::SessionStateBuilder::new()
-                .with_default_features()
-                .with_query_planner(Arc::new(crate::csr_expand::CsrQueryPlanner))
-                .build(),
-        ));
+        let ctx = crate::engine::build_session_context(None);
         let mut catalog = InMemoryCatalog::new();
         let mut providers = HashMap::new();
 
@@ -1209,21 +1218,11 @@ impl CypherQuery {
                 if !Arc::ptr_eq(&catalog, &template.catalog) || !same_types {
                     return self.build_logical_plans(catalog, false);
                 }
-                let plan = template
-                    .datafusion
-                    .clone()
-                    .with_param_values(parameters)
-                    .and_then(|plan| {
-                        if template.has_path_match {
-                            crate::path_match::refresh_path_sources(plan)
-                        } else {
-                            Ok(plan)
-                        }
-                    })
-                    .map_err(|error| GraphError::PlanError {
-                        message: format!("Failed to bind query parameters: {error}"),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    })?;
+                let plan = bind_plan_parameters(
+                    template.datafusion.clone(),
+                    parameters,
+                    template.has_path_match,
+                )?;
                 return Ok((
                     template.graph.clone(),
                     plan,
@@ -1709,6 +1708,7 @@ impl CypherQueryBuilder {
 mod tests {
     use super::*;
     use crate::config::GraphConfig;
+    use datafusion::execution::context::SessionContext;
 
     /// Alice and Acme share id 1 and are both in Paris; Bob works for Acme. Each pair of
     /// LOCATED_IN reads its own dataset.
@@ -2779,7 +2779,6 @@ mod tests {
     #[tokio::test]
     async fn test_aggregate_predicates_on_empty_input() {
         use arrow_array::{BooleanArray, Int64Array};
-        use datafusion::execution::context::SessionContext;
 
         let ctx = SessionContext::new();
         ctx.register_batch(
@@ -2856,7 +2855,6 @@ mod tests {
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field, Schema};
         use datafusion::datasource::MemTable;
-        use datafusion::execution::context::SessionContext;
         use std::sync::Arc;
 
         // Create test data
@@ -2913,7 +2911,6 @@ mod tests {
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field, Schema};
         use datafusion::datasource::MemTable;
-        use datafusion::execution::context::SessionContext;
         use std::sync::Arc;
 
         // Create test data
@@ -2979,7 +2976,6 @@ mod tests {
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field, Schema};
         use datafusion::datasource::MemTable;
-        use datafusion::execution::context::SessionContext;
         use std::sync::Arc;
 
         // Create Person nodes
@@ -3071,7 +3067,6 @@ mod tests {
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field, Schema};
         use datafusion::datasource::MemTable;
-        use datafusion::execution::context::SessionContext;
         use std::sync::Arc;
 
         // Create test data

@@ -484,7 +484,7 @@ impl<'a> LogicalPlanner<'a> {
                             .iter()
                             .chain(&ends)
                             .all(|l| catalog.nodes(l).is_some())
-                            && crate::csr_traversal::Traversal::new(
+                            && crate::csr_expand::TrailWalk::single_segment(
                                 self.config,
                                 catalog,
                                 &rel.types,
@@ -1170,18 +1170,27 @@ impl<'a> LogicalPlanner<'a> {
                 )
             })
             .flatten();
-        let oriented: Option<Vec<GraphPattern>> = base.is_some().then(|| {
-            match_clause
-                .patterns
-                .iter()
-                .map(|p| match p {
-                    GraphPattern::Path(path) => self
-                        .cheaper_orientation(path)
-                        .map_or_else(|| p.clone(), GraphPattern::Path),
-                    _ => p.clone(),
+        let oriented: Option<Vec<GraphPattern>> = base
+            .is_some()
+            .then(|| {
+                let flipped: Vec<Option<PathPattern>> = match_clause
+                    .patterns
+                    .iter()
+                    .map(|p| match p {
+                        GraphPattern::Path(path) => self.cheaper_orientation(path),
+                        GraphPattern::Node(_) => None,
+                    })
+                    .collect();
+                flipped.iter().any(Option::is_some).then(|| {
+                    match_clause
+                        .patterns
+                        .iter()
+                        .zip(flipped)
+                        .map(|(p, rev)| rev.map_or_else(|| p.clone(), GraphPattern::Path))
+                        .collect()
                 })
-                .collect()
-        });
+            })
+            .flatten();
         // A named or variable-length path, which neither of the above re-roots.
         let from_end: Option<Vec<GraphPattern>> = match match_clause.patterns.as_slice() {
             [GraphPattern::Path(path)]
@@ -1201,38 +1210,25 @@ impl<'a> LogicalPlanner<'a> {
             .or(reordered.as_deref())
             .or(oriented.as_deref())
             .unwrap_or(&match_clause.patterns);
-        let distinct = self.distinct_relationships(patterns);
-        let patterns = distinct.as_ref().map_or(patterns, |(named, _)| named);
-
-        let mut plan = base;
-        for pattern in patterns {
-            match pattern {
-                GraphPattern::Node(node) => {
-                    let already_bound = node
-                        .variable
-                        .as_deref()
-                        .is_some_and(|v| self.variables.contains_key(v));
-
-                    if !already_bound {
-                        let right = self.plan_node_scan(node)?;
-                        plan = Some(match plan.take() {
-                            None => right,
-                            Some(left) => LogicalOperator::Join {
-                                left: Box::new(left),
-                                right: Box::new(right),
-                                join_type: JoinType::Cross, // TODO: infer better join type based on shared vars
-                            },
-                        });
-                    }
-                }
+        // Resolve each pattern's execution route once so `distinct_relationships` and the
+        // planning loop stay in exact lockstep (and `can_plan_shared_trail` runs at most once).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PathRoute {
+            Node,
+            Standard,
+            Shortest,
+            InventoryNamed,
+            InventorySynthetic,
+            SharedTrail,
+        }
+        let routes: Vec<PathRoute> = patterns
+            .iter()
+            .map(|pattern| match pattern {
+                GraphPattern::Node(_) => PathRoute::Node,
                 GraphPattern::Path(path) if path.variable.is_some() || inventory_alternation => {
-                    let condition = filter.and_then(|f| all_relationships_condition(path, f));
-                    let reversed = from_end.is_some();
-                    plan = Some(self.plan_inventory_path(plan, path, condition, filter, reversed)?)
+                    PathRoute::InventoryNamed
                 }
-                GraphPattern::Path(path) if path.shortest.is_some() => {
-                    plan = Some(self.plan_shortest_path(plan, path)?)
-                }
+                GraphPattern::Path(path) if path.shortest.is_some() => PathRoute::Shortest,
                 GraphPattern::Path(path)
                     if self.wildcard_relationships
                         || (self.rich_paths
@@ -1241,16 +1237,68 @@ impl<'a> LogicalPlanner<'a> {
                                 .iter()
                                 .any(|s| s.relationship.variable.is_some())) =>
                 {
-                    let mut path = path.clone();
-                    path.variable = Some(format!("_path_value_{}", self.variables.len()));
-                    plan = Some(self.plan_inventory_path(plan, &path, None, filter, false)?);
+                    PathRoute::InventorySynthetic
                 }
                 GraphPattern::Path(path)
                     if patterns.len() > 1 && self.can_plan_shared_trail(path) =>
                 {
+                    PathRoute::SharedTrail
+                }
+                GraphPattern::Path(_) => PathRoute::Standard,
+            })
+            .collect();
+        let handled_by_path_op: Vec<bool> = routes
+            .iter()
+            .map(|r| {
+                matches!(
+                    r,
+                    PathRoute::InventoryNamed
+                        | PathRoute::InventorySynthetic
+                        | PathRoute::SharedTrail
+                )
+            })
+            .collect();
+        let distinct = self.distinct_relationships(patterns, &handled_by_path_op);
+        let patterns = distinct.as_ref().map_or(patterns, |(named, _)| named);
+
+        let mut plan = base;
+        for (pattern, route) in patterns.iter().zip(routes) {
+            match (pattern, route) {
+                (GraphPattern::Node(node), _) => {
+                    let already_bound = node
+                        .variable
+                        .as_deref()
+                        .is_some_and(|v| self.variables.contains_key(v));
+
+                    if !already_bound {
+                        let (right, _) = self.plan_node_scan(node)?;
+                        plan = Some(match plan.take() {
+                            None => right,
+                            Some(left) => LogicalOperator::Join {
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                join_type: JoinType::Cross,
+                            },
+                        });
+                    }
+                }
+                (GraphPattern::Path(path), PathRoute::InventoryNamed) => {
+                    let condition = filter.and_then(|f| all_relationships_condition(path, f));
+                    let reversed = from_end.is_some();
+                    plan = Some(self.plan_inventory_path(plan, path, condition, filter, reversed)?)
+                }
+                (GraphPattern::Path(path), PathRoute::Shortest) => {
+                    plan = Some(self.plan_shortest_path(plan, path)?)
+                }
+                (GraphPattern::Path(path), PathRoute::InventorySynthetic) => {
+                    let mut path = path.clone();
+                    path.variable = Some(format!("_path_value_{}", self.variables.len()));
+                    plan = Some(self.plan_inventory_path(plan, &path, None, filter, false)?);
+                }
+                (GraphPattern::Path(path), PathRoute::SharedTrail) => {
                     plan = Some(self.plan_inventory_path(plan, path, None, filter, false)?);
                 }
-                GraphPattern::Path(path) => plan = Some(self.plan_path(plan, path)?),
+                (GraphPattern::Path(path), _) => plan = Some(self.plan_path(plan, path)?),
             }
         }
 
@@ -1353,6 +1401,7 @@ impl<'a> LogicalPlanner<'a> {
     fn distinct_relationships(
         &self,
         patterns: &[GraphPattern],
+        handled_by_path_op: &[bool],
     ) -> Option<(Vec<GraphPattern>, BooleanExpression)> {
         let mut named = patterns.to_vec();
         let mut labels: HashMap<String, String> = self.variables.clone();
@@ -1366,13 +1415,7 @@ impl<'a> LogicalPlanner<'a> {
                 continue;
             }
             // The path operator already keeps the edges of one path apart, by edge row.
-            let path_operator = path.variable.is_some()
-                || (patterns.len() > 1 && self.can_plan_shared_trail(path))
-                || (self.rich_paths
-                    && path
-                        .segments
-                        .iter()
-                        .any(|s| s.relationship.variable.is_some()));
+            let path_operator = handled_by_path_op[index];
             let mut name = |node: &mut NodePattern| {
                 let var = node
                     .variable
@@ -1508,11 +1551,13 @@ impl<'a> LogicalPlanner<'a> {
                         expression: (**w).clone(),
                     }),
                 };
-                // The pattern's own new variables are local to the subquery.
+                // The pattern's own new variables and relationship bindings are local to the subquery.
                 let before = self.variables.clone();
+                let before_rels = self.relationship_types.clone();
                 let seed = self.seed_source.clone();
                 let planned = self.plan_optional_match(Some(input), &inner, seed, None);
                 self.variables = before;
+                self.relationship_types = before_rels;
                 let LogicalOperator::OptionalMatch {
                     input,
                     optional,
@@ -1562,7 +1607,27 @@ impl<'a> LogicalPlanner<'a> {
                     _ => fallback,
                 })
             }
-            _ => Ok(input),
+            BooleanExpression::In { expression, list } => {
+                input = self.rewrite_exists_in_value(input, expression)?;
+                for item in list.iter_mut() {
+                    input = self.rewrite_exists_in_value(input, item)?;
+                }
+                Ok(input)
+            }
+            BooleanExpression::Member { expression, list } => {
+                input = self.rewrite_exists_in_value(input, expression)?;
+                self.rewrite_exists_in_value(input, list)
+            }
+            BooleanExpression::Like { expression, .. }
+            | BooleanExpression::ILike { expression, .. }
+            | BooleanExpression::Contains { expression, .. }
+            | BooleanExpression::StartsWith { expression, .. }
+            | BooleanExpression::EndsWith { expression, .. }
+            | BooleanExpression::IsNull(expression)
+            | BooleanExpression::IsNotNull(expression) => {
+                self.rewrite_exists_in_value(input, expression)
+            }
+            BooleanExpression::Exists(_) => Ok(input),
         }
     }
 
@@ -1829,6 +1894,7 @@ impl<'a> LogicalPlanner<'a> {
                     }),
                 };
                 let before = self.variables.clone();
+                let before_rels = self.relationship_types.clone();
                 let planned = (|| -> Result<(LogicalOperator, ValueExpression)> {
                     let seed = self.seed_source.clone();
                     let planned = self.plan_optional_match(Some(input), &inner, seed, Some(map))?;
@@ -1888,6 +1954,7 @@ impl<'a> LogicalPlanner<'a> {
                     Ok((joined, result))
                 })();
                 self.variables = before;
+                self.relationship_types = before_rels;
                 let (joined, result) = planned?;
                 *expr = result;
                 Ok(joined)
@@ -1923,6 +1990,7 @@ impl<'a> LogicalPlanner<'a> {
                 let output = format!("__list_{}", self.comprehensions);
                 // The variable is local: an element of the list, a node when it has a label.
                 let before = self.variables.clone();
+                let before_rels = self.relationship_types.clone();
                 let saved_seed = self.seed_source.clone();
                 let kind = label.clone().unwrap_or_else(|| "Unwound".to_string());
                 self.variables.insert(variable.clone(), kind);
@@ -1953,6 +2021,7 @@ impl<'a> LogicalPlanner<'a> {
                     })
                 })();
                 self.variables = before;
+                self.relationship_types = before_rels;
                 self.seed_source = saved_seed;
                 *expr = ValueExpression::Variable(output);
                 lowered
@@ -1993,7 +2062,7 @@ impl<'a> LogicalPlanner<'a> {
                 return Err(unsupported("with an unnamed end node"));
             };
             if !self.variables.contains_key(var) {
-                let scan = self.plan_node_scan(node)?;
+                let (scan, _) = self.plan_node_scan(node)?;
                 plan = Some(match plan {
                     None => scan,
                     Some(p) => LogicalOperator::Join {
@@ -2206,20 +2275,22 @@ impl<'a> LogicalPlanner<'a> {
                 });
             }
         }
-        let projected = Box::new(LogicalOperator::Project {
-            input: Box::new(seed_source.unwrap_or_else(|| base.clone())),
-            projections,
-        });
         let seed = if carried.is_empty() {
             // shortcut: a path-record reuse with no shared node walks every edge
             // of the candidate type before the occurrence join.
             LogicalOperator::SingleRow
-        } else if !has_bound_edge {
-            LogicalOperator::Distinct { input: projected }
         } else {
-            LogicalOperator::OptionalEdgeSeed {
-                input: projected,
-                fields: edge_fields,
+            let projected = Box::new(LogicalOperator::Project {
+                input: Box::new(seed_source.unwrap_or_else(|| base.clone())),
+                projections,
+            });
+            if !has_bound_edge {
+                LogicalOperator::Distinct { input: projected }
+            } else {
+                LogicalOperator::OptionalEdgeSeed {
+                    input: projected,
+                    fields: edge_fields,
+                }
             }
         };
         let inner = MatchClause {
@@ -2335,22 +2406,26 @@ impl<'a> LogicalPlanner<'a> {
         let outer = std::mem::replace(&mut self.mixed_labels, mixed);
         let mut inputs = Vec::new();
         let mut labels: HashMap<String, Vec<String>> = HashMap::new();
-        for patterns in branches {
-            self.variables = before.clone();
-            let clause = MatchClause {
-                patterns,
-                optional: false,
-                where_clause: None,
-            };
-            inputs.push(self.plan_match_clause_with_base(base.clone(), &clause, filter)?);
-            for (var, label) in &self.variables {
-                let seen = labels.entry(var.clone()).or_default();
-                if !seen.contains(label) {
-                    seen.push(label.clone());
+        let result: Result<()> = (|| {
+            for patterns in branches {
+                self.variables = before.clone();
+                let clause = MatchClause {
+                    patterns,
+                    optional: false,
+                    where_clause: None,
+                };
+                inputs.push(self.plan_match_clause_with_base(base.clone(), &clause, filter)?);
+                for (var, label) in &self.variables {
+                    let seen = labels.entry(var.clone()).or_default();
+                    if !seen.contains(label) {
+                        seen.push(label.clone());
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
         self.mixed_labels = outer;
+        result?;
         fn empty_branch(input: &LogicalOperator) -> bool {
             match input {
                 LogicalOperator::Empty { .. } => true,
@@ -2399,8 +2474,8 @@ impl<'a> LogicalPlanner<'a> {
             })
     }
 
-    /// Plan a node scan (ScanByLabel)
-    fn plan_node_scan(&mut self, node: &NodePattern) -> Result<LogicalOperator> {
+    /// Plan a node scan (`ScanByLabel`), returning the operator and its bound variable name.
+    fn plan_node_scan(&mut self, node: &NodePattern) -> Result<(LogicalOperator, String)> {
         let variable = node
             .variable
             .clone()
@@ -2420,11 +2495,14 @@ impl<'a> LogicalPlanner<'a> {
         // Register variable with its label
         self.variables.insert(variable.clone(), label.clone());
 
-        Ok(LogicalOperator::ScanByLabel {
+        Ok((
+            LogicalOperator::ScanByLabel {
+                variable: variable.clone(),
+                label,
+                properties: node.properties.clone(),
+            },
             variable,
-            label,
-            properties: node.properties.clone(),
-        })
+        ))
     }
 
     /// Validate that a node's explicit label (if any) matches the already-registered
@@ -2467,6 +2545,7 @@ impl<'a> LogicalPlanner<'a> {
                     .variable
                     .clone()
                     .ok_or_else(|| GraphError::internal("bound start is named"))?;
+                self.validate_variable_label(&var, &path.start_node.labels)?;
                 let predicate = path
                     .start_node
                     .properties
@@ -2487,8 +2566,7 @@ impl<'a> LogicalPlanner<'a> {
                 (input, var)
             }
             base => {
-                let scan = self.plan_node_scan(&path.start_node)?;
-                let var = self.extract_variable_from_plan(&scan)?;
+                let (scan, var) = self.plan_node_scan(&path.start_node)?;
                 let plan = match base {
                     Some(p) => LogicalOperator::Join {
                         left: Box::new(p),
@@ -2500,11 +2578,6 @@ impl<'a> LogicalPlanner<'a> {
                 (plan, var)
             }
         };
-
-        // Validate start node label consistency if variable already exists
-        if let Some(start_var) = &path.start_node.variable {
-            self.validate_variable_label(start_var, &path.start_node.labels)?;
-        }
 
         // For each segment, add an expand
         for segment in &path.segments {
@@ -2529,12 +2602,12 @@ impl<'a> LogicalPlanner<'a> {
             self.variables
                 .insert(target_variable.clone(), target_label.clone());
 
-            // Optimize fixed-length var-length expansions (*1 or *1..1)
+            // Optimize fixed-length var-length expansions (*1 or *1..1) as single-hop Expand.
             let next_plan = match segment.relationship.length.as_ref() {
                 Some(length_range)
-                    if length_range.min == Some(1) && length_range.max == Some(1) =>
+                    if !(length_range.min == Some(1) && length_range.max == Some(1)) =>
                 {
-                    LogicalOperator::Expand {
+                    LogicalOperator::VariableLengthExpand {
                         input: Box::new(plan),
                         source_variable: current_src.clone(),
                         target_variable: target_variable.clone(),
@@ -2542,24 +2615,13 @@ impl<'a> LogicalPlanner<'a> {
                         relationship_types: segment.relationship.types.clone(),
                         direction: segment.relationship.direction.clone(),
                         relationship_variable: segment.relationship.variable.clone(),
+                        min_length: length_range.min,
+                        max_length: length_range.max,
                         properties: segment.relationship.properties.clone(),
                         target_properties: segment.end_node.properties.clone(),
                     }
                 }
-                Some(length_range) => LogicalOperator::VariableLengthExpand {
-                    input: Box::new(plan),
-                    source_variable: current_src.clone(),
-                    target_variable: target_variable.clone(),
-                    target_label: target_label.clone(),
-                    relationship_types: segment.relationship.types.clone(),
-                    direction: segment.relationship.direction.clone(),
-                    relationship_variable: segment.relationship.variable.clone(),
-                    min_length: length_range.min,
-                    max_length: length_range.max,
-                    properties: segment.relationship.properties.clone(),
-                    target_properties: segment.end_node.properties.clone(),
-                },
-                None => LogicalOperator::Expand {
+                _ => LogicalOperator::Expand {
                     input: Box::new(plan),
                     source_variable: current_src.clone(),
                     target_variable: target_variable.clone(),
@@ -2597,7 +2659,7 @@ impl<'a> LogicalPlanner<'a> {
             self.validate_variable_label(&start, &path.start_node.labels)?;
             base.ok_or_else(|| GraphError::internal("bound variables have input rows"))?
         } else {
-            let mut scan = self.plan_node_scan(&path.start_node)?;
+            let (mut scan, _) = self.plan_node_scan(&path.start_node)?;
             // DataFusion cannot push a WHERE on the start node through PathMatch.
             if let Some(start_only) = filter
                 .filter(|_| !self.mixed_labels.contains(&start))
@@ -2643,64 +2705,20 @@ impl<'a> LogicalPlanner<'a> {
         })
     }
 
-    /// Extract the main variable from a logical plan (for chaining)
-    #[allow(clippy::only_used_in_recursion)]
-    fn extract_variable_from_plan(&self, plan: &LogicalOperator) -> Result<String> {
-        match plan {
-            LogicalOperator::SingleRow => Err(GraphError::PlanError {
-                message: "a singleton row binds no pattern variable".to_string(),
-                location: snafu::Location::new(file!(), line!(), column!()),
-            }),
-            LogicalOperator::ScanByLabel { variable, .. } => Ok(variable.clone()),
-            LogicalOperator::Unwind { alias, .. } => Ok(alias.clone()),
-            LogicalOperator::Expand {
-                target_variable, ..
-            } => Ok(target_variable.clone()),
-            LogicalOperator::VariableLengthExpand {
-                target_variable, ..
-            } => Ok(target_variable.clone()),
-            LogicalOperator::Filter { input, .. } | LogicalOperator::Empty { input, .. } => {
-                self.extract_variable_from_plan(input)
+    fn rewrite_items_exists(
+        &mut self,
+        mut input: LogicalOperator,
+        items: &mut [ReturnItem],
+    ) -> Result<LogicalOperator> {
+        let saved = self.seed_source.replace(input.clone());
+        let result = (|| {
+            for item in items {
+                input = self.rewrite_exists_in_value(input, &mut item.expression)?;
             }
-            LogicalOperator::Project { input, .. } => self.extract_variable_from_plan(input),
-            LogicalOperator::Distinct { input }
-            | LogicalOperator::OptionalEdgeSeed { input, .. } => {
-                self.extract_variable_from_plan(input)
-            }
-            LogicalOperator::Sort { input, .. } => self.extract_variable_from_plan(input),
-            LogicalOperator::Offset { input, .. } => self.extract_variable_from_plan(input),
-            LogicalOperator::Limit { input, .. } => self.extract_variable_from_plan(input),
-            LogicalOperator::Join { left, right, .. }
-            | LogicalOperator::QueryUnion { left, right, .. } => {
-                // Prefer the right branch's tail variable, else fall back to left
-                self.extract_variable_from_plan(right)
-                    .or_else(|_| self.extract_variable_from_plan(left))
-            }
-            LogicalOperator::OptionalMatch { optional, .. } => {
-                self.extract_variable_from_plan(optional)
-            }
-            LogicalOperator::ListComprehension { input, .. }
-            | LogicalOperator::PathExists { input, .. } => self.extract_variable_from_plan(input),
-            LogicalOperator::ComprehensionElement => Err(GraphError::PlanError {
-                message: "a comprehension's element rows bind no pattern variable".to_string(),
-                location: snafu::Location::new(file!(), line!(), column!()),
-            }),
-            LogicalOperator::PathMatch { path, .. } => path
-                .segments
-                .last()
-                .and_then(|segment| segment.end_node.variable.clone())
-                .ok_or_else(|| GraphError::internal("a path match names its end node")),
-            LogicalOperator::ShortestPath {
-                target_variable, ..
-            } => Ok(target_variable.clone()),
-            LogicalOperator::Union { inputs } => match inputs.first() {
-                Some(first) => self.extract_variable_from_plan(first),
-                None => Err(GraphError::PlanError {
-                    message: "empty UNION".to_string(),
-                    location: snafu::Location::new(file!(), line!(), column!()),
-                }),
-            },
-        }
+            Ok(input)
+        })();
+        self.seed_source = saved;
+        result
     }
 
     /// Plan RETURN clause (Project)
@@ -2711,19 +2729,7 @@ impl<'a> LogicalPlanner<'a> {
     ) -> Result<LogicalOperator> {
         let mut projections: Vec<ProjectionItem> = Vec::new();
         let mut items = return_clause.items.clone();
-        let mut input = input;
-        let saved = self.seed_source.replace(input.clone());
-        for item in &mut items {
-            let rewritten = self.rewrite_exists_in_value(input, &mut item.expression);
-            input = match rewritten {
-                Ok(input) => input,
-                Err(e) => {
-                    self.seed_source = saved;
-                    return Err(e);
-                }
-            };
-        }
-        self.seed_source = saved;
+        let input = self.rewrite_items_exists(input, &mut items)?;
 
         let mut entities = ReturnedEntities::default();
         for item in &items {
@@ -2871,19 +2877,7 @@ impl<'a> LogicalPlanner<'a> {
         // bare node variable passes all its columns through (see `build_simple_project`).
         let mut projections = Vec::with_capacity(with_clause.items.len());
         let mut items = with_clause.items.clone();
-        let mut input = input;
-        let saved = self.seed_source.replace(input.clone());
-        for item in &mut items {
-            let rewritten = self.rewrite_exists_in_value(input, &mut item.expression);
-            input = match rewritten {
-                Ok(input) => input,
-                Err(e) => {
-                    self.seed_source = saved;
-                    return Err(e);
-                }
-            };
-        }
-        self.seed_source = saved;
+        let input = self.rewrite_items_exists(input, &mut items)?;
         let mut relationship_types = HashMap::new();
         for item in &items {
             let alias = match (&item.alias, &item.expression) {
@@ -2959,6 +2953,8 @@ impl<'a> LogicalPlanner<'a> {
             })
             .collect();
         self.variables.retain(|var, _| kept.contains(&var.as_str()));
+        self.path_labels
+            .retain(|var, _| kept.contains(&var.as_str()));
 
         let mut plan = LogicalOperator::Project {
             input: Box::new(input),
@@ -2999,141 +2995,238 @@ impl<'a> LogicalPlanner<'a> {
 /// records with every label's properties; typed alternation returns columns. A direct
 /// type or labels call on an unshadowed fixed-length relationship needs only its type.
 fn reads_entity_whole(query: &CypherQuery, untyped: &[RelationshipPattern]) -> bool {
-    use serde_json::Value;
-
-    fn visit<'a>(
-        value: &'a Value,
-        object: &mut impl FnMut(&'a serde_json::Map<String, Value>) -> bool,
-    ) {
-        match value {
-            Value::Object(fields) if object(fields) => {
-                fields.values().for_each(|v| visit(v, object))
-            }
-            Value::Array(items) => items.iter().for_each(|v| visit(v, object)),
-            _ => {}
-        }
-    }
-    fn kind_argument(call: &Value) -> Option<&str> {
-        let name = call.get("name")?.as_str()?;
-        let [arg] = call.get("args")?.as_array()?.as_slice() else {
-            return None;
-        };
-        if name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("labels") {
-            arg.get("Variable")?.as_str()
-        } else {
-            None
-        }
-    }
-    let Ok(ast) = serde_json::to_value(query) else {
-        return true;
-    };
     let mut kinds: HashSet<_> = untyped
         .iter()
         .filter_map(|r| r.variable.as_ref().map(|v| v.to_lowercase()))
         .collect();
     let mut bound = HashSet::new();
-    let mut read = HashSet::new();
-    visit(&ast, &mut |fields| {
-        if let Some(var) = fields.get("Variable").and_then(Value::as_str) {
-            read.insert(var.to_lowercase());
-        }
-        if let Some(var) = fields.get("variable").and_then(Value::as_str) {
-            bound.insert(var.to_lowercase());
-            // A property is a read. Any binding other than a fixed-length relationship
-            // can give this name a different meaning in another scope.
-            if !(fields.contains_key("property")
-                || (fields.contains_key("types") && fields.get("length") == Some(&Value::Null)))
-            {
-                kinds.remove(&var.to_lowercase());
+
+    fn record_patterns(
+        patterns: &[GraphPattern],
+        bound: &mut HashSet<String>,
+        kinds: &mut HashSet<String>,
+    ) {
+        for pattern in patterns {
+            match pattern {
+                GraphPattern::Node(n) => {
+                    if let Some(v) = &n.variable {
+                        let lower = v.to_lowercase();
+                        bound.insert(lower.clone());
+                        kinds.remove(&lower);
+                    }
+                }
+                GraphPattern::Path(path) => {
+                    if let Some(v) = &path.variable {
+                        let lower = v.to_lowercase();
+                        bound.insert(lower.clone());
+                        kinds.remove(&lower);
+                    }
+                    if let Some(v) = path.shortest.as_ref().and_then(|s| s.variable.as_ref()) {
+                        let lower = v.to_lowercase();
+                        bound.insert(lower.clone());
+                        kinds.remove(&lower);
+                    }
+                    if let Some(v) = &path.start_node.variable {
+                        let lower = v.to_lowercase();
+                        bound.insert(lower.clone());
+                        kinds.remove(&lower);
+                    }
+                    for seg in &path.segments {
+                        if let Some(v) = &seg.relationship.variable {
+                            let lower = v.to_lowercase();
+                            bound.insert(lower.clone());
+                            if seg.relationship.length.is_some() {
+                                kinds.remove(&lower);
+                            }
+                        }
+                        if let Some(v) = &seg.end_node.variable {
+                            let lower = v.to_lowercase();
+                            bound.insert(lower.clone());
+                            kinds.remove(&lower);
+                        }
+                    }
+                }
             }
         }
-        if let Some(alias) = fields.get("alias").and_then(Value::as_str) {
-            kinds.remove(&alias.to_lowercase());
+    }
+
+    fn record_aliases(
+        expr: &ValueExpression,
+        bound: &mut HashSet<String>,
+        kinds: &mut HashSet<String>,
+    ) {
+        crate::ast::visit_value(expr, &mut |v| match v {
+            ValueExpression::PatternComprehension { pattern, .. } => {
+                record_patterns(&[GraphPattern::Path((**pattern).clone())], bound, kinds);
+            }
+            ValueExpression::ListComprehension { variable, .. }
+            | ValueExpression::ListPredicate { variable, .. } => {
+                kinds.remove(&variable.to_lowercase());
+            }
+            ValueExpression::Reduce {
+                accumulator,
+                variable,
+                ..
+            } => {
+                kinds.remove(&accumulator.to_lowercase());
+                kinds.remove(&variable.to_lowercase());
+            }
+            _ => {}
+        });
+    }
+
+    query.for_each_query(&mut |scope| {
+        for clause in scope.all_reading_clauses() {
+            match clause {
+                ReadingClause::Match(m) => record_patterns(&m.patterns, &mut bound, &mut kinds),
+                ReadingClause::Unwind(u) => {
+                    kinds.remove(&u.alias.to_lowercase());
+                }
+            }
         }
-        true
-    });
-    // Preserve the route of queries that already qualified for typed alternation.
-    if read.is_disjoint(&bound) {
-        return false;
-    }
-    if kinds.is_empty() {
-        return true;
-    }
-    let mut whole = false;
-    visit(&ast, &mut |fields| {
-        if fields
-            .get("ScalarFunction")
-            .and_then(kind_argument)
-            .is_some_and(|v| kinds.contains(&v.to_lowercase()))
+        for with in scope
+            .with_clause
+            .iter()
+            .chain(scope.further_with_stages.iter().map(|s| &s.with_clause))
         {
-            return false;
+            for item in &with.items {
+                if let Some(alias) = &item.alias {
+                    kinds.remove(&alias.to_lowercase());
+                }
+            }
         }
-        whole |= fields
-            .get("Variable")
-            .and_then(Value::as_str)
-            .is_some_and(|v| bound.contains(&v.to_lowercase()));
-        !whole
+        for item in &scope.return_clause.items {
+            if let Some(alias) = &item.alias {
+                kinds.remove(&alias.to_lowercase());
+            }
+        }
+        scope.for_each_scope_expr(&mut |expr| {
+            crate::ast::walk_expr(expr, &mut |node| {
+                match node {
+                    crate::ast::ExprRef::Value(v) => record_aliases(v, &mut bound, &mut kinds),
+                    crate::ast::ExprRef::Boolean(BooleanExpression::PatternExists {
+                        patterns,
+                        ..
+                    }) => record_patterns(patterns, &mut bound, &mut kinds),
+                    _ => {}
+                }
+                true
+            });
+        });
+    });
+
+    let mut whole = false;
+    query.for_each_query(&mut |scope| {
+        scope.for_each_scope_expr(&mut |expr| {
+            if whole {
+                return;
+            }
+            crate::ast::walk_expr(expr, &mut |node| {
+                if whole {
+                    return false;
+                }
+                match node {
+                    crate::ast::ExprRef::Value(ValueExpression::ScalarFunction { name, args })
+                        if (name.eq_ignore_ascii_case("type")
+                            || name.eq_ignore_ascii_case("labels"))
+                            && matches!(args.as_slice(), [ValueExpression::Variable(n)] if kinds.contains(&n.to_lowercase())) =>
+                    {
+                        false
+                    }
+                    crate::ast::ExprRef::Value(ValueExpression::Variable(n))
+                        if bound.contains(&n.to_lowercase()) =>
+                    {
+                        whole = true;
+                        false
+                    }
+                    _ => true,
+                }
+            });
+        });
     });
     whole
 }
 
-/// Unname every named path (`p = ...`) whose variable nothing in its query reads, so it
-/// plans as the same pattern unnamed. A path value costs an inventory of the label's
-/// nodes, read in full, that `count(*)` or a property return never looks at. Each UNION
-/// branch is its own scope. Shortest paths keep their name.
-fn drop_unread_path_variables(query: &mut CypherQuery) {
-    fn paths(query: &mut CypherQuery) -> impl Iterator<Item = &mut PathPattern> {
-        query
-            .reading_clauses
-            .iter_mut()
-            .chain(&mut query.post_with_reading_clauses)
-            .chain(
-                query
-                    .further_with_stages
-                    .iter_mut()
-                    .flat_map(|stage| &mut stage.reading_clauses),
-            )
-            .filter_map(|clause| match clause {
-                ReadingClause::Match(m) => Some(m.patterns.iter_mut()),
-                ReadingClause::Unwind(_) => None,
-            })
-            .flatten()
-            .filter_map(|pattern| match pattern {
-                GraphPattern::Path(path) if path.shortest.is_none() => Some(path),
-                _ => None,
-            })
-    }
-    fn contains(value: &serde_json::Value, name: &str) -> bool {
-        match value {
-            serde_json::Value::String(s) => s == name,
-            serde_json::Value::Array(items) => items.iter().any(|v| contains(v, name)),
-            serde_json::Value::Object(fields) => fields.values().any(|v| contains(v, name)),
-            _ => false,
-        }
-    }
-
-    for branch in &mut query.union_branches {
-        drop_unread_path_variables(&mut branch.query);
-    }
-    let branches = std::mem::take(&mut query.union_branches);
-    // The scope without its path names: a name still found in it is read somewhere. A
-    // string that merely equals the name (a literal, a property key) keeps the path named,
-    // which plans it as before.
-    let mut bare = query.clone();
-    let mut named = false;
-    for path in paths(&mut bare) {
-        named |= path.variable.take().is_some();
-    }
-    if named {
-        let text = serde_json::to_value(&bare).ok();
-        for path in paths(query) {
-            let read = |name: &String| text.as_ref().is_none_or(|t| contains(t, name));
-            if path.variable.as_ref().is_some_and(|name| !read(name)) {
-                path.variable = None;
+/// True when two distinct segments of `path` have overlapping (or untyped) relationship
+/// types, so dropping the path name would fall back to `distinct_relationships`'s
+/// endpoint-ID comparison and collapse parallel edges between the same nodes.
+fn path_needs_edge_identity(path: &PathPattern) -> bool {
+    let segs = &path.segments;
+    for (i, a) in segs.iter().enumerate() {
+        for b in &segs[i + 1..] {
+            let shared = a.relationship.variable.is_some()
+                && a.relationship.variable == b.relationship.variable;
+            if shared {
+                continue;
+            }
+            let overlap = a.relationship.types.is_empty()
+                || b.relationship.types.is_empty()
+                || a.relationship.types.iter().any(|ta| {
+                    b.relationship
+                        .types
+                        .iter()
+                        .any(|tb| ta.eq_ignore_ascii_case(tb))
+                });
+            if overlap {
+                return true;
             }
         }
     }
-    query.union_branches = branches;
+    false
+}
+
+/// Unname every named path (`p = ...`) whose variable nothing in its query reads, so it
+/// plans as the same pattern unnamed. A path value costs an inventory of the label's
+/// nodes, read in full, that `count(*)` or a property return never looks at. Paths with
+/// overlapping relationship segments keep their identity-aware route so parallel edges
+/// remain distinct. Each UNION branch is its own scope. Shortest paths keep their name.
+fn drop_unread_path_variables(query: &mut CypherQuery) {
+    for branch in &mut query.union_branches {
+        drop_unread_path_variables(&mut branch.query);
+    }
+    let has_named = query.all_reading_clauses().any(|clause| match clause {
+        ReadingClause::Match(m) => m
+            .patterns
+            .iter()
+            .any(|p| matches!(p, GraphPattern::Path(path) if path.shortest.is_none() && path.variable.is_some())),
+        ReadingClause::Unwind(_) => false,
+    });
+    if !has_named {
+        return;
+    }
+    let mut read_vars: HashSet<String> = HashSet::new();
+    query.for_each_scope_expr(&mut |expr| {
+        let mut vars = HashSet::new();
+        crate::pattern_order::all_referenced_variables(expr, &mut vars);
+        read_vars.extend(vars.into_iter().map(str::to_lowercase));
+    });
+    let clauses = query
+        .reading_clauses
+        .iter_mut()
+        .chain(&mut query.post_with_reading_clauses)
+        .chain(
+            query
+                .further_with_stages
+                .iter_mut()
+                .flat_map(|stage| &mut stage.reading_clauses),
+        );
+    for clause in clauses {
+        if let ReadingClause::Match(m) = clause {
+            for pattern in &mut m.patterns {
+                if let GraphPattern::Path(path) = pattern {
+                    if path.shortest.is_none()
+                        && !path_needs_edge_identity(path)
+                        && path
+                            .variable
+                            .as_ref()
+                            .is_some_and(|name| !read_vars.contains(&name.to_lowercase()))
+                    {
+                        path.variable = None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The condition every relationship of the named path `p` must meet for `filter` to
@@ -3152,7 +3245,7 @@ fn all_relationships_condition(
         .as_deref()
         .filter(|_| path.shortest.is_none())?;
     let mut condition = None;
-    for conjunct in conjuncts(filter) {
+    for conjunct in crate::pattern_order::conjuncts(filter) {
         let BooleanExpression::Comparison {
             left,
             operator: ComparisonOperator::Equal,
@@ -3194,7 +3287,12 @@ fn all_relationships_condition(
         // Nothing from outside the predicate: no pattern, node, row or path variables.
         let mut outer = HashSet::new();
         crate::pattern_order::boolean_variables(&predicate, &mut outer);
-        if !outer.is_empty() {
+        crate::pattern_order::exists_variables(&predicate, &mut outer);
+        let mut has_pattern = false;
+        crate::ast::visit_booleans(&predicate, &mut |b| {
+            has_pattern |= matches!(b, BooleanExpression::PatternExists { .. });
+        });
+        if !outer.is_empty() || has_pattern {
             continue;
         }
         crate::ast::transform_boolean_values(&mut predicate, &mut |value| {
@@ -3206,7 +3304,7 @@ fn all_relationships_condition(
         });
         // Any local left is `r` itself, or a nested comprehension's element.
         let mut local = false;
-        crate::ast::transform_boolean_values(&mut predicate, &mut |value| {
+        crate::ast::visit_boolean_values(&predicate, &mut |value| {
             local |= matches!(value, ValueExpression::LocalVariable(_));
         });
         if local {
@@ -3221,17 +3319,6 @@ fn all_relationships_condition(
         });
     }
     condition
-}
-
-fn conjuncts(expr: &BooleanExpression) -> Vec<&BooleanExpression> {
-    match expr {
-        BooleanExpression::And(a, b) => {
-            let mut all = conjuncts(a);
-            all.extend(conjuncts(b));
-            all
-        }
-        other => vec![other],
-    }
 }
 
 #[cfg(test)]
@@ -4487,8 +4574,30 @@ mod tests {
             (format!("MATCH p = {path} WHERE length(p) = 2 RETURN count(*)"), true),
             (format!("MATCH p = {path} WITH p RETURN count(*)"), true),
             (format!("MATCH p = {path} WITH d MATCH (d)-[:AUTH]->(e:Computer) RETURN count(*)"), false),
-            // A string equal to the name is taken as a read: the path stays as it was.
-            (format!("MATCH p = {path} WHERE d.name = 'p' RETURN count(*)"), true),
+            // A string literal equal to the path name is not a variable read, so the path drops its name.
+            (format!("MATCH p = {path} WHERE d.name = 'p' RETURN count(*)"), false),
+            // Correlated reads inside projected EXISTS and CASE WHEN EXISTS keep the path name.
+            (
+                format!(
+                    "MATCH p = {path} \
+                     RETURN EXISTS {{ MATCH (d)-[:AUTH]->(e:Computer) WHERE length(p) = 1 }} AS v"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "MATCH p = {path} \
+                     RETURN CASE WHEN EXISTS {{ MATCH (d)-[:AUTH]->(e:Computer) WHERE length(p) = 1 }} \
+                     THEN 1 ELSE 0 END AS v"
+                ),
+                true,
+            ),
+            // Overlapping relationship segments keep the identity-aware route so parallel edges stay distinct.
+            (
+                "MATCH p = (c:Computer)-[:AUTH]->(d:Computer)<-[:AUTH]-(c) RETURN count(*)"
+                    .to_string(),
+                true,
+            ),
             // Each UNION branch is its own scope.
             (
                 format!("MATCH p = {path} RETURN 1 AS x UNION ALL MATCH p = {path} RETURN length(p) AS x"),
