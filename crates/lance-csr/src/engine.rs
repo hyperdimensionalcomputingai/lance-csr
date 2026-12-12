@@ -49,8 +49,7 @@ use crate::case_insensitive::EqIgnoreCase;
 use crate::config::{GraphConfig, RelationshipMapping};
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
-    CountCsrDegrees, CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns,
-    PushCsrTargetFilters,
+    CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns, PushCsrTargetFilters,
 };
 use crate::csr_store;
 use crate::error::{GraphError, Result};
@@ -373,10 +372,9 @@ pub struct NodeIndexStats {
 struct EngineState {
     sources: HashMap<String, EngineSource>,
     /// Unoptimized plan templates for this snapshot; `checkout_latest()` starts an empty cache.
-    /// These locks only guard cache edits and `Arc` swaps, so a poisoned guard is still safe to use.
-    plans: Mutex<VecDeque<CachedQuery>>,
+    plans: PlanCache<CypherQuery>,
     /// SQL plan templates for this snapshot, under the same rules.
-    sql_plans: Mutex<VecDeque<CachedSql>>,
+    sql_plans: PlanCache<(datafusion::logical_expr::LogicalPlan, bool)>,
     catalog: Arc<dyn GraphSourceCatalog>,
     context: SessionContext,
     /// CSR adjacencies by relationship table name, as written in the config; empty unless the
@@ -391,19 +389,40 @@ struct EngineState {
 /// Plan templates kept per snapshot.
 const PLAN_CACHE_ENTRIES: usize = 128;
 
-/// A small LRU of unoptimized plans. Values are bound after lookup, before optimization.
-struct CachedQuery {
-    text: String,
-    parameter_types: Vec<(String, u8)>,
-    query: CypherQuery,
+type ParameterTypes = Vec<(String, u8)>;
+type PlanCacheEntry<T> = (String, ParameterTypes, T);
+
+/// A small bounded LRU of unoptimized plan templates keyed by `(query_text, parameter_types)`.
+/// Values are bound after lookup, before optimization.
+/// The mutex only guards cache edits, so a poisoned guard is still safe to use.
+struct PlanCache<T>(Mutex<VecDeque<PlanCacheEntry<T>>>);
+
+impl<T> Default for PlanCache<T> {
+    fn default() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
 }
 
-/// An unoptimized SQL plan whose `$name` parameters are still placeholders.
-struct CachedSql {
-    text: String,
-    parameter_types: Vec<(String, u8)>,
-    plan: datafusion::logical_expr::LogicalPlan,
-    has_path_match: bool,
+impl<T: Clone> PlanCache<T> {
+    fn get(&self, text: &str, key: &[(String, u8)]) -> Option<T> {
+        let mut plans = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = plans
+            .iter()
+            .position(|(t, k, _)| t == text && k.as_slice() == key)?;
+        let entry = plans.remove(index).expect("index from position");
+        let value = entry.2.clone();
+        plans.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&self, text: &str, key: Vec<(String, u8)>, value: T) {
+        let mut plans = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        plans.retain(|(t, k, _)| t != text || *k != key);
+        if plans.len() == PLAN_CACHE_ENTRIES {
+            plans.pop_front();
+        }
+        plans.push_back((text.to_string(), key, value));
+    }
 }
 
 // Containers change expression shape; keep them on the uncached path.
@@ -863,6 +882,30 @@ pub(crate) async fn open_namespace_table(
     Ok((location, storage_options, dataset))
 }
 
+/// Build a DataFusion [`SessionContext`] configured with the CSR query planner,
+/// logical optimizer rules (`PushCsrTargetFilters`, `PruneCsrTargetColumns`), and
+/// physical optimizer rules (`CrossJoinBuildRows`, `SpreadExpandInput`).
+pub(crate) fn build_session_context(target_partitions: Option<usize>) -> SessionContext {
+    let mut session_config = SessionConfig::new();
+    if let Some(partitions) = target_partitions {
+        session_config = session_config.with_target_partitions(partitions);
+    }
+    // The CSR planner only changes plans that contain CSR nodes, so install it always.
+    SessionContext::new_with_state(crate::spread_expand_input::install(
+        crate::cross_join_order::install(
+            SessionStateBuilder::new()
+                .with_default_features()
+                .with_config(session_config)
+                .with_query_planner(Arc::new(CsrQueryPlanner))
+                // Move target-only filters into CSR nodes first, so pruning can then drop
+                // the filter columns from the take.
+                .with_optimizer_rule(Arc::new(PushCsrTargetFilters))
+                .with_optimizer_rule(Arc::new(PruneCsrTargetColumns))
+                .build(),
+        ),
+    ))
+}
+
 /// Validate sources and register them in a fresh catalog and session context.
 /// `rebuild_deltas` rebuilds every CSR of `previous` that carries a delta.
 async fn build_engine_state(
@@ -872,25 +915,7 @@ async fn build_engine_state(
     previous: Option<&EngineState>,
     rebuild_deltas: bool,
 ) -> Result<EngineState> {
-    let mut session_config = SessionConfig::new();
-    if let Some(partitions) = options.target_partitions {
-        session_config = session_config.with_target_partitions(partitions);
-    }
-    // The CSR planner only changes plans that contain CSR nodes, so install it always.
-    let ctx = SessionContext::new_with_state(crate::spread_expand_input::install(
-        crate::cross_join_order::install(
-            SessionStateBuilder::new()
-                .with_default_features()
-                .with_config(session_config)
-                .with_query_planner(Arc::new(CsrQueryPlanner))
-                // Move target-only filters into CSR nodes first, so pruning can then drop
-                // the filter columns from the take.
-                .with_optimizer_rule(Arc::new(PushCsrTargetFilters))
-                .with_optimizer_rule(Arc::new(CountCsrDegrees))
-                .with_optimizer_rule(Arc::new(PruneCsrTargetColumns))
-                .build(),
-        ),
-    ));
+    let ctx = build_session_context(options.target_partitions);
     let mut schemas = HashMap::new();
     let mut providers: HashMap<String, Arc<dyn TableProvider>> = HashMap::new();
 
@@ -957,8 +982,8 @@ async fn build_engine_state(
     }
     Ok(EngineState {
         sources,
-        plans: Mutex::default(),
-        sql_plans: Mutex::default(),
+        plans: PlanCache::default(),
+        sql_plans: PlanCache::default(),
         catalog: Arc::new(catalog),
         context: ctx,
         csr,
@@ -1458,17 +1483,8 @@ impl CypherEngine {
             .map(|(name, value)| (name.to_lowercase(), value))
             .collect();
         let key = use_cache.then(|| parameter_types(&parameters)).flatten();
-        if let Some(key) = &key {
-            let mut plans = state.plans.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(index) = plans
-                .iter()
-                .position(|entry| entry.text == text && entry.parameter_types == *key)
-            {
-                let entry = plans.remove(index).expect("index from position");
-                let query = entry.query.clone().with_parameters(parameters);
-                plans.push_back(entry);
-                return Ok(query);
-            }
+        if let Some(cached) = key.as_ref().and_then(|k| state.plans.get(text, k)) {
+            return Ok(cached.with_parameters(parameters));
         }
         let mut query = configured_query(&self.config, self.options.use_csr, state, text)?
             .with_parameters(parameters);
@@ -1479,17 +1495,7 @@ impl CypherEngine {
                 .prepare_cached_plan(state.catalog.clone())
                 .unwrap_or(false)
             {
-                let mut plans = state.plans.lock().unwrap_or_else(PoisonError::into_inner);
-                plans
-                    .retain(|entry| entry.text != text || entry.parameter_types != parameter_types);
-                if plans.len() == PLAN_CACHE_ENTRIES {
-                    plans.pop_front();
-                }
-                plans.push_back(CachedQuery {
-                    text: text.to_string(),
-                    parameter_types,
-                    query: query.clone(),
-                });
+                state.plans.insert(text, parameter_types, query.clone());
             }
         }
         Ok(query)
@@ -1607,19 +1613,7 @@ impl CypherEngine {
         let key = use_cache.then(|| parameter_types(&params)).flatten();
         // A copy, so the function (which holds the snapshot) isn't registered in it.
         let ctx = SessionContext::new_with_state(state.context.state());
-        let cached = key.as_ref().and_then(|key| {
-            let mut plans = state
-                .sql_plans
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let index = plans
-                .iter()
-                .position(|entry| entry.text == sql && entry.parameter_types == *key)?;
-            let entry = plans.remove(index).expect("index from position");
-            let template = (entry.plan.clone(), entry.has_path_match);
-            plans.push_back(entry);
-            Some(template)
-        });
+        let cached = key.as_ref().and_then(|k| state.sql_plans.get(sql, k));
         let (plan, refresh_sources) = match cached {
             Some(template) => template,
             None => {
@@ -1631,35 +1625,16 @@ impl CypherEngine {
                     refresh_sources = crate::path_match::has_path_match(&plan).map_err(|e| {
                         plan_error(format!("Failed to inspect cached SQL plan: {e}"))
                     })?;
-                    let mut plans = state
+                    state
                         .sql_plans
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if plans.len() == PLAN_CACHE_ENTRIES {
-                        plans.pop_front();
-                    }
-                    plans.push_back(CachedSql {
-                        text: sql.to_string(),
-                        parameter_types,
-                        plan: plan.clone(),
-                        has_path_match: refresh_sources,
-                    });
+                        .insert(sql, parameter_types, (plan.clone(), refresh_sources));
                 }
                 (plan, refresh_sources)
             }
         };
         let plan = match crate::query::scalar_values(&params) {
-            Some(values) => plan
-                .with_param_values(values)
-                .and_then(|plan| {
-                    if refresh_sources {
-                        crate::path_match::refresh_path_sources(plan)
-                    } else {
-                        Ok(plan)
-                    }
-                })
-                .map_err(|e| plan_error(format!("Failed to bind query parameters: {e}")))?,
-            _ => plan,
+            Some(values) => crate::query::bind_plan_parameters(plan, values, refresh_sources)?,
+            None => plan,
         };
         Ok(crate::query::planned_dataframe(ctx, plan))
     }
@@ -1720,6 +1695,28 @@ impl CypherEngine {
         vector_search.search(&candidates).await
     }
 
+    /// Build a replacement snapshot from `sources` and swap it in atomically.
+    /// Caller must hold `self.update_lock`.
+    async fn replace_state(
+        &self,
+        current: &EngineState,
+        sources: HashMap<String, EngineSource>,
+        rebuild_deltas: bool,
+    ) -> Result<Arc<EngineState>> {
+        let state = Arc::new(
+            build_engine_state(
+                &self.config,
+                sources,
+                &self.options,
+                Some(current),
+                rebuild_deltas,
+            )
+            .await?,
+        );
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = state.clone();
+        Ok(state)
+    }
+
     /// Move every Lance dataset to its latest version: the engine's counterpart of
     /// Lance's `Dataset::checkout_latest()`.
     ///
@@ -1745,9 +1742,7 @@ impl CypherEngine {
                 }
             }
         }
-        let state =
-            build_engine_state(&self.config, sources, &self.options, Some(&current), false).await?;
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
+        self.replace_state(&current, sources, false).await?;
         Ok(())
     }
 
@@ -1762,15 +1757,8 @@ impl CypherEngine {
     pub async fn optimize_csr(&self) -> Result<()> {
         let _updating = self.update_lock.lock().await;
         let current = self.snapshot();
-        let state = build_engine_state(
-            &self.config,
-            current.sources.clone(),
-            &self.options,
-            Some(&current),
-            true,
-        )
-        .await?;
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
+        self.replace_state(&current, current.sources.clone(), true)
+            .await?;
         Ok(())
     }
 
@@ -1999,9 +1987,7 @@ impl CypherEngine {
         .await?;
         let mut sources = current.sources.clone();
         sources.extend(updated);
-        let state =
-            build_engine_state(&self.config, sources, &self.options, Some(&current), false).await?;
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
+        self.replace_state(&current, sources, false).await?;
         Ok(())
     }
 
@@ -2062,10 +2048,7 @@ impl CypherEngine {
                 *dataset = Arc::new(latest);
             }
         }
-        let state =
-            build_engine_state(&self.config, sources, &self.options, Some(&current), false).await?;
-        let state = Arc::new(state);
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = state.clone();
+        let state = self.replace_state(&current, sources, false).await?;
 
         for (name, source) in &state.sources {
             let EngineSource::Lance { dataset, .. } = source else {
@@ -2418,12 +2401,12 @@ mod tests {
                         int_column(&batch, "value")
                     };
                     assert_eq!(values, expected, "{query} with t={target}");
-                    let plans = snapshot.plans.lock().unwrap();
+                    let plans = snapshot.plans.0.lock().unwrap();
                     let entry = plans
                         .iter()
-                        .find(|entry| entry.text == query)
+                        .find(|(t, _, _)| t == query)
                         .unwrap_or_else(|| panic!("missing cached template for {query}"));
-                    assert_eq!(entry.query.parameters()["t"], JsonValue::from(2), "{query}");
+                    assert_eq!(entry.2.parameters()["t"], JsonValue::from(2), "{query}");
                 }
             }
             let sql = "SELECT g.target FROM GRAPH_TABLE (
@@ -2435,7 +2418,7 @@ mod tests {
                 let batch = engine.sql(sql, params).await.unwrap();
                 assert_eq!(int_column(&batch, "target"), expected);
             }
-            assert_eq!(snapshot.sql_plans.lock().unwrap().len(), 1);
+            assert_eq!(snapshot.sql_plans.0.lock().unwrap().len(), 1);
         }
     }
 
@@ -2445,7 +2428,7 @@ mod tests {
             .await
             .unwrap();
         let snapshot = engine.snapshot();
-        let cached = || snapshot.plans.lock().unwrap().len();
+        let cached = || snapshot.plans.0.lock().unwrap().len();
         let text = "MATCH (p:Person) WHERE p.id = $value RETURN p.id";
         for value in [1, 2, 3] {
             let params = HashMap::from([("value".to_string(), JsonValue::from(value))]);
@@ -2454,7 +2437,7 @@ mod tests {
             // The retained template keeps its first parameters: later calls looked it
             // up and rebound values rather than replacing the entry.
             assert_eq!(
-                snapshot.plans.lock().unwrap()[0].query.parameters()["value"],
+                snapshot.plans.0.lock().unwrap()[0].2.parameters()["value"],
                 JsonValue::from(1)
             );
         }
@@ -2494,10 +2477,11 @@ mod tests {
         assert_eq!(cached(), PLAN_CACHE_ENTRIES);
         assert!(snapshot
             .plans
+            .0
             .lock()
             .unwrap()
             .iter()
-            .all(|e| e.text != text));
+            .all(|(t, _, _)| t != text));
 
         // Cached and uncached plans return the same rows.
         let params = || HashMap::from([("value".to_string(), JsonValue::from(2))]);
@@ -2508,7 +2492,7 @@ mod tests {
 
         // `checkout_latest()` publishes a new snapshot with an empty cache; the old one is untouched.
         engine.checkout_latest().await.unwrap();
-        assert!(engine.snapshot().plans.lock().unwrap().is_empty());
+        assert!(engine.snapshot().plans.0.lock().unwrap().is_empty());
         assert_eq!(cached(), PLAN_CACHE_ENTRIES);
     }
 
@@ -3155,7 +3139,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(lance_graph_engine(dir.path(), true).await);
         let sql_engine = SqlEngine::from_engine(engine.clone());
-        let cached = || engine.snapshot().sql_plans.lock().unwrap().len();
+        let cached = || engine.snapshot().sql_plans.0.lock().unwrap().len();
         let sql = "SELECT g.b FROM GRAPH_TABLE (
                        MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = $start
                        COLUMNS (b.id AS b)

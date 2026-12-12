@@ -215,6 +215,32 @@ impl UserDefinedLogicalNodeCore for ShortestPathNode {
         vec![]
     }
 
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        let mut needed = crate::csr_expand::necessary_input_columns(
+            &self.input,
+            output_columns,
+            [
+                self.spec.source_column.as_str(),
+                self.spec.target_column.as_str(),
+            ],
+        )?;
+        if let Some(edges) = &self.edges {
+            let schema = edges.schema();
+            let mut edge_cols = Vec::with_capacity(2);
+            for name in [&self.spec.edge_source, &self.spec.edge_target] {
+                let index = schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(name))?;
+                edge_cols.push(index);
+            }
+            edge_cols.sort_unstable();
+            edge_cols.dedup();
+            needed.push(edge_cols);
+        }
+        Some(needed)
+    }
+
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let s = &self.spec;
         write!(
@@ -400,37 +426,72 @@ impl ExecutionPlan for ShortestPathExec {
         );
         let out_schema = schema.clone();
         let reverse_adjacency = self.reverse_adjacency.clone();
-        let stream = input.then(move |batch| {
-            let reverse_adjacency = reverse_adjacency.clone();
-            let (cell, edges, spec, schema, context) = (
-                cell.clone(),
-                edges.clone(),
-                spec.clone(),
-                schema.clone(),
-                context.clone(),
-            );
-            async move {
-                let adjacency = {
-                    let mut slot = cell.lock().await;
-                    if slot.is_none() {
-                        *slot = Some(build_adjacency(edges, &spec, context).await?);
+        let batch_size = context.session_config().batch_size().max(1);
+        let stream = futures::stream::try_unfold(
+            (input, None::<Neighbors>, None::<PendingSearch>),
+            move |(mut input, mut cached, mut pending)| {
+                let reverse_adjacency = reverse_adjacency.clone();
+                let (cell, edges, spec, schema, context) = (
+                    cell.clone(),
+                    edges.clone(),
+                    spec.clone(),
+                    schema.clone(),
+                    context.clone(),
+                );
+                async move {
+                    loop {
+                        if pending.is_none() {
+                            let Some(batch) = input.next().await else {
+                                return Ok(None);
+                            };
+                            let adjacency = match &cached {
+                                Some(adjacency) => adjacency,
+                                None => {
+                                    let built = {
+                                        let mut slot = cell.lock().await;
+                                        if slot.is_none() {
+                                            *slot = Some(
+                                                build_adjacency(
+                                                    edges.clone(),
+                                                    &spec,
+                                                    context.clone(),
+                                                )
+                                                .await?,
+                                            );
+                                        }
+                                        slot.clone().expect("just set")
+                                    };
+                                    cached.insert(built)
+                                }
+                            };
+                            pending = Some(
+                                PendingSearch::new(
+                                    batch?,
+                                    source_index,
+                                    target_index,
+                                    adjacency,
+                                    reverse_adjacency.as_ref().or_else(|| {
+                                        (spec.direction == SearchDirection::Undirected)
+                                            .then_some(adjacency)
+                                    }),
+                                    &spec,
+                                )
+                                .await?,
+                            );
+                        }
+                        if let Some(out) = pending
+                            .as_mut()
+                            .expect("pending just set")
+                            .next_chunk(&spec, &schema, batch_size)
+                            .await?
+                        {
+                            return Ok(Some((out, (input, cached, pending))));
+                        }
+                        pending = None;
                     }
-                    slot.clone().expect("just set")
-                };
-                search_batch(
-                    &batch?,
-                    source_index,
-                    target_index,
-                    &adjacency,
-                    reverse_adjacency.as_ref().or_else(|| {
-                        (spec.direction == SearchDirection::Undirected).then_some(&adjacency)
-                    }),
-                    &spec,
-                    &schema,
-                )
-                .await
-            }
-        });
+                }
+            },
+        );
         let output: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(out_schema, stream));
         Ok(crate::exec_metrics::measure(
@@ -442,30 +503,33 @@ impl ExecutionPlan for ShortestPathExec {
     }
 }
 
-/// The adjacency for a query without a CSR: built once from the edge scan, in the
-/// direction(s) the search follows.
+/// The adjacency for a query without a CSR: built once from one pass of the edge scan,
+/// in the direction(s) the search follows.
 async fn build_adjacency(
     edges: Option<Arc<dyn ExecutionPlan>>,
     spec: &ShortestPathSpec,
     context: Arc<TaskContext>,
 ) -> datafusion::common::Result<Neighbors> {
     let edges = edges.expect("an edge scan when there is no CSR");
-    let read = |from: String, to: String| {
-        let (edges, context) = (edges.clone(), context.clone());
-        async move {
-            let stream = edges.execute(0, context)?;
-            Adjacency::build_with_address_column(stream, &from, &to, None)
-                .await
-                .map(Arc::new)
-                .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
-        }
-    };
-    let (src, dst) = (spec.edge_source.clone(), spec.edge_target.clone());
+    let (src, dst) = (spec.edge_source.as_str(), spec.edge_target.as_str());
+    let stream = edges.execute(0, context)?;
+    let err = |e| datafusion::common::DataFusionError::External(Box::new(e));
     Ok(match spec.direction {
-        SearchDirection::Outgoing => Neighbors::directed(read(src, dst).await?),
-        SearchDirection::Incoming => Neighbors::directed(read(dst, src).await?),
+        SearchDirection::Outgoing => Neighbors::directed(Arc::new(
+            Adjacency::build_with_address_column(stream, src, dst, None)
+                .await
+                .map_err(err)?,
+        )),
+        SearchDirection::Incoming => Neighbors::directed(Arc::new(
+            Adjacency::build_with_address_column(stream, dst, src, None)
+                .await
+                .map_err(err)?,
+        )),
         SearchDirection::Undirected => {
-            Neighbors::undirected(read(src.clone(), dst.clone()).await?, read(dst, src).await?)
+            let (out, inc) = Adjacency::build_pair_with_address_column(stream, src, dst, None)
+                .await
+                .map_err(err)?;
+            Neighbors::undirected(Arc::new(out), Arc::new(inc))
         }
     })
 }
@@ -754,59 +818,310 @@ pub(crate) async fn search_bidirectional(
     (depth, parents)
 }
 
+/// Lazy depth-first cursor over a BFS predecessor DAG. Keeps only the active path on
+/// the stack, so enumeration uses O(depth) memory regardless of how many shortest paths
+/// exist. Retains its cooperative yield budget across calls so enumerating many shallow
+/// paths still yields periodically for cancellation.
+pub(crate) struct PredecessorPaths {
+    stack: Vec<(i64, usize)>,
+    all: bool,
+    done: bool,
+    work: usize,
+}
+
+impl PredecessorPaths {
+    pub(crate) fn new(target: i64, all: bool) -> Self {
+        Self {
+            stack: vec![(target, 0)],
+            all,
+            done: false,
+            work: 0,
+        }
+    }
+
+    /// Advance to the next shortest path and return the active stack in target-to-source
+    /// order. Each `(node, _)` entry is one vertex along the path.
+    pub(crate) async fn next_stack(
+        &mut self,
+        parents: &FastMap<i64, Vec<i64>>,
+    ) -> Option<&[(i64, usize)]> {
+        if self.done {
+            return None;
+        }
+        while let Some((node, next)) = self.stack.last_mut() {
+            self.work += 1;
+            if self.work >= 1024 {
+                self.work = 0;
+                crate::csr_expand::cooperative_yield().await;
+            }
+            match parents.get(node) {
+                None if *next == 0 => {
+                    *next = 1;
+                    self.done = !self.all;
+                    // Account for the work of materializing the emitted path as well.
+                    self.work += self.stack.len();
+                    return Some(&self.stack);
+                }
+                Some(ps) if *next < ps.len() => {
+                    let parent = ps[*next];
+                    *next += 1;
+                    self.stack.push((parent, 0));
+                }
+                _ => {
+                    self.stack.pop();
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Shortest paths from the search source to `target`, as node ids from source to target:
 /// all of them, or the first found.
+#[cfg(test)]
 async fn paths_to(target: i64, parents: &FastMap<i64, Vec<i64>>, all: bool) -> Vec<Vec<i64>> {
     let mut out = Vec::new();
-    let mut stack = vec![vec![target]];
-    let mut work = 0_usize;
-    while let Some(path) = stack.pop() {
-        work += 1;
-        if work.is_multiple_of(1024) {
-            crate::csr_expand::cooperative_yield().await;
-        }
-        let head = *path.last().expect("non-empty");
-        match parents.get(&head) {
-            None => {
-                let mut path = path;
-                path.reverse();
-                out.push(path);
-                if !all {
-                    break;
-                }
-            }
-            Some(ps) => {
-                let take = if all { ps.len() } else { 1 };
-                for &p in ps.iter().take(take) {
-                    let mut next = path.clone();
-                    next.push(p);
-                    stack.push(next);
-                }
-            }
-        }
+    let mut cursor = PredecessorPaths::new(target, all);
+    while let Some(stack) = cursor.next_stack(parents).await {
+        out.push(stack.iter().rev().map(|&(n, _)| n).collect());
     }
     out
 }
 
-/// Count paths through the predecessor DAG without constructing their node lists.
-async fn path_count(target: i64, parents: &FastMap<i64, Vec<i64>>) -> usize {
-    let mut pending = vec![target];
-    let mut count = 0;
+/// Count paths through the predecessor DAG in O(V + E) time via memoized post-order DFS.
+/// Preserves parallel-edge multiplicity because duplicate entries in `parents[u]` are summed.
+/// Returns `None` when the exact count overflows `usize`.
+async fn path_count(target: i64, parents: &FastMap<i64, Vec<i64>>) -> Option<usize> {
+    let mut memo: FastMap<i64, usize> = FastMap::default();
+    let mut stack: Vec<(i64, bool)> = vec![(target, false)];
     let mut work = 0_usize;
-    while let Some(node) = pending.pop() {
-        if let Some(previous) = parents.get(&node) {
-            pending.extend_from_slice(previous);
-        } else {
-            count += 1;
-        }
+    while let Some((node, expanded)) = stack.pop() {
         work += 1;
         if work.is_multiple_of(1024) {
             crate::csr_expand::cooperative_yield().await;
         }
+        if memo.contains_key(&node) {
+            continue;
+        }
+        let Some(previous) = parents.get(&node) else {
+            memo.insert(node, 1);
+            continue;
+        };
+        if expanded {
+            let mut total = 0_usize;
+            for p in previous {
+                total = total.checked_add(memo[p])?;
+            }
+            memo.insert(node, total);
+        } else {
+            stack.push((node, true));
+            for &p in previous {
+                if !memo.contains_key(&p) {
+                    stack.push((p, false));
+                }
+            }
+        }
     }
-    count
+    Some(memo.get(&target).copied().unwrap_or(1))
 }
 
+enum RowEmission {
+    Paths {
+        source: i64,
+        depth: i64,
+        cursor: PredecessorPaths,
+    },
+    Count {
+        depth: i64,
+        remaining: usize,
+    },
+}
+
+/// Incremental, batch-bounded emission of shortest paths for one input `RecordBatch`.
+/// Keeps cursor state between output batches so full-node paths stream without buffering
+/// every path in memory and length-only multiplicities emit in bounded chunks.
+struct PendingSearch {
+    batch: RecordBatch,
+    sources: Int64Array,
+    targets: Int64Array,
+    searches: FastMap<i64, Search>,
+    row: usize,
+    emission: Option<RowEmission>,
+}
+
+impl PendingSearch {
+    async fn new(
+        batch: RecordBatch,
+        source_index: usize,
+        target_index: usize,
+        adjacency: &Neighbors,
+        reverse_adjacency: Option<&Neighbors>,
+        spec: &ShortestPathSpec,
+    ) -> datafusion::common::Result<Self> {
+        let sources = cast(batch.column(source_index), &DataType::Int64)?
+            .as_primitive::<Int64Type>()
+            .clone();
+        let targets = cast(batch.column(target_index), &DataType::Int64)?
+            .as_primitive::<Int64Type>()
+            .clone();
+        // Targets per source, so each source is searched once for the whole batch.
+        let mut by_source: FastMap<i64, HashSet<i64>> = FastMap::default();
+        for i in 0..batch.num_rows() {
+            if sources.is_valid(i) && targets.is_valid(i) {
+                by_source
+                    .entry(sources.value(i))
+                    .or_default()
+                    .insert(targets.value(i));
+            }
+        }
+        let mut searches = FastMap::default();
+        let mut forward = Vec::new();
+        for (&source, targets) in &by_source {
+            let mut iter = targets.iter();
+            match (reverse_adjacency, iter.next(), iter.next()) {
+                (Some(reverse), Some(&target), None) => {
+                    let result =
+                        search_bidirectional(adjacency, reverse, source, target, spec.max_hops)
+                            .await;
+                    searches.insert(source, result);
+                }
+                _ => forward.push((source, targets)),
+            }
+        }
+        for sources in forward.chunks(LANES) {
+            let results = search_sources(adjacency, sources, spec.max_hops).await;
+            searches.extend(sources.iter().map(|(source, _)| *source).zip(results));
+        }
+        Ok(Self {
+            batch,
+            sources,
+            targets,
+            searches,
+            row: 0,
+            emission: None,
+        })
+    }
+
+    async fn next_chunk(
+        &mut self,
+        spec: &ShortestPathSpec,
+        schema: &SchemaRef,
+        batch_size: usize,
+    ) -> datafusion::common::Result<Option<RecordBatch>> {
+        let limit = batch_size.max(1);
+        let mut rows = Vec::new();
+        let mut lengths = Vec::new();
+        let mut nodes = schema
+            .index_of(&spec.nodes_column)
+            .ok()
+            .map(|_| ListBuilder::new(Int64Builder::new()));
+        let mut emit_work = 0_usize;
+
+        while self.row < self.batch.num_rows() && rows.len() < limit {
+            if self.emission.is_none() {
+                if !(self.sources.is_valid(self.row) && self.targets.is_valid(self.row)) {
+                    self.row += 1;
+                    continue;
+                }
+                let (s, t) = (self.sources.value(self.row), self.targets.value(self.row));
+                let (depth, parents) = &self.searches[&s];
+                let Some(&d) = depth.get(&t) else {
+                    self.row += 1;
+                    continue;
+                };
+                if d < spec.min_hops || d > spec.max_hops {
+                    self.row += 1;
+                    continue;
+                }
+                self.emission = Some(if nodes.is_some() {
+                    RowEmission::Paths {
+                        source: s,
+                        depth: i64::from(d),
+                        cursor: PredecessorPaths::new(t, spec.all),
+                    }
+                } else if spec.all {
+                    // Equal-length alternatives, including parallel edges, each emit a row.
+                    let count = path_count(t, parents).await.ok_or_else(|| {
+                        datafusion::common::DataFusionError::Execution(
+                            "allShortestPaths matched too many paths to materialize \
+                             (count exceeds platform limit)"
+                                .to_string(),
+                        )
+                    })?;
+                    RowEmission::Count {
+                        depth: i64::from(d),
+                        remaining: count,
+                    }
+                } else {
+                    RowEmission::Count {
+                        depth: i64::from(d),
+                        remaining: 1,
+                    }
+                });
+            }
+
+            let finished = match self.emission.as_mut().expect("emission just set") {
+                RowEmission::Paths {
+                    source,
+                    depth,
+                    cursor,
+                } => {
+                    let parents = &self.searches[source].1;
+                    let nodes = nodes.as_mut().expect("nodes builder present");
+                    let mut done = false;
+                    while rows.len() < limit {
+                        let Some(stack) = cursor.next_stack(parents).await else {
+                            done = true;
+                            break;
+                        };
+                        for &(n, _) in stack.iter().rev() {
+                            nodes.values().append_value(n);
+                        }
+                        nodes.append(true);
+                        rows.push(self.row as u32);
+                        lengths.push(*depth);
+                    }
+                    done
+                }
+                RowEmission::Count { depth, remaining } => {
+                    let take_n = (*remaining).min(limit - rows.len());
+                    rows.extend(std::iter::repeat_n(self.row as u32, take_n));
+                    lengths.extend(std::iter::repeat_n(*depth, take_n));
+                    *remaining -= take_n;
+                    emit_work += take_n;
+                    if emit_work >= 1024 {
+                        emit_work = 0;
+                        crate::csr_expand::cooperative_yield().await;
+                    }
+                    *remaining == 0
+                }
+            };
+
+            if finished {
+                self.emission = None;
+                self.row += 1;
+            }
+        }
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let rows = UInt32Array::from(rows);
+        let mut columns: Vec<ArrayRef> = self
+            .batch
+            .columns()
+            .iter()
+            .map(|c| take(c.as_ref(), &rows, None))
+            .collect::<std::result::Result<_, _>>()?;
+        columns.push(Arc::new(Int64Array::from(lengths)));
+        if let Some(mut nodes) = nodes {
+            columns.push(Arc::new(nodes.finish()));
+        }
+        Ok(Some(RecordBatch::try_new(schema.clone(), columns)?))
+    }
+}
+
+#[cfg(test)]
 async fn search_batch(
     batch: &RecordBatch,
     source_index: usize,
@@ -816,83 +1131,23 @@ async fn search_batch(
     spec: &ShortestPathSpec,
     schema: &SchemaRef,
 ) -> datafusion::common::Result<RecordBatch> {
-    let sources = cast(batch.column(source_index), &DataType::Int64)?;
-    let sources = sources.as_primitive::<Int64Type>();
-    let targets = cast(batch.column(target_index), &DataType::Int64)?;
-    let targets = targets.as_primitive::<Int64Type>();
-    // Targets per source, so each source is searched once for the whole batch.
-    let mut by_source: FastMap<i64, HashSet<i64>> = FastMap::default();
-    for i in 0..batch.num_rows() {
-        if sources.is_valid(i) && targets.is_valid(i) {
-            by_source
-                .entry(sources.value(i))
-                .or_default()
-                .insert(targets.value(i));
-        }
+    let mut pending = PendingSearch::new(
+        batch.clone(),
+        source_index,
+        target_index,
+        adjacency,
+        reverse_adjacency,
+        spec,
+    )
+    .await?;
+    let mut out = Vec::new();
+    while let Some(chunk) = pending.next_chunk(spec, schema, usize::MAX).await? {
+        out.push(chunk);
     }
-    let mut searches = FastMap::default();
-    let mut forward = Vec::new();
-    for (&source, targets) in &by_source {
-        match reverse_adjacency.filter(|_| targets.len() == 1) {
-            Some(reverse) => {
-                let target = *targets.iter().next().unwrap();
-                let result =
-                    search_bidirectional(adjacency, reverse, source, target, spec.max_hops).await;
-                searches.insert(source, result);
-            }
-            None => forward.push((source, targets)),
-        }
+    if out.is_empty() {
+        return Ok(RecordBatch::new_empty(schema.clone()));
     }
-    for sources in forward.chunks(LANES) {
-        let results = search_sources(adjacency, sources, spec.max_hops).await;
-        searches.extend(sources.iter().map(|(source, _)| *source).zip(results));
-    }
-    let mut rows = Vec::new();
-    let mut lengths = Vec::new();
-    let mut nodes = schema
-        .index_of(&spec.nodes_column)
-        .ok()
-        .map(|_| ListBuilder::new(Int64Builder::new()));
-    for i in 0..batch.num_rows() {
-        if !(sources.is_valid(i) && targets.is_valid(i)) {
-            continue;
-        }
-        let (s, t) = (sources.value(i), targets.value(i));
-        let (depth, parents) = &searches[&s];
-        let Some(&d) = depth.get(&t) else {
-            continue;
-        };
-        if d < spec.min_hops || d > spec.max_hops {
-            continue;
-        }
-        let count = if let Some(nodes) = &mut nodes {
-            let paths = paths_to(t, parents, spec.all).await;
-            let count = paths.len();
-            for path in paths {
-                nodes.values().append_slice(&path);
-                nodes.append(true);
-            }
-            count
-        } else if spec.all {
-            // Equal-length alternatives, including parallel edges, each emit a row.
-            path_count(t, parents).await
-        } else {
-            1
-        };
-        rows.extend(std::iter::repeat_n(i as u32, count));
-        lengths.extend(std::iter::repeat_n(i64::from(d), count));
-    }
-    let rows = UInt32Array::from(rows);
-    let mut columns: Vec<ArrayRef> = batch
-        .columns()
-        .iter()
-        .map(|c| take(c.as_ref(), &rows, None))
-        .collect::<std::result::Result<_, _>>()?;
-    columns.push(Arc::new(Int64Array::from(lengths)));
-    if let Some(mut nodes) = nodes {
-        columns.push(Arc::new(nodes.finish()));
-    }
-    Ok(RecordBatch::try_new(schema.clone(), columns)?)
+    Ok(arrow::compute::concat_batches(schema, &out)?)
 }
 
 /// Plan [`ShortestPathNode`]s; installed by [`crate::csr_expand::CsrQueryPlanner`].
@@ -1208,5 +1463,293 @@ mod tests {
             search(&forward, 0, &HashSet::from([101]), 2).await.0.len(),
             10_101
         );
+    }
+
+    #[tokio::test]
+    async fn path_count_handles_exponential_diamonds_and_parallel_edges() {
+        // 20 chained diamonds -> 2^20 shortest paths, plus one parallel edge doubling it.
+        let mut parents: FastMap<i64, Vec<i64>> = FastMap::default();
+        for layer in 0..20_i64 {
+            let src = layer * 3;
+            let a = src + 1;
+            let b = src + 2;
+            let dst = src + 3;
+            parents.insert(a, vec![src]);
+            parents.insert(b, vec![src]);
+            parents.insert(dst, vec![a, b]);
+        }
+        assert_eq!(path_count(60, &parents).await, Some(1 << 20));
+        // Parallel edge (duplicate parent entry) preserves edge multiplicity.
+        parents.insert(61, vec![60, 60]);
+        assert_eq!(path_count(61, &parents).await, Some(1 << 21));
+    }
+
+    #[tokio::test]
+    async fn path_count_returns_none_on_overflow() {
+        // `usize::BITS` layers with 2 parallel edges each has exact count 2^usize::BITS.
+        let mut parents: FastMap<i64, Vec<i64>> = FastMap::default();
+        for layer in 1..=(usize::BITS as i64) {
+            parents.insert(layer, vec![layer - 1, layer - 1]);
+        }
+        assert_eq!(path_count(usize::BITS as i64, &parents).await, None);
+    }
+
+    #[tokio::test]
+    async fn paths_to_yields_across_many_shallow_paths() {
+        // 14 hops with 2 parallel edges per hop -> 16,384 shortest paths.
+        let mut parents: FastMap<i64, Vec<i64>> = FastMap::default();
+        for i in 1..=14_i64 {
+            parents.insert(i, vec![i - 1, i - 1]);
+        }
+        let mut fut = Box::pin(paths_to(14, &parents, true));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        let all = fut.await;
+        assert_eq!(all.len(), 1 << 14);
+        assert!(all
+            .iter()
+            .all(|p| p.len() == 15 && p[0] == 0 && p[14] == 14));
+
+        // Single-path mode returns just one path without enumerating the rest.
+        let one = paths_to(14, &parents, false).await;
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0], (0..=14).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn shortest_path_streams_bounded_batches_and_stops_early_under_limit() {
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        // 8 layers with 2 parallel edges each -> 256 shortest paths from 0 to 8.
+        let mut edges = Vec::new();
+        for i in 0..8_i64 {
+            edges.push((i, i + 1));
+            edges.push((i, i + 1));
+        }
+        let (out, inc) = adjacencies(&edges).await;
+        let input_batch = RecordBatch::try_from_iter([
+            ("s", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
+            ("t", Arc::new(Int64Array::from(vec![8])) as ArrayRef),
+        ])
+        .unwrap();
+        let spec = ShortestPathSpec {
+            source_column: "s".into(),
+            target_column: "t".into(),
+            direction: SearchDirection::Outgoing,
+            min_hops: 1,
+            max_hops: 16,
+            all: true,
+            length_column: "length".into(),
+            nodes_column: "nodes".into(),
+            edge_source: "src".into(),
+            edge_target: "dst".into(),
+        };
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(16));
+        let input_plan = ctx
+            .read_batch(input_batch.clone())
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+
+        for with_nodes in [false, true] {
+            let mut fields: Vec<_> = input_batch.schema().fields().iter().cloned().collect();
+            fields.push(Arc::new(Field::new("length", DataType::Int64, true)));
+            if with_nodes {
+                let item = Arc::new(Field::new("item", DataType::Int64, true));
+                fields.push(Arc::new(Field::new("nodes", DataType::List(item), true)));
+            }
+            let schema = Arc::new(Schema::new(fields));
+            let exec = Arc::new(ShortestPathExec::new(
+                input_plan.clone(),
+                None,
+                Some(Neighbors::directed(out.clone())),
+                Some(Neighbors::directed(inc.clone())),
+                spec.clone(),
+                schema,
+            ));
+
+            // Full stream emits bounded <= 16-row batches totaling 256 rows.
+            let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+            let mut total_rows = 0;
+            let mut batch_count = 0;
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                assert!(
+                    batch.num_rows() <= 16,
+                    "batch exceeded batch_size: {}",
+                    batch.num_rows()
+                );
+                total_rows += batch.num_rows();
+                batch_count += 1;
+            }
+            assert_eq!(total_rows, 256);
+            assert_eq!(batch_count, 16);
+
+            // Dropping the stream after the first batch cancels remaining work cleanly.
+            let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(first.num_rows(), 16);
+            drop(stream);
+
+            // LIMIT 1 stops after reading only the first bounded chunk.
+            let before = exec.metrics().unwrap().output_rows().unwrap();
+            let limited: Arc<dyn ExecutionPlan> =
+                Arc::new(GlobalLimitExec::new(exec.clone(), 0, Some(1)));
+            let batches = datafusion::physical_plan::collect(limited, ctx.task_ctx())
+                .await
+                .unwrap();
+            let limited_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(limited_rows, 1);
+            let output_rows = exec.metrics().unwrap().output_rows().unwrap() - before;
+            assert!(
+                output_rows <= 16,
+                "LIMIT 1 materialized {output_rows} rows (expected <= 16)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn undirected_edge_scan_builds_both_directions_from_one_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_plan::{DisplayAs, DisplayFormatType, Partitioning};
+        use datafusion::prelude::SessionContext;
+
+        /// Single-shot execution plan mimicking Lance's `FilteredReadExec`, which drains
+        /// its shared stream on the first `execute(0)` call and yields nothing afterwards.
+        #[derive(Debug)]
+        struct OneShotEdges {
+            batch: RecordBatch,
+            calls: Arc<AtomicUsize>,
+            properties: Arc<PlanProperties>,
+        }
+
+        impl DisplayAs for OneShotEdges {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "OneShotEdges")
+            }
+        }
+
+        impl ExecutionPlan for OneShotEdges {
+            fn name(&self) -> &str {
+                "OneShotEdges"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn PhysicalExpr>,
+                )
+                    -> datafusion::common::Result<TreeNodeRecursion>,
+            ) -> datafusion::common::Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::common::Result<SendableRecordBatchStream> {
+                let first = self.calls.fetch_add(1, AtomicOrdering::SeqCst) == 0;
+                let batches = if first {
+                    vec![Ok(self.batch.clone())]
+                } else {
+                    vec![]
+                };
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.batch.schema(),
+                    futures::stream::iter(batches),
+                )))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, true),
+            Field::new("dst", DataType::Int64, true),
+        ]));
+        // Reverse edge 2->1, alternative route 1->3->2, 1->4, duplicate 2->1, self-loop 1->1,
+        // and a null endpoint row.
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(2),
+                    Some(2),
+                    Some(1),
+                    Some(1),
+                    Some(3),
+                    Some(1),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(3),
+                    Some(4),
+                    Some(2),
+                    Some(1),
+                    Some(2),
+                ])),
+            ],
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let edges: Arc<dyn ExecutionPlan> = Arc::new(OneShotEdges {
+            batch,
+            calls: calls.clone(),
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+        });
+        let spec = ShortestPathSpec {
+            source_column: "a__id".into(),
+            target_column: "b__id".into(),
+            direction: SearchDirection::Undirected,
+            min_hops: 1,
+            max_hops: 3,
+            all: true,
+            length_column: "length".into(),
+            nodes_column: "nodes".into(),
+            edge_source: "src".into(),
+            edge_target: "dst".into(),
+        };
+        let ctx = SessionContext::new();
+        let adjacency = build_adjacency(Some(edges), &spec, ctx.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "undirected build must scan the edge plan exactly once"
+        );
+
+        // Self-loop 1->1 is visited once; both reverse edges 2->1 are reachable from 1.
+        let mut from_1 = Vec::new();
+        adjacency.for_each_neighbor(1, |n| from_1.push(n as i64));
+        from_1.sort_unstable();
+        assert_eq!(from_1, vec![1, 2, 2, 3, 4]);
+
+        // Bidirectional shortest path from 1 to 2 finds the two parallel 1-hop reverse edges.
+        let (depth, parents) =
+            search_bidirectional(&adjacency, &adjacency, 1, 2, spec.max_hops).await;
+        assert_eq!(depth.get(&2).copied(), Some(1));
+        assert_eq!(parents.get(&2).map(Vec::as_slice), Some(&[1, 1][..]));
     }
 }

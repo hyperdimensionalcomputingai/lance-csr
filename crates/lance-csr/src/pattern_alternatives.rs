@@ -24,9 +24,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BooleanExpression, CypherQuery, GraphPattern, NodePattern, OrderByClause, PathPattern,
-    PathSegment, ReadingClause, RelationshipDirection, RelationshipPattern, ValueExpression,
-    WithClause,
+    CypherQuery, GraphPattern, NodePattern, PathPattern, PathSegment, RelationshipDirection,
+    RelationshipPattern,
 };
 use crate::case_insensitive::EqIgnoreCase;
 use crate::config::GraphConfig;
@@ -45,7 +44,7 @@ pub(crate) fn split_pairs(
 ) -> Result<CypherQuery> {
     let mut query = query.clone();
     let mut unknown = None;
-    relationships_in_query(&mut query, &mut |rel| {
+    query.for_each_relationship_mut(&mut |rel| {
         let mut types: Vec<String> = Vec::with_capacity(rel.types.len());
         for kind in std::mem::take(&mut rel.types) {
             let mappings = config.relationship_mappings_for_type(&kind);
@@ -73,194 +72,28 @@ pub(crate) fn split_pairs(
     }
 }
 
-type VisitRelationship<'a> = &'a mut dyn FnMut(&mut RelationshipPattern);
-
-/// Visit every relationship pattern of `query`, also those inside expressions.
-fn relationships_in_query(query: &mut CypherQuery, f: VisitRelationship) {
-    fn clauses(clauses: &mut [ReadingClause], f: VisitRelationship) {
-        for clause in clauses {
-            match clause {
-                ReadingClause::Match(m) => {
-                    relationships_in_patterns(&mut m.patterns, f);
-                    if let Some(w) = &mut m.where_clause {
-                        relationships_in_boolean(&mut w.expression, f);
-                    }
-                }
-                ReadingClause::Unwind(u) => relationships_in_value(&mut u.expression, f),
-            }
+/// Directed `(from_label, to_label, type_index)` transitions allowed by `types` in
+/// `direction`, or `None` if any type lacks configured endpoint labels.
+fn oriented_steps<'a, T: AsRef<str>>(
+    config: &'a GraphConfig,
+    types: &[T],
+    direction: &RelationshipDirection,
+) -> Option<Vec<(&'a str, &'a str, usize)>> {
+    let mut steps = Vec::with_capacity(types.len());
+    for (i, kind) in types.iter().enumerate() {
+        let (source, target) = endpoints(config, kind.as_ref())?;
+        if *direction != RelationshipDirection::Incoming {
+            steps.push((source, target, i));
+        }
+        if *direction != RelationshipDirection::Outgoing {
+            steps.push((target, source, i));
         }
     }
-    fn order(order_by: &mut Option<OrderByClause>, f: VisitRelationship) {
-        for item in order_by.iter_mut().flat_map(|o| &mut o.items) {
-            relationships_in_value(&mut item.expression, f);
-        }
-    }
-    fn with(clause: &mut WithClause, f: VisitRelationship) {
-        for item in &mut clause.items {
-            relationships_in_value(&mut item.expression, f);
-        }
-        order(&mut clause.order_by, f);
-        if let Some(w) = &mut clause.where_clause {
-            relationships_in_boolean(&mut w.expression, f);
-        }
-    }
-    clauses(&mut query.reading_clauses, f);
-    clauses(&mut query.post_with_reading_clauses, f);
-    for w in query
-        .where_clause
-        .iter_mut()
-        .chain(&mut query.post_with_where_clause)
-    {
-        relationships_in_boolean(&mut w.expression, f);
-    }
-    if let Some(clause) = &mut query.with_clause {
-        with(clause, f);
-    }
-    for stage in &mut query.further_with_stages {
-        with(&mut stage.with_clause, f);
-        clauses(&mut stage.reading_clauses, f);
-        if let Some(w) = &mut stage.where_clause {
-            relationships_in_boolean(&mut w.expression, f);
-        }
-    }
-    for item in &mut query.return_clause.items {
-        relationships_in_value(&mut item.expression, f);
-    }
-    order(&mut query.order_by, f);
-    for branch in &mut query.union_branches {
-        relationships_in_query(&mut branch.query, f);
-    }
+    Some(steps)
 }
 
-fn relationships_in_patterns(patterns: &mut [GraphPattern], f: VisitRelationship) {
-    for pattern in patterns {
-        if let GraphPattern::Path(path) = pattern {
-            for segment in &mut path.segments {
-                f(&mut segment.relationship);
-            }
-        }
-    }
-}
-
-fn relationships_in_boolean(expr: &mut BooleanExpression, f: VisitRelationship) {
-    use BooleanExpression as B;
-    match expr {
-        B::Comparison { left, right, .. } => {
-            relationships_in_value(left, f);
-            relationships_in_value(right, f);
-        }
-        B::And(a, b) | B::Or(a, b) => {
-            relationships_in_boolean(a, f);
-            relationships_in_boolean(b, f);
-        }
-        B::Not(inner) => relationships_in_boolean(inner, f),
-        B::PatternExists {
-            patterns,
-            where_clause,
-        } => {
-            relationships_in_patterns(patterns, f);
-            if let Some(w) = where_clause {
-                relationships_in_boolean(w, f);
-            }
-        }
-        B::In { expression, list } => {
-            relationships_in_value(expression, f);
-            for item in list {
-                relationships_in_value(item, f);
-            }
-        }
-        B::Member { expression, list } => {
-            relationships_in_value(expression, f);
-            relationships_in_value(list, f);
-        }
-        B::Like { expression, .. }
-        | B::ILike { expression, .. }
-        | B::Contains { expression, .. }
-        | B::StartsWith { expression, .. }
-        | B::EndsWith { expression, .. }
-        | B::IsNull(expression)
-        | B::IsNotNull(expression) => relationships_in_value(expression, f),
-        B::Exists(_) => {}
-    }
-}
-
-fn relationships_in_value(expr: &mut ValueExpression, f: VisitRelationship) {
-    use ValueExpression as V;
-    match expr {
-        V::ScalarFunction { args, .. } | V::AggregateFunction { args, .. } => {
-            for arg in args {
-                relationships_in_value(arg, f);
-            }
-        }
-        V::Arithmetic { left, right, .. }
-        | V::VectorDistance { left, right, .. }
-        | V::VectorSimilarity { left, right, .. } => {
-            relationships_in_value(left, f);
-            relationships_in_value(right, f);
-        }
-        V::Case { whens, otherwise } => {
-            for (condition, then) in whens {
-                relationships_in_boolean(condition, f);
-                relationships_in_value(then, f);
-            }
-            if let Some(e) = otherwise {
-                relationships_in_value(e, f);
-            }
-        }
-        V::Boolean(b) => relationships_in_boolean(b, f),
-        V::Map(entries) => {
-            for (_, value) in entries {
-                relationships_in_value(value, f);
-            }
-        }
-        V::Field { base, .. } => relationships_in_value(base, f),
-        V::PatternComprehension {
-            pattern,
-            filter,
-            map,
-        } => {
-            for segment in &mut pattern.segments {
-                f(&mut segment.relationship);
-            }
-            if let Some(b) = filter {
-                relationships_in_boolean(b, f);
-            }
-            relationships_in_value(map, f);
-        }
-        V::ListComprehension {
-            list, filter, map, ..
-        } => {
-            relationships_in_value(list, f);
-            if let Some(b) = filter {
-                relationships_in_boolean(b, f);
-            }
-            if let Some(m) = map {
-                relationships_in_value(m, f);
-            }
-        }
-        V::Reduce {
-            initial,
-            list,
-            expression,
-            ..
-        } => {
-            relationships_in_value(initial, f);
-            relationships_in_value(list, f);
-            relationships_in_value(expression, f);
-        }
-        V::ListPredicate {
-            list, predicate, ..
-        } => {
-            relationships_in_value(list, f);
-            relationships_in_value(predicate, f);
-        }
-        V::Variable(_)
-        | V::LocalVariable(_)
-        | V::Property(_)
-        | V::Literal(_)
-        | V::Parameter(_)
-        | V::VectorLiteral(_) => {}
-    }
+fn contains_label(labels: &[&str], label: &str) -> bool {
+    labels.iter().any(|l| l.eq_ignore_case(label))
 }
 
 /// Drop the pairs of a type that no walk of a variable-length or shortest-path segment can use, given the
@@ -328,45 +161,35 @@ fn participating_types(
     if min > max || min > crate::MAX_VARIABLE_LENGTH_HOPS {
         return None;
     }
-    let mut steps = Vec::new();
-    for (i, kind) in rel.types.iter().enumerate() {
-        let (source, target) = endpoints(config, kind)?;
-        let (source, target) = (source.to_lowercase(), target.to_lowercase());
-        if rel.direction != RelationshipDirection::Incoming {
-            steps.push((source.clone(), target.clone(), i));
-        }
-        if rel.direction != RelationshipDirection::Outgoing {
-            steps.push((target, source, i));
-        }
-    }
+    let steps = oriented_steps(config, &rel.types, &rel.direction)?;
     // A longer walk through a type repeats a label on one side of it, so a shorter one exists.
     let labels = u32::try_from(config.iter_node_mappings().len()).ok()?;
     let last = max.min(min.saturating_add(labels.saturating_mul(2).saturating_add(1))) as usize;
-    let lower = |labels: &[&str]| labels.iter().map(|l| l.to_lowercase()).collect::<Vec<_>>();
-    let ends = lower(ends);
     // Labels from which the walk can still finish, by the number of hops taken.
-    let mut finishing = vec![Vec::<String>::new(); last + 1];
+    let mut finishing: Vec<Vec<&str>> = vec![Vec::new(); last + 1];
     for depth in (0..=last).rev() {
         if depth >= min as usize {
-            finishing[depth].clone_from(&ends);
+            finishing[depth].extend_from_slice(ends);
         }
         if depth < last {
-            for (from, to, _) in &steps {
-                if finishing[depth + 1].contains(to) && !finishing[depth].contains(from) {
-                    finishing[depth].push(from.clone());
+            for &(from, to, _) in &steps {
+                if contains_label(&finishing[depth + 1], to)
+                    && !contains_label(&finishing[depth], from)
+                {
+                    finishing[depth].push(from);
                 }
             }
         }
     }
     let mut used = vec![false; rel.types.len()];
-    let mut frontier = lower(starts);
+    let mut frontier: Vec<&str> = starts.to_vec();
     for after in &finishing[1..] {
-        let mut next: Vec<String> = Vec::new();
-        for (from, to, i) in &steps {
-            if frontier.contains(from) && after.contains(to) {
-                used[*i] = true;
-                if !next.contains(to) {
-                    next.push(to.clone());
+        let mut next: Vec<&str> = Vec::new();
+        for &(from, to, i) in &steps {
+            if contains_label(&frontier, from) && contains_label(after, to) {
+                used[i] = true;
+                if !contains_label(&next, to) {
+                    next.push(to);
                 }
             }
         }
@@ -413,30 +236,20 @@ pub(crate) fn can_connect<T: AsRef<str>>(
     if types.is_empty() || min > max || min > crate::MAX_VARIABLE_LENGTH_HOPS {
         return true;
     }
-    let contains = |labels: &[&str], label: &str| labels.iter().any(|l| l.eq_ignore_case(label));
-    let mut steps: Vec<(&str, &str)> = Vec::new();
-    for kind in types {
-        let Some((source, target)) = endpoints(config, kind.as_ref()) else {
-            return true;
-        };
-        if *direction != RelationshipDirection::Incoming {
-            steps.push((source, target));
-        }
-        if *direction != RelationshipDirection::Outgoing {
-            steps.push((target, source));
-        }
-    }
+    let Some(steps) = oriented_steps(config, types, direction) else {
+        return true;
+    };
     // Past the minimum, one more hop per label reaches every label there is to reach.
     let labels = u32::try_from(config.iter_node_mappings().len()).unwrap_or(u32::MAX);
     let last = max.min(min.saturating_add(labels));
     let mut frontier = starts.to_vec();
     for depth in 0..=last {
-        if depth >= min && frontier.iter().any(|label| contains(ends, label)) {
+        if depth >= min && frontier.iter().any(|label| contains_label(ends, label)) {
             return true;
         }
         let mut next: Vec<&str> = Vec::new();
-        for &(from, to) in &steps {
-            if contains(&frontier, from) && !contains(&next, to) {
+        for &(from, to, _) in &steps {
+            if contains_label(&frontier, from) && !contains_label(&next, to) {
                 next.push(to);
             }
         }
@@ -555,26 +368,19 @@ fn fixed_neighbor_label(
     from_left: bool,
     known: &str,
 ) -> Option<String> {
+    let steps = oriented_steps(config, &rel.types, &rel.direction)?;
     let mut neighbor: Option<&str> = None;
-    for kind in &rel.types {
-        let (source, target) = endpoints(config, kind)?;
-        for (forward, left, right) in [(true, source, target), (false, target, source)] {
-            if (forward && rel.direction == RelationshipDirection::Incoming)
-                || (!forward && rel.direction == RelationshipDirection::Outgoing)
-            {
-                continue;
+    for (left, right, _) in steps {
+        let (from, to) = if from_left {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if from.eq_ignore_case(known) {
+            if neighbor.is_some_and(|label| !label.eq_ignore_case(to)) {
+                return None;
             }
-            let (from, to) = if from_left {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            if from.eq_ignore_case(known) {
-                if neighbor.is_some_and(|label| !label.eq_ignore_case(to)) {
-                    return None;
-                }
-                neighbor = Some(to);
-            }
+            neighbor = Some(to);
         }
     }
     neighbor.map(str::to_owned)
@@ -595,23 +401,32 @@ fn nodes_mut(pattern: &mut GraphPattern) -> Vec<&mut NodePattern> {
 /// `postHasCreator` goes from Post to Person. Labels flow along paths and between
 /// patterns through shared variables; `bound` holds labels from earlier clauses. Nodes
 /// next to alternatives whose labels differ are left for [`expand`] to branch on.
-pub fn infer_labels(
+pub(crate) fn infer_labels(
     patterns: &[GraphPattern],
     config: &GraphConfig,
     bound: &HashMap<String, String>,
 ) -> Vec<GraphPattern> {
     let mut patterns = patterns.to_vec();
     // An omitted relationship type ranges over the configured graph, not a fictitious Node table.
-    let mut types: Vec<_> = config
-        .iter_relationship_mappings()
-        .map(|(_, mapping)| config.relationship_plan_type(mapping).to_owned())
-        .collect();
-    types.sort();
-    for pattern in &mut patterns {
-        if let GraphPattern::Path(path) = pattern {
-            for segment in &mut path.segments {
-                if segment.relationship.types.is_empty() {
-                    segment.relationship.types = types.clone();
+    let has_untyped = patterns.iter().any(|p| match p {
+        GraphPattern::Path(path) => path
+            .segments
+            .iter()
+            .any(|s| s.relationship.types.is_empty()),
+        GraphPattern::Node(_) => false,
+    });
+    if has_untyped {
+        let mut types: Vec<_> = config
+            .iter_relationship_mappings()
+            .map(|(_, mapping)| config.relationship_plan_type(mapping).to_owned())
+            .collect();
+        types.sort();
+        for pattern in &mut patterns {
+            if let GraphPattern::Path(path) = pattern {
+                for segment in &mut path.segments {
+                    if segment.relationship.types.is_empty() {
+                        segment.relationship.types = types.clone();
+                    }
                 }
             }
         }
@@ -650,7 +465,9 @@ pub fn infer_labels(
             }
         });
         let first = labels.next()??;
-        labels.all(|l| l.as_ref() == Some(&first)).then_some(first)
+        labels
+            .all(|l| l.as_deref().is_some_and(|l| l.eq_ignore_case(&first)))
+            .then_some(first)
     };
     let mut use_positive_hop_labels = false;
     loop {
@@ -800,7 +617,7 @@ pub fn infer_labels(
 }
 
 /// Branch on alternatives and fixed-hop unlabeled endpoints that mappings can resolve.
-pub fn needs_expansion(
+pub(crate) fn needs_expansion(
     patterns: &[GraphPattern],
     retain_variable: bool,
     config: &GraphConfig,
@@ -809,7 +626,7 @@ pub fn needs_expansion(
     patterns.iter().any(|p| match p {
         GraphPattern::Node(n) => nodes_multi(n),
         GraphPattern::Path(path) => {
-            let unresolved = path.start_node.labels.is_empty()
+            let unlabeled = path.start_node.labels.is_empty()
                 || path.segments.iter().any(|s| s.end_node.labels.is_empty());
             let fixed_endpoints = path.segments.iter().all(|s| {
                 s.relationship.length.is_none()
@@ -823,7 +640,7 @@ pub fn needs_expansion(
                     })
             });
             nodes_multi(&path.start_node)
-                || (unresolved && fixed_endpoints)
+                || (unlabeled && fixed_endpoints)
                 || path.segments.iter().any(|s| {
                     (s.relationship.types.len() > 1
                         && !(retain_variable && s.relationship.length.is_some()))
@@ -844,7 +661,7 @@ struct Rel {
 
 /// The single-type, single-label branches of a clause.
 #[derive(Debug)]
-pub struct Expansion {
+pub(crate) struct Expansion {
     pub branches: Vec<Vec<GraphPattern>>,
     /// False when no combination of types and labels is consistent: the clause matches
     /// nothing, and `branches` only give the columns its variables would have.
@@ -854,7 +671,7 @@ pub struct Expansion {
 /// Rewrite `patterns` into its consistent single-type, single-label branches.
 ///
 /// `bound` holds labels of variables bound by earlier clauses; they are fixed.
-pub fn expand(
+pub(crate) fn expand(
     patterns: &[GraphPattern],
     config: &GraphConfig,
     bound: &HashMap<String, String>,
@@ -1123,16 +940,13 @@ pub(crate) fn trail_label_branches(
             let fits = |labels: &[String], name: &str| {
                 labels.is_empty() || labels.iter().any(|l| l.eq_ignore_case(name))
             };
-            let mut steps = Vec::new();
-            for kind in &rel.types {
-                let Some((a, b)) = endpoints(config, kind) else {
-                    return Ok(None); // Let the unroller report the missing mapping.
-                };
-                steps.push(if rel.direction == RelationshipDirection::Incoming {
-                    (b, a)
-                } else {
-                    (a, b)
-                });
+            let Some(steps) = oriented_steps(config, &rel.types, &rel.direction) else {
+                return Ok(None); // Let the unroller report the missing mapping.
+            };
+            fn canonical<'a>(config: &'a GraphConfig, label: &'a str) -> &'a str {
+                config
+                    .get_node_mapping(label)
+                    .map_or(label, |m| m.label.as_str())
             }
             // Only the reachable label pairs matter here. Several type sequences for the
             // same pair share one branch and one used-edge history during execution.
@@ -1160,8 +974,8 @@ pub(crate) fn trail_label_branches(
                         .flat_map(|&(start, at)| {
                             steps
                                 .iter()
-                                .filter(move |(from, _)| at.eq_ignore_case(from))
-                                .map(move |&(_, to)| (start, to))
+                                .filter(move |&&(from, _, _)| at.eq_ignore_case(from))
+                                .map(move |&(_, to, _)| (start, canonical(config, to)))
                         })
                         .collect();
                 }
@@ -1381,11 +1195,8 @@ pub(crate) fn segment_sequences(
     let accepts = |label: &str, depth: u32| depth >= min && fits(finishes, label);
     for depth in (0..max as usize).rev() {
         for &(from, to, _, _) in &steps {
-            if (accepts(to, depth as u32 + 1)
-                || viable[depth + 1]
-                    .iter()
-                    .any(|label| label.eq_ignore_case(to)))
-                && !viable[depth].contains(&from)
+            if (accepts(to, depth as u32 + 1) || contains_label(&viable[depth + 1], to))
+                && !contains_label(&viable[depth], from)
             {
                 viable[depth].push(from);
             }
@@ -1578,6 +1389,7 @@ fn unsupported(feature: &str) -> GraphError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::ReadingClause;
     use crate::config::RelationshipMapping;
     use crate::parser::parse_cypher_query;
 
@@ -1609,7 +1421,7 @@ mod tests {
         .unwrap();
         let mut seen = Vec::new();
         let mut split = split_pairs(&query, &config, &view).unwrap();
-        relationships_in_query(&mut split, &mut |rel| seen.push(rel.types.clone()));
+        split.for_each_relationship_mut(&mut |rel| seen.push(rel.types.clone()));
         let pairs = ["IN_pair1", "IN_pair2", "IN_pair3"].map(String::from);
         assert_eq!(seen.len(), 4);
         for types in &seen {

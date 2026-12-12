@@ -1,4 +1,8 @@
 //! Ignored allocation ledger for issue #79; CSR_MEMORY_DATA points to Lance datasets.
+use std::sync::Arc;
+
+use lance::dataset::Dataset;
+
 use super::*;
 
 #[tokio::test]

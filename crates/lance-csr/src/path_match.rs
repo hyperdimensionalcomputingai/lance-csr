@@ -344,7 +344,9 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
             .iter()
             .flatten()
             .map(|(_, value)| value.clone())
-            .chain(placeholders(self.relationship_condition.as_ref()))
+            .chain(crate::csr_expand::placeholders(
+                self.relationship_condition.as_ref(),
+            ))
             .collect()
     }
     fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
@@ -365,6 +367,36 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
             .cloned()
             .collect()
     }
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        let input = self.inputs.first()?;
+        let schema = input.schema();
+        let width = schema.fields().len();
+        let mut input_needed: Vec<usize> = output_columns
+            .iter()
+            .copied()
+            .filter(|&i| i < width)
+            .collect();
+        for binding in &self.spec.bindings {
+            if let Some(i) = schema.index_of_column_by_name(None, &binding.id_column) {
+                input_needed.push(i);
+            } else if let Some(i) =
+                schema.index_of_column_by_name(None, &binding.variable.to_lowercase())
+            {
+                input_needed.push(i);
+            }
+        }
+        input_needed.sort_unstable();
+        input_needed.dedup();
+        if input_needed.is_empty() && width > 0 {
+            return None;
+        }
+        let mut needed = Vec::with_capacity(self.inputs.len());
+        needed.push(input_needed);
+        for source in &self.inputs[1..] {
+            needed.push((0..source.schema().fields().len()).collect());
+        }
+        Some(needed)
+    }
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
@@ -380,9 +412,14 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
         )
     }
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
+        if inputs.is_empty() {
+            return datafusion::common::internal_err!("PathMatch expected at least one input");
+        }
         let mut node = self.clone();
         let values = node.filters.iter().map(Vec::len).sum::<usize>();
-        if exprs.len() != values + placeholders(node.relationship_condition.as_ref()).len() {
+        if exprs.len()
+            != values + crate::csr_expand::placeholders(node.relationship_condition.as_ref()).len()
+        {
             return datafusion::common::internal_err!(
                 "PathMatch expected one expression per property and parameter"
             );
@@ -392,37 +429,22 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
             *value = expr;
         }
         if let Some(condition) = node.relationship_condition.take() {
-            // Placeholders are leaves, so post-order meets them in `placeholders`' order.
-            node.relationship_condition = Some(
-                condition
-                    .transform_up(|e| match e {
-                        Expr::Placeholder(_) => {
-                            Ok(Transformed::yes(exprs.next().expect("counted above")))
-                        }
-                        e => Ok(Transformed::no(e)),
-                    })
-                    .data()?,
-            );
+            node.relationship_condition = Some(crate::csr_expand::replace_placeholders(
+                condition, &mut exprs,
+            )?);
         }
+        let old_prefix = self.inputs[0].schema().fields().len();
+        let added_fields = self
+            .schema
+            .iter()
+            .skip(old_prefix)
+            .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+            .collect();
+        let added = DFSchema::new_with_metadata(added_fields, HashMap::new())?;
+        node.schema = Arc::new(inputs[0].schema().join(&added)?);
         node.inputs = inputs;
         Ok(node)
     }
-}
-
-/// The parameters in `condition`, in tree order.
-fn placeholders(condition: Option<&Expr>) -> Vec<Expr> {
-    let mut found = Vec::new();
-    if let Some(condition) = condition {
-        condition
-            .apply(|e| {
-                if matches!(e, Expr::Placeholder(_)) {
-                    found.push(e.clone());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .expect("visiting does not fail");
-    }
-    found
 }
 
 /// `condition` with its columns named as in `fields`; a property they lack is null.
@@ -480,16 +502,28 @@ pub(crate) fn refresh_path_sources(plan: LogicalPlan) -> Result<LogicalPlan> {
 #[derive(Debug)]
 struct Ready {
     inventory: Inventory,
-    nodes_allowed: Vec<BooleanArray>,
-    edges_allowed: Vec<BooleanArray>,
-    /// Each node's key, by inventory position.
-    node_keys: Int64Array,
-    shortest: Option<(Neighbors, Neighbors)>,
-    /// CSR route only: per step and hop, its filter and what that filter has checked.
-    hops: Vec<Vec<(HopFilter, Arc<EdgeFilterState>)>>,
-    /// CSR route only: the inventory has no edges, so relationship values are built here.
-    edge_type: arrow_schema::DataType,
-    edge_fields: arrow_schema::Fields,
+    nodes_allowed: Vec<Option<BooleanArray>>,
+    mode: ReadyMode,
+}
+
+#[derive(Debug)]
+enum ReadyMode {
+    Csr {
+        /// Per step and hop, its filter and what that filter has checked.
+        hops: Vec<Vec<(HopFilter, Arc<EdgeFilterState>)>>,
+        /// The inventory has no edges, so relationship values are built here.
+        edge_type: arrow_schema::DataType,
+        edge_fields: arrow_schema::Fields,
+        /// Each node's key, by inventory position.
+        node_keys: Int64Array,
+    },
+    Inventory {
+        edges_allowed: Vec<Option<BooleanArray>>,
+    },
+    Shortest {
+        forward: Neighbors,
+        reverse: Neighbors,
+    },
 }
 
 /// A step's relationship filter, compiled for one hop's table.
@@ -530,20 +564,29 @@ pub(crate) fn plan_path_match(
     let nodes = DFSchema::try_from(Schema::new(property_fields(
         node.spec.nodes.iter().map(|s| s.schema.fields()),
     )?))?;
-    let edges = DFSchema::try_from(Schema::new(property_fields(
-        node.spec.edges.iter().map(|s| s.schema.fields()),
-    )?))?;
-    let predicates = node
-        .filters
+    let edges = if node.spec.csr.is_none() {
+        Some(DFSchema::try_from(Schema::new(property_fields(
+            node.spec.edges.iter().map(|s| s.schema.fields()),
+        )?))?)
+    } else {
+        None
+    };
+    let predicate_count = if node.spec.csr.is_some() {
+        node.spec.bindings.len()
+    } else {
+        node.filters.len()
+    };
+    let predicates = node.filters[..predicate_count]
         .iter()
         .enumerate()
         .map(|(index, properties)| {
             let (schema, condition) = if index < node.spec.bindings.len() {
                 (&nodes, None)
             } else {
+                let edges = edges.as_ref().expect("non-csr edges schema");
                 let condition = node.relationship_condition.as_ref();
                 (
-                    &edges,
+                    edges,
                     condition
                         .map(|c| on_fields(c, edges.fields()))
                         .transpose()?,
@@ -747,8 +790,8 @@ impl ExecutionPlan for PathMatchExec {
         let out_schema = schema.clone();
         let batch_size = context.session_config().batch_size();
         let stream = futures::stream::try_unfold(
-            (input, None::<Pending>),
-            move |(mut input, mut pending)| {
+            (input, None::<Arc<Ready>>, None::<Pending>),
+            move |(mut input, mut cached_graph, mut pending)| {
                 let (cell, plans, spec, outputs, schema, predicates, hop_filters, context) = (
                     cell.clone(),
                     plans.clone(),
@@ -767,22 +810,30 @@ impl ExecutionPlan for PathMatchExec {
                                 return Ok(None);
                             };
                             let batch = batch?;
-                            let graph = {
-                                let mut ready = cell.lock().await;
-                                if ready.is_none() {
-                                    *ready = Some(Arc::new(
-                                        Ready::build(
-                                            &spec,
-                                            &plans,
-                                            &predicates,
-                                            &hop_filters,
-                                            context.clone(),
-                                            &sources,
-                                        )
-                                        .await?,
-                                    ));
+                            let graph = match &cached_graph {
+                                Some(graph) => graph.clone(),
+                                None => {
+                                    let built = {
+                                        let mut ready = cell.lock().await;
+                                        if ready.is_none() {
+                                            *ready = Some(Arc::new(
+                                                Ready::build(
+                                                    &spec,
+                                                    &plans,
+                                                    &predicates,
+                                                    &hop_filters,
+                                                    context.clone(),
+                                                    &sources,
+                                                    reads_edges,
+                                                )
+                                                .await?,
+                                            ));
+                                        }
+                                        ready.as_ref().expect("built").clone()
+                                    };
+                                    cached_graph = Some(built.clone());
+                                    built
                                 }
-                                ready.as_ref().expect("built").clone()
                             };
                             pending = Some(Pending::new(batch, graph, &spec)?);
                         }
@@ -805,36 +856,59 @@ impl ExecutionPlan for PathMatchExec {
                             .iter()
                             .map(|c| take(c, &indices, None))
                             .collect::<std::result::Result<_, _>>()?;
+                        let mut boundary_indices: Vec<Option<UInt32Array>> =
+                            vec![None; spec.bindings.len()];
+                        let mut step_indices: Vec<Option<UInt32Array>> =
+                            vec![None; spec.steps.len()];
                         for output in &outputs {
-                            let (array, positions) = match output {
+                            match output {
                                 Output::NodeValue { boundary } => {
-                                    let positions = UInt32Array::from_iter_values(
-                                        paths.iter().map(|p| p.nodes[p.boundaries[*boundary]]),
-                                    );
-                                    columns.push(take(&p.graph.inventory.nodes, &positions, None)?);
-                                    continue;
+                                    let positions =
+                                        boundary_indices[*boundary].get_or_insert_with(|| {
+                                            UInt32Array::from_iter_values(
+                                                paths
+                                                    .iter()
+                                                    .map(|p| p.nodes[p.boundaries[*boundary]]),
+                                            )
+                                        });
+                                    columns.push(take(&p.graph.inventory.nodes, positions, None)?);
                                 }
                                 Output::RelationshipValue { step } => {
-                                    let positions = UInt32Array::from_iter_values(
-                                        paths.iter().map(|p| p.edges[p.boundaries[*step]]),
-                                    );
-                                    columns.push(take(&edges, &positions, None)?);
-                                    continue;
+                                    let positions = step_indices[*step].get_or_insert_with(|| {
+                                        UInt32Array::from_iter_values(
+                                            paths.iter().map(|p| p.edges[p.boundaries[*step]]),
+                                        )
+                                    });
+                                    columns.push(take(&edges, positions, None)?);
                                 }
-                                Output::Node { boundary, property } => (
-                                    p.graph.inventory.node_properties.column(*property),
-                                    UInt32Array::from_iter_values(
-                                        paths.iter().map(|p| p.nodes[p.boundaries[*boundary]]),
-                                    ),
-                                ),
-                                Output::Relationship { step, property } => (
-                                    edges.column(0).as_struct().column(*property),
-                                    UInt32Array::from_iter_values(
-                                        paths.iter().map(|p| p.edges[p.boundaries[*step]]),
-                                    ),
-                                ),
-                            };
-                            columns.push(take(array, &positions, None)?);
+                                Output::Node { boundary, property } => {
+                                    let positions =
+                                        boundary_indices[*boundary].get_or_insert_with(|| {
+                                            UInt32Array::from_iter_values(
+                                                paths
+                                                    .iter()
+                                                    .map(|p| p.nodes[p.boundaries[*boundary]]),
+                                            )
+                                        });
+                                    columns.push(take(
+                                        p.graph.inventory.node_properties.column(*property),
+                                        positions,
+                                        None,
+                                    )?);
+                                }
+                                Output::Relationship { step, property } => {
+                                    let positions = step_indices[*step].get_or_insert_with(|| {
+                                        UInt32Array::from_iter_values(
+                                            paths.iter().map(|p| p.edges[p.boundaries[*step]]),
+                                        )
+                                    });
+                                    columns.push(take(
+                                        edges.column(0).as_struct().column(*property),
+                                        positions,
+                                        None,
+                                    )?);
+                                }
+                            }
                         }
                         if spec.variable.is_some() {
                             if spec.reversed {
@@ -846,7 +920,7 @@ impl ExecutionPlan for PathMatchExec {
                             columns.push(paths_array(&paths, &p.graph.inventory.nodes, &edges)?);
                         }
                         let batch = RecordBatch::try_new(schema, columns)?;
-                        return Ok(Some((batch, (input, pending))));
+                        return Ok(Some((batch, (input, cached_graph, pending))));
                     }
                 }
             },
@@ -870,6 +944,7 @@ impl Ready {
         hop_filters: &[Vec<HopFilter>],
         context: Arc<TaskContext>,
         sources: &SourceBatches,
+        reads_edges: bool,
     ) -> Result<Self> {
         // The CSR route reads no relationship table up front: its plans scan only nodes.
         let edges = if spec.csr.is_some() {
@@ -877,14 +952,32 @@ impl Ready {
         } else {
             &spec.edges
         };
-        let inventory = Inventory::build(&spec.nodes, edges, plans, context, sources).await?;
-        let edge_fields = property_fields(spec.edges.iter().map(|s| s.schema.fields()))?;
-        let node_type = inventory.nodes.data_type().clone();
-        let edge_type = entity_type(edge_fields.clone(), "relationship", Some(&node_type));
-        // Hops of one step over the same table share a state: the two halves of an
-        // undirected step then count their checks together and read one mask.
-        let hops = match &spec.csr {
-            Some(csr) => csr
+        let inventory =
+            Inventory::build(&spec.nodes, edges, plans, context, sources, reads_edges).await?;
+        let mask = |p: &Option<Arc<dyn PhysicalExpr>>,
+                    batch: &RecordBatch|
+         -> Result<Option<BooleanArray>> {
+            match p {
+                Some(p) => Ok(Some(
+                    p.evaluate(batch)?
+                        .into_array(batch.num_rows())?
+                        .as_boolean()
+                        .clone(),
+                )),
+                None => Ok(None),
+            }
+        };
+        let nodes_allowed = predicates[..spec.bindings.len()]
+            .iter()
+            .map(|p| mask(p, &inventory.node_properties))
+            .collect::<Result<Vec<_>>>()?;
+        let mode = if let Some(csr) = &spec.csr {
+            let edge_fields = property_fields(spec.edges.iter().map(|s| s.schema.fields()))?;
+            let node_type = inventory.nodes.data_type().clone();
+            let edge_type = entity_type(edge_fields.clone(), "relationship", Some(&node_type));
+            // Hops of one step over the same table share a state: the two halves of an
+            // undirected step then count their checks together and read one mask.
+            let hops = csr
                 .steps
                 .iter()
                 .zip(hop_filters)
@@ -895,104 +988,89 @@ impl Ready {
                         .map(|(hop, f)| (f.clone(), states.entry(hop.kind).or_default().clone()))
                         .collect()
                 })
-                .collect(),
-            None => Vec::new(),
-        };
-        let mask =
-            |p: &Option<Arc<dyn PhysicalExpr>>, batch: &RecordBatch| -> Result<BooleanArray> {
-                match p {
-                    Some(p) => Ok(p
-                        .evaluate(batch)?
-                        .into_array(batch.num_rows())?
-                        .as_boolean()
-                        .clone()),
-                    None => Ok(BooleanArray::from(vec![true; batch.num_rows()])),
-                }
-            };
-        let nodes_allowed = predicates[..spec.bindings.len()]
-            .iter()
-            .map(|p| mask(p, &inventory.node_properties))
-            .collect::<Result<Vec<_>>>()?;
-        let edges_allowed = predicates[spec.bindings.len()..]
-            .iter()
-            .filter(|_| spec.csr.is_none())
-            .map(|p| mask(p, &inventory.edge_properties))
-            .collect::<Result<Vec<_>>>()?;
-        let shortest = if spec.shortest.is_some() {
-            let step = &spec.steps[0];
-            let mut from = Vec::new();
-            let mut to = Vec::new();
-            for (edge, ends) in inventory.endpoints.iter().enumerate() {
-                if let Some((a, b)) = ends {
-                    let vertex = inventory.nodes.len() as i64 + edge as i64;
-                    let (a, b) = (*a as i64, *b as i64);
-                    match step.direction {
-                        RelationshipDirection::Outgoing => {
-                            from.extend([a, vertex]);
-                            to.extend([vertex, b]);
+                .collect();
+            let node_keys = inventory
+                .nodes
+                .column(1)
+                .as_struct()
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .clone();
+            ReadyMode::Csr {
+                hops,
+                edge_type,
+                edge_fields,
+                node_keys,
+            }
+        } else {
+            let edges_allowed = predicates[spec.bindings.len()..]
+                .iter()
+                .map(|p| mask(p, &inventory.edge_properties))
+                .collect::<Result<Vec<_>>>()?;
+            if spec.shortest.is_some() {
+                let step = &spec.steps[0];
+                let edge_mask = edges_allowed.first().and_then(Option::as_ref);
+                let mut from = Vec::new();
+                let mut to = Vec::new();
+                for (edge, ends) in inventory.endpoints.iter().enumerate() {
+                    if let Some((a, b)) = ends {
+                        if !step.types.contains(&inventory.edge_types[edge])
+                            || !allowed(edge_mask, edge as u32)
+                        {
+                            continue;
                         }
-                        RelationshipDirection::Incoming => {
-                            from.extend([b, vertex]);
-                            to.extend([vertex, a]);
-                        }
-                        RelationshipDirection::Undirected => {
-                            from.extend([a, vertex, b, vertex]);
-                            to.extend([vertex, b, vertex, a]);
+                        let vertex = inventory.nodes.len() as i64 + edge as i64;
+                        let (a, b) = (*a as i64, *b as i64);
+                        match step.direction {
+                            RelationshipDirection::Outgoing => {
+                                from.extend([a, vertex]);
+                                to.extend([vertex, b]);
+                            }
+                            RelationshipDirection::Incoming => {
+                                from.extend([b, vertex]);
+                                to.extend([vertex, a]);
+                            }
+                            RelationshipDirection::Undirected => {
+                                from.extend([a, vertex, b, vertex]);
+                                to.extend([vertex, b, vertex, a]);
+                            }
                         }
                     }
+                    if edge % 1024 == 1023 {
+                        cooperative_yield().await;
+                    }
                 }
-                if edge % 1024 == 1023 {
-                    cooperative_yield().await;
-                }
-            }
-            let batch = RecordBatch::try_from_iter([
-                ("src", Arc::new(Int64Array::from(from)) as ArrayRef),
-                ("dst", Arc::new(Int64Array::from(to)) as ArrayRef),
-            ])?;
-            let stream = || {
+                let batch = RecordBatch::try_from_iter([
+                    ("src", Arc::new(Int64Array::from(from)) as ArrayRef),
+                    ("dst", Arc::new(Int64Array::from(to)) as ArrayRef),
+                ])?;
                 let chunks: Vec<_> = (0..batch.num_rows())
                     .step_by(1024)
                     .map(|start| batch.slice(start, (batch.num_rows() - start).min(1024)))
                     .collect();
-                Box::pin(RecordBatchStreamAdapter::new(
+                let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
                     batch.schema(),
                     futures::stream::iter(chunks).then(|batch| async move {
                         cooperative_yield().await;
                         Ok(batch)
                     }),
-                )) as SendableRecordBatchStream
-            };
-            Some((
-                Neighbors::directed(Arc::new(
-                    Adjacency::build(stream(), "src", "dst")
+                ));
+                let (forward, reverse) =
+                    Adjacency::build_pair_with_address_column(stream, "src", "dst", None)
                         .await
-                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?,
-                )),
-                Neighbors::directed(Arc::new(
-                    Adjacency::build(stream(), "dst", "src")
-                        .await
-                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?,
-                )),
-            ))
-        } else {
-            None
+                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+                ReadyMode::Shortest {
+                    forward: Neighbors::directed(Arc::new(forward)),
+                    reverse: Neighbors::directed(Arc::new(reverse)),
+                }
+            } else {
+                ReadyMode::Inventory { edges_allowed }
+            }
         };
-        let node_keys = inventory
-            .nodes
-            .column(1)
-            .as_struct()
-            .column(1)
-            .as_primitive::<arrow::datatypes::Int64Type>()
-            .clone();
         Ok(Self {
             inventory,
             nodes_allowed,
-            edges_allowed,
-            shortest,
-            hops,
-            edge_type,
-            edge_fields,
-            node_keys,
+            mode,
         })
     }
 }
@@ -1046,10 +1124,16 @@ async fn csr_candidates(
         return Ok(candidates.clone());
     }
     let csr = spec.csr.as_ref().expect("csr route");
-    let key = graph.node_keys.value(node as usize);
+    let ReadyMode::Csr {
+        hops, node_keys, ..
+    } = &graph.mode
+    else {
+        unreachable!("csr route");
+    };
+    let key = node_keys.value(node as usize);
     let label = graph.inventory.node_labels[node as usize];
     let mut candidates = Vec::new();
-    for (hop, (filter, state)) in csr.steps[stage].iter().zip(&graph.hops[stage]) {
+    for (hop, (filter, state)) in csr.steps[stage].iter().zip(&hops[stage]) {
         if hop.from != label || matches!(filter, HopFilter::None) {
             continue;
         }
@@ -1180,6 +1264,14 @@ impl Pending {
     /// Relationship values for the edges of `paths`, read from their tables now. Renumbers
     /// each path's edges to their positions in the returned array.
     async fn csr_edges(&mut self, spec: &PathSpec, paths: &mut [PathRows]) -> Result<StructArray> {
+        let ReadyMode::Csr {
+            edge_type,
+            edge_fields,
+            ..
+        } = &self.graph.mode
+        else {
+            unreachable!("csr route");
+        };
         let used: Vec<u32> = paths
             .iter_mut()
             .flat_map(|p| p.edges.iter_mut())
@@ -1224,7 +1316,7 @@ impl Pending {
                 vec![spec.edges[kind].label.as_str(); edges.len()],
                 edge_rows.iter().map(|&r| r as i64).collect(),
             );
-            let properties = properties(&batch, &self.graph.edge_fields)?;
+            let properties = properties(&batch, edge_fields)?;
             let part = self.edges.records.len();
             self.edges.record.extend(
                 ids.iter()
@@ -1234,7 +1326,7 @@ impl Pending {
             self.edges
                 .records
                 .push(Arc::new(crate::path_value::struct_array(
-                    &self.graph.edge_type,
+                    edge_type,
                     vec![
                         Arc::new(StructArray::from(properties)),
                         Arc::new(identity),
@@ -1244,9 +1336,7 @@ impl Pending {
                 )));
         }
         if used.is_empty() {
-            return Ok(arrow::array::new_empty_array(&self.graph.edge_type)
-                .as_struct()
-                .clone());
+            return Ok(arrow::array::new_empty_array(edge_type).as_struct().clone());
         }
         let parts: Vec<&dyn Array> = self.edges.records.iter().map(|a| a.as_ref()).collect();
         let positions: Vec<(usize, usize)> = used.iter().map(|id| self.edges.record[id]).collect();
@@ -1281,14 +1371,19 @@ impl Pending {
                     continue;
                 };
                 let source = bound[0].expect("source bound by planner");
-                if !allowed(&self.graph.nodes_allowed[0], source) {
+                if !allowed(self.graph.nodes_allowed[0].as_ref(), source) {
                     self.row += 1;
                     continue;
                 }
                 if let Some(all) = spec.shortest {
                     let target = bound[1].expect("shortest target bound");
-                    let (forward, reverse) =
-                        self.graph.shortest.as_ref().expect("shortest adjacency");
+                    if !allowed(self.graph.nodes_allowed[1].as_ref(), target) {
+                        self.row += 1;
+                        continue;
+                    }
+                    let ReadyMode::Shortest { forward, reverse } = &self.graph.mode else {
+                        unreachable!("shortest adjacency");
+                    };
                     let step = &spec.steps[0];
                     let max = step.max.saturating_mul(2);
                     let (depths, parents) = crate::shortest_path::search_bidirectional(
@@ -1339,8 +1434,8 @@ impl Pending {
     }
 }
 
-fn allowed(mask: &BooleanArray, row: u32) -> bool {
-    mask.is_valid(row as usize) && mask.value(row as usize)
+fn allowed(mask: Option<&BooleanArray>, row: u32) -> bool {
+    mask.is_none_or(|mask| mask.is_valid(row as usize) && mask.value(row as usize))
 }
 
 struct Frame {
@@ -1419,7 +1514,7 @@ impl Walk {
                     && graph.inventory.node_labels[frame.node as usize] == binding.label
                     && self.bound[frame.stage + 1].is_none_or(|n| n == frame.node)
                     && same.is_none_or(|n| n == frame.node)
-                    && allowed(&graph.nodes_allowed[frame.stage + 1], frame.node)
+                    && allowed(graph.nodes_allowed[frame.stage + 1].as_ref(), frame.node)
                 {
                     let next = Frame {
                         stage: frame.stage + 1,
@@ -1455,6 +1550,9 @@ impl Walk {
                 }
                 (edge, node)
             } else {
+                let ReadyMode::Inventory { edges_allowed } = &graph.mode else {
+                    unreachable!("inventory walk");
+                };
                 let Some(edge) = graph.inventory.neighbors[frame.node as usize].get(frame.next)
                 else {
                     self.pop();
@@ -1471,7 +1569,7 @@ impl Walk {
                         .types
                         .contains(&graph.inventory.edge_types[edge.edge as usize])
                     || self.path.edges.contains(&edge.edge)
-                    || !allowed(&graph.edges_allowed[frame.stage], edge.edge)
+                    || !allowed(edges_allowed[frame.stage].as_ref(), edge.edge)
                 {
                     continue;
                 }
@@ -1497,68 +1595,38 @@ impl Walk {
 /// Depth-first predecessor enumeration keeps only one in-progress shortest path.
 struct ShortestPaths {
     parents: Parents,
-    stack: Vec<(i64, usize)>,
-    all: bool,
-    done: bool,
+    cursor: crate::shortest_path::PredecessorPaths,
     nodes: usize,
 }
 impl ShortestPaths {
     fn new(target: i64, parents: Parents, all: bool, nodes: usize) -> Self {
         Self {
             parents,
-            stack: vec![(target, 0)],
-            all,
-            done: false,
+            cursor: crate::shortest_path::PredecessorPaths::new(target, all),
             nodes,
         }
     }
     async fn next(&mut self) -> Option<PathRows> {
-        if self.done {
-            return None;
-        }
-        let mut work = 0_usize;
-        while let Some((node, next)) = self.stack.last_mut() {
-            work += 1;
-            if work.is_multiple_of(1024) {
-                cooperative_yield().await;
-            }
-            match self.parents.get(node) {
-                None if *next == 0 => {
-                    *next = 1;
-                    let nodes: Vec<_> = self
-                        .stack
-                        .iter()
-                        .rev()
-                        .step_by(2)
-                        .map(|(n, _)| *n as u32)
-                        .collect();
-                    let edges = self
-                        .stack
-                        .iter()
-                        .rev()
-                        .skip(1)
-                        .step_by(2)
-                        .map(|(n, _)| (*n as usize - self.nodes) as u32)
-                        .collect();
-                    let end = nodes.len() - 1;
-                    self.done = !self.all;
-                    return Some(PathRows {
-                        nodes,
-                        edges,
-                        boundaries: vec![0, end],
-                    });
-                }
-                Some(parents) if *next < parents.len() => {
-                    let parent = parents[*next];
-                    *next += 1;
-                    self.stack.push((parent, 0));
-                }
-                _ => {
-                    self.stack.pop();
-                }
-            }
-        }
-        None
+        let stack = self.cursor.next_stack(&self.parents).await?;
+        let nodes: Vec<_> = stack
+            .iter()
+            .rev()
+            .step_by(2)
+            .map(|(n, _)| *n as u32)
+            .collect();
+        let edges = stack
+            .iter()
+            .rev()
+            .skip(1)
+            .step_by(2)
+            .map(|(n, _)| (*n as usize - self.nodes) as u32)
+            .collect();
+        let end = nodes.len() - 1;
+        Some(PathRows {
+            nodes,
+            edges,
+            boundaries: vec![0, end],
+        })
     }
 }
 
@@ -1651,6 +1719,7 @@ mod tests {
             &[],
             ctx.task_ctx(),
             &Default::default(),
+            true,
         )
         .await
         .unwrap();

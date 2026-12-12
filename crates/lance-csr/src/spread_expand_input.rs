@@ -80,7 +80,16 @@ fn spread(
             };
         }
     }
-    let expands = plan.downcast_ref::<CsrExpandExec>().is_some();
+    let expands = plan.downcast_ref::<CsrExpandExec>().is_some()
+        || plan
+            .downcast_ref::<crate::csr_expand::TrailWalkExec>()
+            .is_some()
+        || plan
+            .downcast_ref::<crate::csr_expand::PathExistsExec>()
+            .is_some()
+        || plan
+            .downcast_ref::<crate::shortest_path::ShortestPathExec>()
+            .is_some();
     let partitions = plan.output_partitioning().partition_count();
     spread_children(plan, batch_size, |child| {
         expands || (feeds && child.output_partitioning().partition_count() == partitions)

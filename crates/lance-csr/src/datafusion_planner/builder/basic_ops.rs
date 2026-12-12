@@ -51,16 +51,19 @@ impl DataFusionPlanner {
         use datafusion::logical_expr::{cast, lit, Expr};
 
         let mut plans = Vec::with_capacity(inputs.len());
+        let mut branch_analyses = Vec::with_capacity(inputs.len());
         for input in inputs {
+            let local = crate::datafusion_planner::analysis::analyze(input)?;
             let mut analysis = ctx.analysis.clone();
-            Self::collect_labels(input, &mut analysis.var_to_label);
+            analysis.var_to_label.extend(local.var_to_label.clone());
             let mut branch = ctx.with_analysis(&analysis);
             plans.push(self.build_operator(&mut branch, input)?);
             // Branches consume distinct relationship instances, in analysis order.
             ctx.relationship_instance_idx = branch.relationship_instance_idx;
+            branch_analyses.push(local);
         }
         if self.config.has_multi_pair_relationships() {
-            plans = self.with_tables(inputs, plans)?;
+            plans = self.with_tables(&branch_analyses, plans)?;
         }
         let mut columns: Vec<arrow_schema::FieldRef> = Vec::new();
         for plan in &plans {
@@ -123,7 +126,7 @@ impl DataFusionPlanner {
     /// DISTINCT and grouping by such a variable need it to tell its rows apart.
     fn with_tables(
         &self,
-        inputs: &[LogicalOperator],
+        branch_analyses: &[crate::datafusion_planner::analysis::QueryAnalysis],
         plans: Vec<LogicalPlan>,
     ) -> Result<Vec<LogicalPlan>> {
         use crate::path_value::{edge_table_column, node_table_column};
@@ -133,9 +136,8 @@ impl DataFusionPlanner {
 
         // Per branch: table column name -> (the variable's column prefix, its table).
         let mut branches: Vec<BTreeMap<String, (String, String)>> =
-            Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let analysis = crate::datafusion_planner::analysis::analyze(input)?;
+            Vec::with_capacity(branch_analyses.len());
+        for analysis in branch_analyses {
             let nodes = analysis
                 .var_to_label
                 .iter()
@@ -212,8 +214,9 @@ impl DataFusionPlanner {
     ) -> Result<LogicalPlan> {
         let mut plans = Vec::with_capacity(2);
         for input in [left, right] {
+            let local = crate::datafusion_planner::analysis::analyze(input)?;
             let mut analysis = ctx.analysis.clone();
-            Self::collect_labels(input, &mut analysis.var_to_label);
+            analysis.var_to_label.extend(local.var_to_label);
             let mut branch = ctx.with_analysis(&analysis);
             let plan = self.build_operator(&mut branch, input)?;
             plans.push(self.drop_relationship_types(plan)?);

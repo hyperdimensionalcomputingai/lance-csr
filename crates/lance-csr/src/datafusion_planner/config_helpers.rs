@@ -24,68 +24,35 @@ impl DataFusionPlanner {
             })
     }
 
-    /// Get target node mapping from context
+    /// Resolve a node variable's label and mapping from the query analysis.
     pub(crate) fn get_target_node_mapping(
         &self,
         ctx: &PlanningContext,
-        target_variable: &str,
+        variable: &str,
     ) -> Result<(String, &NodeMapping)> {
-        // Try to get label from analysis first
-        let target_label = if let Some(label) = ctx.analysis.var_to_label.get(target_variable) {
-            label.clone()
-        } else if target_variable.starts_with("_temp_") {
-            // For temporary variables in multi-hop paths (e.g., "_temp_a_1" or "_temp_foo_bar_1"),
-            // infer the label from the source variable by extracting the base name
-            // Format: _temp_{source}_{hop_index}
-            // Note: source can contain underscores, so we reconstruct it from all parts
-            // between the _temp prefix and the final hop index
-            let parts: Vec<&str> = target_variable.split('_').collect();
-            if parts.len() >= 4 {
-                // parts[0] = "", parts[1] = "temp", parts[2..len-1] = source variable parts, parts[len-1] = hop index
-                let source_var = parts[2..parts.len() - 1].join("_");
-                ctx.analysis
-                    .var_to_label
-                    .get(&source_var)
-                    .ok_or_else(|| crate::error::GraphError::ConfigError {
-                        message: format!(
-                            "Cannot infer label for temporary variable '{}' \
-                             from source variable '{}'",
-                            target_variable, source_var
-                        ),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    })?
-                    .clone()
-            } else {
-                return Err(crate::error::GraphError::ConfigError {
-                    message: format!(
-                        "Invalid temporary variable format: '{}'. \
-                         Expected format: _temp_{{source}}_{{index}}",
-                        target_variable
-                    ),
-                    location: snafu::Location::new(file!(), line!(), column!()),
-                });
-            }
-        } else {
-            // Not in analysis and not a temp variable - this is an error
-            return Err(crate::error::GraphError::ConfigError {
+        let label = ctx
+            .analysis
+            .var_to_label
+            .get(variable)
+            .ok_or_else(|| crate::error::GraphError::ConfigError {
                 message: format!(
                     "Cannot determine target node label for variable '{}'. \
                      This variable was not found in the query analysis. \
                      Ensure the query properly defines this node variable.",
-                    target_variable
+                    variable
                 ),
                 location: snafu::Location::new(file!(), line!(), column!()),
-            });
-        };
+            })?
+            .clone();
 
-        let node_map = self.config.get_node_mapping(&target_label).ok_or_else(|| {
+        let node_map = self.config.get_node_mapping(&label).ok_or_else(|| {
             crate::error::GraphError::ConfigError {
-                message: format!("No mapping found for node label: {}", target_label),
+                message: format!("No mapping found for node label: {}", label),
                 location: snafu::Location::new(file!(), line!(), column!()),
             }
         })?;
 
-        Ok((target_label, node_map))
+        Ok((label, node_map))
     }
 
     /// Get catalog reference
@@ -147,35 +114,6 @@ mod tests {
             .expect("expected mapping");
         assert_eq!(label, "Person");
         assert_eq!(node_map.id_field, "id");
-    }
-
-    #[test]
-    fn test_get_target_node_mapping_infers_temp_variable() {
-        let planner = planner_with_basic_config();
-        let mut analysis = QueryAnalysis::default();
-        analysis
-            .var_to_label
-            .insert("a".to_string(), "Person".to_string());
-        let ctx = PlanningContext::new(&analysis);
-
-        let (label, node_map) = planner
-            .get_target_node_mapping(&ctx, "_temp_a_1")
-            .expect("expected mapping");
-        assert_eq!(label, "Person");
-        assert_eq!(node_map.id_field, "id");
-    }
-
-    #[test]
-    fn test_get_target_node_mapping_invalid_temp_variable() {
-        let planner = planner_with_basic_config();
-        let analysis = QueryAnalysis::default();
-        let ctx = PlanningContext::new(&analysis);
-
-        let err = planner
-            .get_target_node_mapping(&ctx, "_temp_invalid")
-            .unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("Invalid temporary variable format"));
     }
 
     #[test]

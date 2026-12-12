@@ -13,155 +13,162 @@ use datafusion::logical_expr::{ScalarUDF, Signature, Volatility};
 use datafusion::physical_plan::ColumnarValue;
 use std::sync::{Arc, LazyLock};
 
-/// Type alias for UDF function closures
-type UdfFunc =
-    Arc<dyn Fn(&[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VectorOp {
+    Distance,
+    Similarity,
+}
 
-/// Vector distance computation function (used by UDF)
-///
-/// This function handles four cases efficiently:
-/// 1. Array vs Array: Pairwise distance computation
-/// 2. Array vs Scalar: Broadcast single query vector against all data vectors (memory efficient)
-/// 3. Scalar vs Array: Broadcast single query vector against all data vectors (memory efficient)
-/// 4. Scalar vs Scalar: Single distance computation
-fn vector_distance_func(
-    args: &[ColumnarValue],
-    metric: &DistanceMetric,
-) -> datafusion::error::Result<ColumnarValue> {
-    if args.len() != 2 {
-        return Err(datafusion::error::DataFusionError::Execution(
-            "vector_distance requires exactly 2 arguments".to_string(),
-        ));
+impl VectorOp {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Distance => "vector_distance",
+            Self::Similarity => "vector_similarity",
+        }
     }
 
-    match (&args[0], &args[1]) {
-        // Case 1: Both are arrays - pairwise or broadcast based on lengths
-        (ColumnarValue::Array(left_arr), ColumnarValue::Array(right_arr)) => {
-            let left_vectors = vector_ops::extract_vectors(left_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-            let right_vectors = vector_ops::extract_vectors(right_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+    fn compute_batch(
+        self,
+        vectors: &[Vec<f32>],
+        query: &[f32],
+        metric: &DistanceMetric,
+    ) -> Vec<f32> {
+        match self {
+            Self::Distance => vector_ops::compute_vector_distances(vectors, query, metric),
+            Self::Similarity => vector_ops::compute_vector_similarities(vectors, query, metric),
+        }
+    }
 
-            let distances: Vec<f32> = if right_vectors.len() == 1 {
-                // Broadcast right against all left vectors
-                vector_ops::compute_vector_distances(&left_vectors, &right_vectors[0], metric)
+    fn compute_pair(self, left: &[f32], right: &[f32], metric: &DistanceMetric) -> f32 {
+        match (self, metric) {
+            (Self::Distance, DistanceMetric::L2) => vector_ops::l2_distance(left, right),
+            (Self::Distance, DistanceMetric::Cosine) => vector_ops::cosine_distance(left, right),
+            (Self::Distance, DistanceMetric::Dot) => vector_ops::dot_product_distance(left, right),
+            (Self::Similarity, DistanceMetric::L2) => {
+                let dist = vector_ops::l2_distance(left, right);
+                if dist == 0.0 {
+                    1.0
+                } else {
+                    1.0 / (1.0 + dist)
+                }
+            }
+            (Self::Similarity, DistanceMetric::Cosine) => {
+                vector_ops::cosine_similarity(left, right)
+            }
+            (Self::Similarity, DistanceMetric::Dot) => {
+                vector_ops::dot_product_similarity(left, right)
+            }
+        }
+    }
+}
+
+/// Evaluate a vector distance or similarity UDF over all 4 array/scalar combinations.
+fn eval_vector_metric(
+    args: &[ColumnarValue],
+    op: VectorOp,
+    metric: &DistanceMetric,
+) -> datafusion::error::Result<ColumnarValue> {
+    use datafusion::error::DataFusionError;
+    if args.len() != 2 {
+        return Err(DataFusionError::Execution(format!(
+            "{} requires exactly 2 arguments",
+            op.label()
+        )));
+    }
+    let exec_err = |e: crate::error::GraphError| DataFusionError::Execution(e.to_string());
+    match (&args[0], &args[1]) {
+        (ColumnarValue::Array(left_arr), ColumnarValue::Array(right_arr)) => {
+            let left_vectors = vector_ops::extract_vectors(left_arr).map_err(exec_err)?;
+            let right_vectors = vector_ops::extract_vectors(right_arr).map_err(exec_err)?;
+            let values: Vec<f32> = if right_vectors.len() == 1 {
+                op.compute_batch(&left_vectors, &right_vectors[0], metric)
             } else if left_vectors.len() == 1 {
-                // Broadcast left against all right vectors
-                vector_ops::compute_vector_distances(&right_vectors, &left_vectors[0], metric)
+                op.compute_batch(&right_vectors, &left_vectors[0], metric)
             } else if left_vectors.len() == right_vectors.len() {
-                // Pairwise distance computation
                 left_vectors
                     .iter()
                     .zip(right_vectors.iter())
-                    .map(|(l, r)| match metric {
-                        DistanceMetric::L2 => vector_ops::l2_distance(l, r),
-                        DistanceMetric::Cosine => vector_ops::cosine_distance(l, r),
-                        DistanceMetric::Dot => vector_ops::dot_product_distance(l, r),
-                    })
+                    .map(|(l, r)| op.compute_pair(l, r, metric))
                     .collect()
             } else {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
+                return Err(DataFusionError::Execution(format!(
                     "Vector count mismatch: left has {} vectors, right has {}",
                     left_vectors.len(),
                     right_vectors.len()
                 )));
             };
-
-            let result = Arc::new(arrow::array::Float32Array::from(distances)) as ArrayRef;
-            Ok(ColumnarValue::Array(result))
+            Ok(ColumnarValue::Array(
+                Arc::new(arrow::array::Float32Array::from(values)) as ArrayRef,
+            ))
         }
-
-        // Case 2: Left is array, right is scalar - broadcast scalar against all left vectors
-        // This is the common case for similarity search: comparing many vectors to one query
-        (ColumnarValue::Array(left_arr), ColumnarValue::Scalar(right_scalar)) => {
-            let left_vectors = vector_ops::extract_vectors(left_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            // Extract single query vector from scalar WITHOUT allocating a full array
-            let query_vector = vector_ops::extract_single_vector_from_scalar(right_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let distances =
-                vector_ops::compute_vector_distances(&left_vectors, &query_vector, metric);
-            let result = Arc::new(arrow::array::Float32Array::from(distances)) as ArrayRef;
-            Ok(ColumnarValue::Array(result))
+        (ColumnarValue::Array(arr), ColumnarValue::Scalar(scalar))
+        | (ColumnarValue::Scalar(scalar), ColumnarValue::Array(arr)) => {
+            let vectors = vector_ops::extract_vectors(arr).map_err(exec_err)?;
+            let query = vector_ops::extract_single_vector_from_scalar(scalar).map_err(exec_err)?;
+            let values = op.compute_batch(&vectors, &query, metric);
+            Ok(ColumnarValue::Array(
+                Arc::new(arrow::array::Float32Array::from(values)) as ArrayRef,
+            ))
         }
-
-        // Case 3: Left is scalar, right is array - broadcast scalar against all right vectors
-        (ColumnarValue::Scalar(left_scalar), ColumnarValue::Array(right_arr)) => {
-            let right_vectors = vector_ops::extract_vectors(right_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            // Extract single query vector from scalar WITHOUT allocating a full array
-            let query_vector = vector_ops::extract_single_vector_from_scalar(left_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let distances =
-                vector_ops::compute_vector_distances(&right_vectors, &query_vector, metric);
-            let result = Arc::new(arrow::array::Float32Array::from(distances)) as ArrayRef;
-            Ok(ColumnarValue::Array(result))
-        }
-
-        // Case 4: Both are scalars - single distance computation
         (ColumnarValue::Scalar(left_scalar), ColumnarValue::Scalar(right_scalar)) => {
-            let left_vec = vector_ops::extract_single_vector_from_scalar(left_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-            let right_vec = vector_ops::extract_single_vector_from_scalar(right_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let distance = match metric {
-                DistanceMetric::L2 => vector_ops::l2_distance(&left_vec, &right_vec),
-                DistanceMetric::Cosine => vector_ops::cosine_distance(&left_vec, &right_vec),
-                DistanceMetric::Dot => vector_ops::dot_product_distance(&left_vec, &right_vec),
-            };
-
-            // Return as scalar since both inputs were scalars
+            let left =
+                vector_ops::extract_single_vector_from_scalar(left_scalar).map_err(exec_err)?;
+            let right =
+                vector_ops::extract_single_vector_from_scalar(right_scalar).map_err(exec_err)?;
+            let value = op.compute_pair(&left, &right, metric);
             Ok(ColumnarValue::Scalar(
-                datafusion::scalar::ScalarValue::Float32(Some(distance)),
+                datafusion::scalar::ScalarValue::Float32(Some(value)),
             ))
         }
     }
 }
 
-/// Cached vector distance UDFs (one per metric type)
-/// These are initialized once and reused across all queries for better performance
-static VECTOR_DISTANCE_L2_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
-    let func = move |args: &[ColumnarValue]| -> datafusion::error::Result<ColumnarValue> {
-        vector_distance_func(args, &DistanceMetric::L2)
-    };
-
-    Arc::new(ScalarUDF::new_from_impl(VectorDistanceUDF {
-        name: "vector_distance_l2".to_string(),
-        func: Arc::new(func),
-        metric: DistanceMetric::L2,
+fn make_vector_udf(name: &'static str, op: VectorOp, metric: DistanceMetric) -> Arc<ScalarUDF> {
+    Arc::new(ScalarUDF::new_from_impl(VectorMetricUDF {
+        name,
+        op,
+        metric,
         signature: Signature::any(2, Volatility::Immutable),
     }))
-});
+}
 
+static VECTOR_DISTANCE_L2_UDF: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| make_vector_udf("vector_distance_l2", VectorOp::Distance, DistanceMetric::L2));
 static VECTOR_DISTANCE_COSINE_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
-    let func = move |args: &[ColumnarValue]| -> datafusion::error::Result<ColumnarValue> {
-        vector_distance_func(args, &DistanceMetric::Cosine)
-    };
-
-    Arc::new(ScalarUDF::new_from_impl(VectorDistanceUDF {
-        name: "vector_distance_cosine".to_string(),
-        func: Arc::new(func),
-        metric: DistanceMetric::Cosine,
-        signature: Signature::any(2, Volatility::Immutable),
-    }))
+    make_vector_udf(
+        "vector_distance_cosine",
+        VectorOp::Distance,
+        DistanceMetric::Cosine,
+    )
+});
+static VECTOR_DISTANCE_DOT_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    make_vector_udf(
+        "vector_distance_dot",
+        VectorOp::Distance,
+        DistanceMetric::Dot,
+    )
 });
 
-static VECTOR_DISTANCE_DOT_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
-    let func = move |args: &[ColumnarValue]| -> datafusion::error::Result<ColumnarValue> {
-        vector_distance_func(args, &DistanceMetric::Dot)
-    };
-
-    Arc::new(ScalarUDF::new_from_impl(VectorDistanceUDF {
-        name: "vector_distance_dot".to_string(),
-        func: Arc::new(func),
-        metric: DistanceMetric::Dot,
-        signature: Signature::any(2, Volatility::Immutable),
-    }))
+static VECTOR_SIMILARITY_L2_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    make_vector_udf(
+        "vector_similarity_l2",
+        VectorOp::Similarity,
+        DistanceMetric::L2,
+    )
+});
+static VECTOR_SIMILARITY_COSINE_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    make_vector_udf(
+        "vector_similarity_cosine",
+        VectorOp::Similarity,
+        DistanceMetric::Cosine,
+    )
+});
+static VECTOR_SIMILARITY_DOT_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    make_vector_udf(
+        "vector_similarity_dot",
+        VectorOp::Similarity,
+        DistanceMetric::Dot,
+    )
 });
 
 /// Get a cached vector distance UDF for the given distance metric
@@ -173,162 +180,6 @@ pub(crate) fn create_vector_distance_udf(metric: &DistanceMetric) -> Arc<ScalarU
     }
 }
 
-/// Vector similarity computation function (used by UDF)
-///
-/// This function handles four cases efficiently:
-/// 1. Array vs Array: Pairwise similarity computation
-/// 2. Array vs Scalar: Broadcast single query vector against all data vectors (memory efficient)
-/// 3. Scalar vs Array: Broadcast single query vector against all data vectors (memory efficient)
-/// 4. Scalar vs Scalar: Single similarity computation
-fn vector_similarity_func(
-    args: &[ColumnarValue],
-    metric: &DistanceMetric,
-) -> datafusion::error::Result<ColumnarValue> {
-    if args.len() != 2 {
-        return Err(datafusion::error::DataFusionError::Execution(
-            "vector_similarity requires exactly 2 arguments".to_string(),
-        ));
-    }
-
-    // Helper function to compute single similarity value
-    let compute_single_similarity = |l: &[f32], r: &[f32]| match metric {
-        DistanceMetric::L2 => {
-            let dist = vector_ops::l2_distance(l, r);
-            if dist == 0.0 {
-                1.0
-            } else {
-                1.0 / (1.0 + dist)
-            }
-        }
-        DistanceMetric::Cosine => vector_ops::cosine_similarity(l, r),
-        DistanceMetric::Dot => vector_ops::dot_product_similarity(l, r),
-    };
-
-    match (&args[0], &args[1]) {
-        // Case 1: Both are arrays - pairwise or broadcast based on lengths
-        (ColumnarValue::Array(left_arr), ColumnarValue::Array(right_arr)) => {
-            let left_vectors = vector_ops::extract_vectors(left_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-            let right_vectors = vector_ops::extract_vectors(right_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let similarities: Vec<f32> = if right_vectors.len() == 1 {
-                // Broadcast right against all left vectors
-                vector_ops::compute_vector_similarities(&left_vectors, &right_vectors[0], metric)
-            } else if left_vectors.len() == 1 {
-                // Broadcast left against all right vectors
-                vector_ops::compute_vector_similarities(&right_vectors, &left_vectors[0], metric)
-            } else if left_vectors.len() == right_vectors.len() {
-                // Pairwise similarity computation
-                left_vectors
-                    .iter()
-                    .zip(right_vectors.iter())
-                    .map(|(l, r)| compute_single_similarity(l, r))
-                    .collect()
-            } else {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "Vector count mismatch: left has {} vectors, right has {}",
-                    left_vectors.len(),
-                    right_vectors.len()
-                )));
-            };
-
-            let result = Arc::new(arrow::array::Float32Array::from(similarities)) as ArrayRef;
-            Ok(ColumnarValue::Array(result))
-        }
-
-        // Case 2: Left is array, right is scalar - broadcast scalar against all left vectors
-        // This is the common case for similarity search: comparing many vectors to one query
-        (ColumnarValue::Array(left_arr), ColumnarValue::Scalar(right_scalar)) => {
-            let left_vectors = vector_ops::extract_vectors(left_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            // Extract single query vector from scalar WITHOUT allocating a full array
-            let query_vector = vector_ops::extract_single_vector_from_scalar(right_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let similarities =
-                vector_ops::compute_vector_similarities(&left_vectors, &query_vector, metric);
-            let result = Arc::new(arrow::array::Float32Array::from(similarities)) as ArrayRef;
-            Ok(ColumnarValue::Array(result))
-        }
-
-        // Case 3: Left is scalar, right is array - broadcast scalar against all right vectors
-        (ColumnarValue::Scalar(left_scalar), ColumnarValue::Array(right_arr)) => {
-            let right_vectors = vector_ops::extract_vectors(right_arr)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            // Extract single query vector from scalar WITHOUT allocating a full array
-            let query_vector = vector_ops::extract_single_vector_from_scalar(left_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let similarities =
-                vector_ops::compute_vector_similarities(&right_vectors, &query_vector, metric);
-            let result = Arc::new(arrow::array::Float32Array::from(similarities)) as ArrayRef;
-            Ok(ColumnarValue::Array(result))
-        }
-
-        // Case 4: Both are scalars - single similarity computation
-        (ColumnarValue::Scalar(left_scalar), ColumnarValue::Scalar(right_scalar)) => {
-            let left_vec = vector_ops::extract_single_vector_from_scalar(left_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-            let right_vec = vector_ops::extract_single_vector_from_scalar(right_scalar)
-                .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-
-            let similarity = compute_single_similarity(&left_vec, &right_vec);
-
-            // Return as scalar since both inputs were scalars
-            Ok(ColumnarValue::Scalar(
-                datafusion::scalar::ScalarValue::Float32(Some(similarity)),
-            ))
-        }
-    }
-}
-
-// UDFs are cached using `LazyLock` static variables to avoid recreating them for each query.
-// Each distance metric (L2, Cosine, Dot) has its own cached UDF instance for both
-// `vector_distance` and `vector_similarity` functions. This provides significant performance
-// improvements when executing multiple queries, as UDF initialization only happens once.
-
-static VECTOR_SIMILARITY_L2_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
-    let func = move |args: &[ColumnarValue]| -> datafusion::error::Result<ColumnarValue> {
-        vector_similarity_func(args, &DistanceMetric::L2)
-    };
-
-    Arc::new(ScalarUDF::new_from_impl(VectorSimilarityUDF {
-        name: "vector_similarity_l2".to_string(),
-        func: Arc::new(func),
-        metric: DistanceMetric::L2,
-        signature: Signature::any(2, Volatility::Immutable),
-    }))
-});
-
-static VECTOR_SIMILARITY_COSINE_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
-    let func = move |args: &[ColumnarValue]| -> datafusion::error::Result<ColumnarValue> {
-        vector_similarity_func(args, &DistanceMetric::Cosine)
-    };
-
-    Arc::new(ScalarUDF::new_from_impl(VectorSimilarityUDF {
-        name: "vector_similarity_cosine".to_string(),
-        func: Arc::new(func),
-        metric: DistanceMetric::Cosine,
-        signature: Signature::any(2, Volatility::Immutable),
-    }))
-});
-
-static VECTOR_SIMILARITY_DOT_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
-    let func = move |args: &[ColumnarValue]| -> datafusion::error::Result<ColumnarValue> {
-        vector_similarity_func(args, &DistanceMetric::Dot)
-    };
-
-    Arc::new(ScalarUDF::new_from_impl(VectorSimilarityUDF {
-        name: "vector_similarity_dot".to_string(),
-        func: Arc::new(func),
-        metric: DistanceMetric::Dot,
-        signature: Signature::any(2, Volatility::Immutable),
-    }))
-});
-
 /// Get a cached vector similarity UDF for the given distance metric
 pub(crate) fn create_vector_similarity_udf(metric: &DistanceMetric) -> Arc<ScalarUDF> {
     match metric {
@@ -338,26 +189,17 @@ pub(crate) fn create_vector_similarity_udf(metric: &DistanceMetric) -> Arc<Scala
     }
 }
 
-/// UDF implementation for vector distance
-struct VectorDistanceUDF {
-    name: String,
-    func: UdfFunc,
+#[derive(Debug)]
+struct VectorMetricUDF {
+    name: &'static str,
+    op: VectorOp,
     metric: DistanceMetric,
     signature: Signature,
 }
 
-impl std::fmt::Debug for VectorDistanceUDF {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VectorDistanceUDF")
-            .field("name", &self.name)
-            .field("metric", &self.metric)
-            .finish()
-    }
-}
-
-impl datafusion::logical_expr::ScalarUDFImpl for VectorDistanceUDF {
+impl datafusion::logical_expr::ScalarUDFImpl for VectorMetricUDF {
     fn name(&self) -> &str {
-        &self.name
+        self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -372,76 +214,38 @@ impl datafusion::logical_expr::ScalarUDFImpl for VectorDistanceUDF {
         &self,
         args: datafusion::logical_expr::ScalarFunctionArgs,
     ) -> datafusion::error::Result<ColumnarValue> {
-        (self.func)(&args.args)
+        eval_vector_metric(&args.args, self.op, &self.metric)
     }
 }
 
-impl PartialEq for VectorDistanceUDF {
+impl PartialEq for VectorMetricUDF {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.metric == other.metric
-        // Note: signature is structural so we don't compare it
+        self.name == other.name && self.op == other.op && self.metric == other.metric
     }
 }
 
-impl Eq for VectorDistanceUDF {}
+impl Eq for VectorMetricUDF {}
 
-impl std::hash::Hash for VectorDistanceUDF {
+impl std::hash::Hash for VectorMetricUDF {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.name.hash(state);
     }
 }
 
-/// UDF implementation for vector similarity
-struct VectorSimilarityUDF {
-    name: String,
-    func: UdfFunc,
-    metric: DistanceMetric,
-    signature: Signature,
+#[cfg(test)]
+fn vector_distance_func(
+    args: &[ColumnarValue],
+    metric: &DistanceMetric,
+) -> datafusion::error::Result<ColumnarValue> {
+    eval_vector_metric(args, VectorOp::Distance, metric)
 }
 
-impl std::fmt::Debug for VectorSimilarityUDF {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VectorSimilarityUDF")
-            .field("name", &self.name)
-            .field("metric", &self.metric)
-            .finish()
-    }
-}
-
-impl datafusion::logical_expr::ScalarUDFImpl for VectorSimilarityUDF {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
-        Ok(DataType::Float32)
-    }
-
-    fn invoke_with_args(
-        &self,
-        args: datafusion::logical_expr::ScalarFunctionArgs,
-    ) -> datafusion::error::Result<ColumnarValue> {
-        (self.func)(&args.args)
-    }
-}
-
-impl PartialEq for VectorSimilarityUDF {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.metric == other.metric
-        // Note: signature is structural so we don't compare it
-    }
-}
-
-impl Eq for VectorSimilarityUDF {}
-
-impl std::hash::Hash for VectorSimilarityUDF {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
-    }
+#[cfg(test)]
+fn vector_similarity_func(
+    args: &[ColumnarValue],
+    metric: &DistanceMetric,
+) -> datafusion::error::Result<ColumnarValue> {
+    eval_vector_metric(args, VectorOp::Similarity, metric)
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ the data structure those pieces read.
 | Page | What it covers |
 | --- | --- |
 | [Custom operators](operators.md) | `CsrExpand`, `NodeLookup`, `PathExists`, `ShortestPath`, `PathMatch` and `KeyStatistics`, with their plans |
-| [Optimizer rules and rewrites](optimizer.md) | The three logical optimizer rules, graph rewrites before DataFusion sees the plan, and join statistics |
+| [Optimizer rules and rewrites](optimizer.md) | The two logical optimizer rules, graph rewrites before DataFusion sees the plan, and join statistics |
 | [Indexes and updates](indexes.md) | How the CSR adjacency and node indexes are laid out, and how `checkout_latest()` diffs Lance versions |
 | [Execution plumbing](execution-plumbing.md) | Partitioning, the plan template cache, deadlines and Cypher functions |
 
@@ -32,7 +32,7 @@ From [lance-graph](https://github.com/lance-format/lance-graph)
 
 Added in lance-csr
 :   Everything this section describes as a DataFusion extension: the extension nodes and their operators, the
-    extension planner, the three optimizer rules, the deadline rule and the join statistics. Also the graph rewrites
+    extension planner, the two optimizer rules, the deadline rule and the join statistics. Also the graph rewrites
     (re-rooting, alternation and multi-label branching), the `OptionalMatch`, `ShortestPath`, `PathMatch` and `PathExists`
     operators, the CSR adjacency and node indexes with incremental updates, engine snapshots, the plan template cache
     and the Cypher-specific functions.
@@ -65,7 +65,7 @@ flowchart TD
     S --> R["Graph rewrites<br/><code>pattern_order.rs</code><br/><code>pattern_alternatives.rs</code>"]
     R --> G["Graph logical plan<br/><code>logical_plan.rs</code><br/>ScanByLabel, Expand, VariableLengthExpand,<br/>ShortestPath, PathMatch, PathExists,<br/>ListComprehension, OptionalMatch"]
     G --> D["DataFusion logical plan<br/><code>datafusion_planner/</code><br/>scans + joins + extension nodes"]
-    D --> O["DataFusion optimizer<br/>+ PushCsrTargetFilters<br/>+ CountCsrDegrees<br/>+ PruneCsrTargetColumns"]
+    D --> O["DataFusion optimizer<br/>+ PushCsrTargetFilters<br/>+ PruneCsrTargetColumns"]
     O --> X["Physical planning<br/>CsrQueryPlanner → CsrExtensionPlanner"]
     X --> E["Execution<br/>CsrExpandExec, NodeLookupExec, PathExistsExec,<br/>ShortestPathExec, PathMatchExec,<br/>KeyStatisticsExec"]
     E --> B["Arrow record batches"]
@@ -80,11 +80,11 @@ DataFusion logical plan and the physical plan, and every custom operator shows u
 
 | DataFusion trait | lance-csr implementation | Role |
 | --- | --- | --- |
-| `UserDefinedLogicalNodeCore` | `CsrExpandNode`, `NodeLookupNode`, `PathExistsNode`, `ShortestPathNode`, `PathMatchNode`, `HopDegreesNode` | Graph operators as logical plan nodes |
-| `ExecutionPlan` | `CsrExpandExec`, `NodeLookupExec`, `PathExistsExec`, `ShortestPathExec`, `PathMatchExec`, `KeyStatisticsExec`, `SliceBatchesExec` | Their physical operators, and the slicer that spreads a one-batch input |
+| `UserDefinedLogicalNodeCore` | `CsrExpandNode`, `NodeLookupNode`, `PathExistsNode`, `ShortestPathNode`, `PathMatchNode`, `TrailWalkNode` | Graph operators as logical plan nodes |
+| `ExecutionPlan` | `CsrExpandExec`, `NodeLookupExec`, `PathExistsExec`, `ShortestPathExec`, `PathMatchExec`, `TrailWalkExec`, `KeyStatisticsExec`, `SliceBatchesExec` | Their physical operators, and the slicer that spreads a one-batch input |
 | `ExtensionPlanner` | `CsrExtensionPlanner` | Lowers each graph node to its `ExecutionPlan` |
 | `QueryPlanner` | `CsrQueryPlanner` | Installs the extension planner on the session |
-| `OptimizerRule` | `PushCsrTargetFilters`, `CountCsrDegrees`, `PruneCsrTargetColumns` | Filter pushdown into extension nodes, per-node counts on the CSR, and column pruning |
+| `OptimizerRule` | `PushCsrTargetFilters`, `PruneCsrTargetColumns` | Filter pushdown into extension nodes and column pruning |
 | `PhysicalOptimizerRule` | `DeadlineJoins` (`query_deadline_joins`), `CrossJoinBuildRows` (`cross_join_build_rows`), `SpreadExpandInput` (`spread_expand_input`) | Cooperative deadlines in nested-loop and cross joins; cross joins build on the input with fewer rows; an expansion's one-batch input is [spread over partitions](execution-plumbing.md#spreading-an-expansions-input) |
 | `TableFunctionImpl` | `GraphTableFunction` (`graph_table`) | A Cypher pattern inside SQL: its plan, returned as a view that DataFusion inlines into the SQL plan |
 | `TableProvider` | `KeyStatisticsProvider` | Reports distinct counts of join keys so DataFusion sizes graph joins correctly |
@@ -92,10 +92,7 @@ DataFusion logical plan and the physical plan, and every custom operator shows u
 | `HigherOrderUDFImpl` | `CypherFold` (`list_folds.rs`) | Ordered `reduce()` folds and three-valued list predicates, on DataFusion lambdas |
 
 Apart from the vector functions, every implementation in this table was added in lance-csr;
-[lance-graph](https://github.com/lance-format/lance-graph) used no DataFusion extension points. `CypherEngine` builds
-one DataFusion session per snapshot (in `engine.rs`). It installs `CsrQueryPlanner` and adds `PushCsrTargetFilters`,
-then `CountCsrDegrees`, then `PruneCsrTargetColumns`: counting in place needs the hop's filter pushed down first,
-and pruning can then drop columns that are only used by that filter. `SqlEngine` runs on a
+[lance-graph](https://github.com/lance-format/lance-graph) used no DataFusion extension points. `CypherEngine` builds one DataFusion session per snapshot (via `build_session_context` in `engine.rs`). It installs `CsrQueryPlanner` and adds `PushCsrTargetFilters`, then `PruneCsrTargetColumns`: pushing a filter into a hop first lets pruning drop columns that only that filter reads. `SqlEngine` runs on a
 `CypherEngine`'s snapshot and plans in a copy of its session with `graph_table` registered, so SQL and Cypher share
 the planner, rules and statistics. Its plan cache holds whole SQL plans whose `GRAPH_TABLE` patterns were planned
 as Cypher templates, so binding the SQL plan binds both.
@@ -110,13 +107,17 @@ All paths are under
 
 | File | What it holds | Origin |
 | --- | --- | --- |
-| `csr_expand.rs` | `Adjacency`, `NodeRows`, `EdgeRows`, `CsrExpandNode` and `CsrExpandExec`, `CsrExtensionPlanner`, `CsrQueryPlanner`, the three optimizer rules and `HopDegreesNode`, fragment diffing for `checkout_latest()` | lance-csr |
+| `csr_expand/mod.rs` | `CsrExtensionPlanner`, `CsrQueryPlanner`, `PushCsrTargetFilters`, `AdaptiveOnce`, shared helpers and re-exports | lance-csr |
+| `csr_expand/adjacency.rs` | `Adjacency`, `AdjacencyCatalog`, `Neighbors`, fragment diffing for `checkout_latest()` | lance-csr |
+| `csr_expand/storage.rs` | `NodeRows`, `EdgeRows`, `TargetLookup`, `EdgeLookup`, adaptive scan/filter caches and `CompiledFilter` | lance-csr |
+| `csr_expand/expand_exec.rs` | `CsrExpandNode` and `CsrExpandExec` | lance-csr |
 | `csr_expand/node_lookup.rs` | `NodeLookupNode` and `NodeLookupExec` | lance-csr |
 | `csr_expand/path_exists.rs` | `PathExistsNode` and `PathExistsExec` | lance-csr |
+| `csr_expand/prune_columns.rs` | `PruneCsrTargetColumns` | lance-csr |
+| `csr_expand/trail_walk.rs` | Shared CSR trail cursor (`TrailWalk`, `TrailWalkNode`, `TrailWalkExec`) | lance-csr |
 | `csr_store.rs` | CSR files stored with `persist_csr` | lance-csr |
 | `exec_metrics.rs` | The wrapper that records each operator's metrics for `explain(..., analyze=True)` | lance-csr |
 | `csr_index.rs` | The compact CSR neighbour store | [lance-graph](https://github.com/lance-format/lance-graph); edge rows and their block packing (`PackedU64`) added in lance-csr, unused traversal helpers removed |
-| `csr_expand/trail_walk.rs`, `csr_traversal.rs` | Shared CSR trail cursor and its single-segment traversal adapter | lance-csr |
 | `shortest_path.rs` | `ShortestPathNode` and `ShortestPathExec`, bidirectional and batched forward breadth-first search | lance-csr |
 | `path_match.rs`, `path_inventory.rs`, `path_value.rs` | Named paths (the CSR walk and the edge inventory), Arrow path values | lance-csr |
 | `cross_join_order.rs` | `CrossJoinBuildRows` | lance-csr |

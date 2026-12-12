@@ -6,9 +6,8 @@ the hops that stay relational.
 
 ## Logical optimizer rules
 
-DataFusion's own optimizer treats extension nodes as opaque, so three `OptimizerRule`s fill the gaps. They run
-in the order below. The third, `CountCsrDegrees`, belongs to the [two-hop count](#two-hop-counts-from-degrees)
-rewrite and is described there.
+DataFusion's own optimizer treats extension nodes as opaque, so two `OptimizerRule`s fill the gaps. They run
+in the order below.
 
 ### `PushCsrTargetFilters`
 
@@ -64,15 +63,14 @@ the branches of a `UNION` do, or a variable bound again after `WITH` to a node o
 keeps a pattern's relationships distinct sits above every multi-hop pattern and removes almost none, so a lookup after
 it would read nearly the same rows the hop did.
 
-Pruning stops at an operator that doesn't report which input columns it reads (through
-`necessary_children_exprs`): everything below it keeps all its columns. `ShortestPath` and `PathMatch` don't
-report them yet, so a hop under a shortest path still fetches every property of its target, even when the
-query returns only the path's length.
+Pruning stops at any operator that doesn't report which input columns it reads (through `necessary_children_exprs`):
+everything below it keeps all its columns. Every lance-csr extension node (`CsrExpand`, `NodeLookup`, `PathExists`,
+`TrailWalk`, `ShortestPath` and `PathMatch`) implements `necessary_children_exprs`, so pruning reaches through path
+operators to drop unread properties from hops below them (while keeping `PathMatch`'s inventory table scans intact).
 
 ### Why the order matters
 
-`PushCsrTargetFilters` runs first, and `CountCsrDegrees` after it, since counting in place needs the hop's filter
-already inside the node. After a filter moves into the node, any columns used only by that filter are no longer
+`PushCsrTargetFilters` runs before `PruneCsrTargetColumns`. After a filter moves into the node, any columns used only by that filter are no longer
 referenced above it, so `PruneCsrTargetColumns` can drop them from the output. The logical plan (before the rules) and
 the physical plan (after them) of one hop show both:
 
@@ -261,12 +259,7 @@ has its id fixed by an inline property or a `WHERE` equality with a literal or p
 reads only its own paths, while counting degrees reads every edge of both hops. Other conditions don't stop the
 rewrite yet, however selective, because the planner has no distinct counts for columns other than ids.
 
-A relationship variable that no condition references is left unbound, so the CSR skips fetching its edge rows. Each side's
-grouping is a `HopDegreesNode` over the aggregate. After `PushCsrTargetFilters` has moved the side's far-end filter
-into its `CsrExpand`, the `CountCsrDegrees` rule replaces it: a CSR hop with at most that filter counts each node's
-neighbours in place ([`degrees=`](operators.md#what-one-expansion-can-do)), one row per node, and any other hop keeps
-the aggregate. The rule runs in the optimizer, not while planning, because the far-end filter may hold query
-parameters, and those are bound into the cached plan template after it is planned. On a graph of 100,000 people and 2.4
+A relationship variable that no condition references is left unbound, so the CSR skips fetching its edge rows. When a side is a CSR hop with at most a far-end target filter, `CsrExpandNode::degrees_plan` lowers it directly into a degree-counting `CsrExpand` ([`degrees=`](operators.md#what-one-expansion-can-do)), emitting one row per node with its filtered neighbour and self-loop counts; any `$parameter` placeholders inside the target filter are exposed through `CsrExpandNode::expressions()` so cached plan templates bind them before optimization. Any other hop keeps the hash aggregate. On a graph of 100,000 people and 2.4
 million `FOLLOWS` edges:
 
 ```text
@@ -342,7 +335,7 @@ CsrExpandExec: key=b__id, edges=144, take=a[a__id*]
 
 `MATCH (x)-[:R]->(m)-[:S]->(c) RETURN c.name, count(x)` doesn't need `x`'s rows, only how many there are for each
 `m`. When every aggregate is a plain count of rows and nothing else reads `x` or the relationship, the planner
-counts each `m`'s `x` neighbours once, through the same `HopDegreesNode`, plans the rest of the pattern from `m`,
+counts each `m`'s `x` neighbours once, through the same in-place degree count, plans the rest of the pattern from `m`,
 joins the counts on `m`'s id, and sums them in place of the count. Conditions on `x` alone filter the counted
 neighbours. It applies only with the CSR, when the hop's mean fan-out at `m` is at least two, so that the counts
 are fewer than the edges, and when `x`'s id isn't fixed, as for the two-hop count.

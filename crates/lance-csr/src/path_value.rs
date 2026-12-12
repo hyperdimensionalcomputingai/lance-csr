@@ -232,44 +232,15 @@ pub(crate) fn paths_array(
     )))
 }
 
-/// Null tests need only the compact path's validity, not its entity inventory.
-fn mask_path_null_checks(predicate: &mut crate::ast::BooleanExpression, names: &HashSet<String>) {
-    use crate::ast::{BooleanExpression as B, PropertyValue, ValueExpression as V};
-    match predicate {
-        B::IsNull(value) | B::IsNotNull(value) => {
-            if matches!(&*value, V::Variable(name) if names.contains(&name.to_lowercase())) {
-                *value = V::Literal(PropertyValue::Null);
-            }
-        }
-        B::And(left, right) | B::Or(left, right) => {
-            mask_path_null_checks(left, names);
-            mask_path_null_checks(right, names);
-        }
-        B::Not(inner) => mask_path_null_checks(inner, names),
-        _ => {}
-    }
-}
-
 /// Homogeneous length/nodes queries, including WITH aliases, keep their CSR plan.
 /// Returned path values, relationship access and containers need actual path records.
 pub(crate) fn needs_values(
     query: &crate::ast::CypherQuery,
     config: &crate::config::GraphConfig,
 ) -> bool {
-    use crate::ast::{GraphPattern, ReadingClause, ValueExpression as V};
-    let clauses: Vec<_> = query
-        .reading_clauses
-        .iter()
-        .chain(&query.post_with_reading_clauses)
-        .chain(
-            query
-                .further_with_stages
-                .iter()
-                .flat_map(|s| &s.reading_clauses),
-        )
-        .collect();
-    let mut names = std::collections::HashSet::new();
-    for clause in &clauses {
+    use crate::ast::{BooleanExpression as B, GraphPattern, ReadingClause, ValueExpression as V};
+    let mut names = HashSet::new();
+    for clause in query.all_reading_clauses() {
         if let ReadingClause::Match(m) = clause {
             for pattern in &m.patterns {
                 if let GraphPattern::Path(path) = pattern {
@@ -313,11 +284,11 @@ pub(crate) fn needs_values(
         }
     }
     // A bare WITH only renames/carries a path; inspect its eventual consumers instead.
-    for with in query
+    let with_clauses = query
         .with_clause
         .iter()
-        .chain(query.further_with_stages.iter().map(|s| &s.with_clause))
-    {
+        .chain(query.further_with_stages.iter().map(|s| &s.with_clause));
+    for with in with_clauses.clone() {
         for item in &with.items {
             if let (V::Variable(name), Some(alias)) = (&item.expression, &item.alias) {
                 if names.contains(&name.to_lowercase()) {
@@ -326,108 +297,62 @@ pub(crate) fn needs_values(
             }
         }
     }
-    let mut needed = query
+    if query
         .union_branches
         .iter()
-        .any(|branch| needs_values(&branch.query, config));
-    let mut inspect = |expression: &V| {
-        let mut value = expression.clone();
-        crate::ast::transform_value(&mut value, &mut |v| match v {
-            V::Boolean(predicate) => mask_path_null_checks(predicate, &names),
-            V::Case { whens, .. } => {
-                for (predicate, _) in whens {
-                    mask_path_null_checks(predicate, &names);
-                }
-            }
-            V::ListComprehension {
-                filter: Some(predicate),
-                ..
-            }
-            | V::PatternComprehension {
-                filter: Some(predicate),
-                ..
-            } => {
-                mask_path_null_checks(predicate, &names);
-            }
-            V::ScalarFunction { name, args }
-                if matches!(name.to_lowercase().as_str(), "length" | "nodes") =>
-            {
-                args.clear()
-            }
-            V::AggregateFunction { args, .. }
-                if args.iter().any(
-                    |v| matches!(v, V::Variable(name) if names.contains(&name.to_lowercase())),
-                ) =>
-            {
-                needed = true;
-            }
-            V::ScalarFunction { name, .. }
-                if matches!(
-                    name.to_lowercase().as_str(),
-                    "relationships" | "startnode" | "endnode"
-                ) =>
-            {
-                needed = true
-            }
-            _ => {}
-        });
-        crate::ast::transform_value(&mut value, &mut |v| {
-            if matches!(v, V::Variable(name) if names.contains(&name.to_lowercase())) {
-                needed = true;
-            }
-        });
-    };
-    for clause in clauses {
-        match clause {
-            ReadingClause::Unwind(u) => inspect(&u.expression),
-            ReadingClause::Match(m) => {
-                if let Some(w) = &m.where_clause {
-                    inspect(&V::Boolean(Box::new(w.expression.clone())));
-                }
-            }
-        }
-    }
-    for with in query
-        .with_clause
-        .iter()
-        .chain(query.further_with_stages.iter().map(|s| &s.with_clause))
+        .any(|branch| needs_values(&branch.query, config))
     {
-        for item in &with.items {
-            if !matches!(&item.expression, V::Variable(name) if names.contains(&name.to_lowercase()))
-            {
-                inspect(&item.expression);
-            }
-        }
-        if let Some(order) = &with.order_by {
-            for item in &order.items {
-                inspect(&item.expression);
-            }
-        }
-        if let Some(filter) = &with.where_clause {
-            inspect(&V::Boolean(Box::new(filter.expression.clone())));
-        }
+        return true;
     }
-    for item in &query.return_clause.items {
-        inspect(&item.expression);
-    }
-    if let Some(order) = &query.order_by {
-        for item in &order.items {
-            inspect(&item.expression);
-        }
-    }
-    for filter in query
-        .where_clause
-        .iter()
-        .chain(&query.post_with_where_clause)
-        .chain(
-            query
-                .further_with_stages
-                .iter()
-                .filter_map(|s| s.where_clause.as_ref()),
+    let bare_with_vars: HashSet<*const V> = with_clauses
+        .flat_map(|w| &w.items)
+        .filter(
+            |item| matches!(&item.expression, V::Variable(n) if names.contains(&n.to_lowercase())),
         )
-    {
-        inspect(&V::Boolean(Box::new(filter.expression.clone())));
-    }
+        .map(|item| &item.expression as *const V)
+        .collect();
+    let mut needed = false;
+    query.for_each_scope_expr(&mut |expr| {
+        if needed {
+            return;
+        }
+        if matches!(expr, crate::ast::ExprRef::Value(v) if bare_with_vars.contains(&(v as *const V)))
+        {
+            return;
+        }
+        crate::ast::walk_expr(expr, &mut |node| {
+            if needed {
+                return false;
+            }
+            match node {
+                crate::ast::ExprRef::Value(V::ScalarFunction { name, args })
+                    if matches!(name.to_lowercase().as_str(), "length" | "nodes")
+                        && matches!(args.as_slice(), [V::Variable(n)] if names.contains(&n.to_lowercase())) =>
+                {
+                    false
+                }
+                crate::ast::ExprRef::Value(V::ScalarFunction { name, .. })
+                    if matches!(
+                        name.to_lowercase().as_str(),
+                        "relationships" | "startnode" | "endnode"
+                    ) =>
+                {
+                    needed = true;
+                    false
+                }
+                crate::ast::ExprRef::Value(V::Variable(name))
+                    if names.contains(&name.to_lowercase()) =>
+                {
+                    needed = true;
+                    false
+                }
+                crate::ast::ExprRef::Boolean(
+                    B::IsNull(V::Variable(n)) | B::IsNotNull(V::Variable(n)),
+                ) if names.contains(&n.to_lowercase()) => false,
+                _ => true,
+            }
+        });
+    });
     needed
 }
 
@@ -490,6 +415,18 @@ mod tests {
             ("RETURN relationships(p)", true),
             ("RETURN length(head(collect(p)))", true),
             ("WITH collect(p) AS ps UNWIND ps AS p RETURN nodes(p)", true),
+            (
+                "WHERE EXISTS { MATCH (b)-[:R]->(c:Person) WHERE length(p) = 1 } RETURN length(p)",
+                false,
+            ),
+            (
+                "WHERE EXISTS { MATCH (b)-[:R]->(c:Person) WHERE size(relationships(p)) = 1 } RETURN length(p)",
+                true,
+            ),
+            (
+                "RETURN EXISTS { MATCH (b)-[:R]->(c:Person) WHERE size(relationships(p)) = 1 } AS v",
+                true,
+            ),
         ] {
             let query = crate::parser::parse_cypher_query(&format!("{prefix}{suffix}")).unwrap();
             assert_eq!(needs_values(&query, &config), rich, "{suffix}");

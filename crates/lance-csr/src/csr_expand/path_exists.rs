@@ -9,7 +9,27 @@
 //! adjacencies from each input row's `start` node, stops at the first path found, and
 //! appends the same mark: `true`, or null when there is no path.
 
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use arrow::array::{Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+};
+use futures::StreamExt;
+
 use super::*;
+use crate::error::Result;
 
 /// One hop of the walk: its adjacency, and the node table every node it reaches must be
 /// in, as the relational plan joins each node of the pattern to its table.
@@ -155,7 +175,9 @@ impl Hash for PathExistsNode {
 }
 impl PartialOrd for PathExistsNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (&self.start, &self.mark).partial_cmp(&(&other.start, &other.mark))
+        (&self.start, &self.mark)
+            .partial_cmp(&(&other.start, &other.mark))
+            .filter(|order| *order != Ordering::Equal || self == other)
     }
 }
 
@@ -191,19 +213,11 @@ impl UserDefinedLogicalNodeCore for PathExistsNode {
 
     /// The input only needs the requested input columns plus the endpoints.
     fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
-        let schema = self.input.schema();
-        let input_width = schema.fields().len();
-        let mut needed: Vec<usize> = output_columns
-            .iter()
-            .copied()
-            .filter(|&i| i < input_width)
-            .collect();
-        for column in std::iter::once(&self.start).chain(&self.end) {
-            needed.push(schema.index_of_column_by_name(None, column)?);
-        }
-        needed.sort_unstable();
-        needed.dedup();
-        Some(vec![needed])
+        necessary_input_columns(
+            &self.input,
+            output_columns,
+            std::iter::once(self.start.as_str()).chain(self.end.as_deref()),
+        )
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -259,7 +273,10 @@ impl PathExistsExec {
 
     fn properties_for(schema: &SchemaRef, input: &Arc<dyn ExecutionPlan>) -> Arc<PlanProperties> {
         Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
+            EquivalenceProperties::new_with_orderings(
+                schema.clone(),
+                input.output_ordering().cloned(),
+            ),
             input.output_partitioning().clone(),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -267,32 +284,41 @@ impl PathExistsExec {
     }
 
     /// The batch with each row's mark appended. A null endpoint matches no path.
-    fn mark(
+    async fn mark(
         batch: RecordBatch,
-        start: &str,
-        end: Option<&str>,
+        start_index: usize,
+        end_index: Option<usize>,
         hops: &[Hop],
         schema: &SchemaRef,
     ) -> datafusion::common::Result<RecordBatch> {
         let external = |e: GraphError| datafusion::common::DataFusionError::External(Box::new(e));
-        let starts = int64_column(&batch, start).map_err(external)?;
-        let ends = end
-            .map(|end| int64_column(&batch, end))
+        let starts =
+            int64_values(batch.column(start_index), "Start key column").map_err(external)?;
+        let ends = end_index
+            .map(|idx| int64_values(batch.column(idx), "End key column"))
             .transpose()
             .map_err(external)?;
         let mut explored = HashSet::default();
-        let marks: arrow::array::BooleanArray = (0..batch.num_rows())
-            .map(|i| {
-                let end = match &ends {
-                    Some(ends) if ends.is_null(i) => return None,
-                    Some(ends) => Some(ends.value(i)),
-                    None => None,
-                };
-                explored.clear();
+        let mut marks = Vec::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            if i > 0 && i % 1024 == 0 {
+                cooperative_yield().await;
+            }
+            let end = match &ends {
+                Some(ends) if ends.is_null(i) => {
+                    marks.push(None);
+                    continue;
+                }
+                Some(ends) => Some(ends.value(i)),
+                None => None,
+            };
+            explored.clear();
+            marks.push(
                 (starts.is_valid(i) && reaches(hops, starts.value(i), end, &mut explored))
-                    .then_some(true)
-            })
-            .collect();
+                    .then_some(true),
+            );
+        }
+        let marks: arrow::array::BooleanArray = marks.into_iter().collect();
         let mut columns = batch.columns().to_vec();
         columns.push(Arc::new(marks));
         Ok(RecordBatch::try_new(schema.clone(), columns)?)
@@ -336,6 +362,18 @@ impl ExecutionPlan for PathExistsExec {
         &self.properties
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn supports_limit_pushdown(&self) -> bool {
+        true
+    }
+
+    fn cardinality_effect(&self) -> datafusion::physical_plan::execution_plan::CardinalityEffect {
+        datafusion::physical_plan::execution_plan::CardinalityEffect::Equal
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
     }
@@ -363,18 +401,20 @@ impl ExecutionPlan for PathExistsExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        let input_schema = self.input.schema();
+        let start_index = input_schema.index_of(&self.start)?;
+        let end_index = self
+            .end
+            .as_deref()
+            .map(|e| input_schema.index_of(e))
+            .transpose()?;
         let (input, input_time) =
             crate::exec_metrics::time_input(self.input.execute(partition, context)?);
-        let (start, end, hops, schema) = (
-            self.start.clone(),
-            self.end.clone(),
-            self.hops.clone(),
-            self.schema.clone(),
-        );
-        // shortcut: one batch is marked without yielding; bound the work per poll if
-        // predicates over high-degree hops show up in cancellation latency.
-        let stream =
-            input.map(move |batch| Self::mark(batch?, &start, end.as_deref(), &hops, &schema));
+        let (hops, schema) = (self.hops.clone(), self.schema.clone());
+        let stream = input.then(move |batch| {
+            let (hops, schema) = (hops.clone(), schema.clone());
+            async move { Self::mark(batch?, start_index, end_index, &hops, &schema).await }
+        });
         let output: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream));
         Ok(crate::exec_metrics::measure(

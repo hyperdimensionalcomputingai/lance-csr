@@ -50,7 +50,6 @@ mod cross_join_order;
 pub mod csr_expand;
 pub mod csr_index;
 mod csr_store;
-mod csr_traversal;
 pub mod datafusion_planner;
 pub mod engine;
 pub mod error;

@@ -446,31 +446,14 @@ impl DataFusionPlanner {
         target: Option<crate::csr_expand::TargetLookup>,
         named: bool,
     ) -> Result<Option<LogicalPlan>> {
-        use crate::csr_expand::{is_supported_id_type, CsrExpandNode, EdgeLookup, Neighbors};
+        use crate::csr_expand::{is_supported_id_type, CsrExpandNode, EdgeLookup};
         use datafusion::logical_expr::Extension;
 
         let Some(catalog) = self.adjacency.as_ref() else {
             return Ok(None);
         };
         let table = rel_map.table_name();
-        // A directed hop keeps the other direction too, for a closing edge to read the
-        // shorter end's list.
-        let directed = |outgoing: bool| {
-            catalog
-                .get(table, outgoing)
-                .cloned()
-                .map(|a| Neighbors::directed(a).with_back(catalog.get(table, !outgoing).cloned()))
-        };
-        let adjacency = match direction {
-            RelationshipDirection::Outgoing => directed(true),
-            RelationshipDirection::Incoming => directed(false),
-            // Outgoing endpoint names, as the reversed-edge scan of the join path uses.
-            RelationshipDirection::Undirected => catalog
-                .get(table, true)
-                .zip(catalog.get(table, false))
-                .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
-        };
-        let Some(adjacency) = adjacency else {
+        let Some(adjacency) = catalog.neighbors(table, direction) else {
             return Ok(None);
         };
         let rel_field = |name: &str| {
@@ -556,26 +539,13 @@ impl DataFusionPlanner {
         mark: &str,
         fallback: &LogicalOperator,
     ) -> Result<LogicalPlan> {
-        use crate::csr_expand::{is_supported_id_type, Hop, Neighbors, PathExistsNode};
+        use crate::csr_expand::{is_supported_id_type, Hop, PathExistsNode};
 
         let neighbors: Option<Vec<Hop>> = self.adjacency.as_ref().and_then(|catalog| {
             hops.iter()
                 .map(|(rel_type, direction, label)| {
                     let table = self.config.table_for_type(rel_type);
-                    // With the other direction too, for a last hop to a bound end.
-                    let directed = |outgoing: bool| {
-                        catalog.get(table, outgoing).cloned().map(|a| {
-                            Neighbors::directed(a).with_back(catalog.get(table, !outgoing).cloned())
-                        })
-                    };
-                    let neighbors = match direction {
-                        RelationshipDirection::Outgoing => directed(true),
-                        RelationshipDirection::Incoming => directed(false),
-                        RelationshipDirection::Undirected => catalog
-                            .get(table, true)
-                            .zip(catalog.get(table, false))
-                            .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
-                    };
+                    let neighbors = catalog.neighbors(table, direction);
                     let nodes = catalog.nodes(label).cloned();
                     neighbors
                         .zip(nodes)
@@ -905,7 +875,7 @@ impl DataFusionPlanner {
         };
         let (source_label, source_map) = self.get_target_node_mapping(ctx, source_variable)?;
         let (target_label, target_map) = self.get_target_node_mapping(ctx, target_variable)?;
-        let Some(walk) = crate::csr_traversal::Traversal::new(
+        let Some(walk) = crate::csr_expand::TrailWalk::single_segment(
             &self.config,
             catalog,
             types,
@@ -929,7 +899,7 @@ impl DataFusionPlanner {
         }
         // An unreachable type may be written first and have no index. The traversal
         // already selected its participating CSR steps. Joins also handle an identity-only plan.
-        let Some(adjacency) = walk.walk().first_neighbors().cloned() else {
+        let Some(adjacency) = walk.first_neighbors().cloned() else {
             return Ok(None);
         };
         let cat = self.get_catalog()?;

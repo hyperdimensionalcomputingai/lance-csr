@@ -34,13 +34,14 @@ impl PhysicalOptimizerRule for CrossJoinBuildRows {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let stats = datafusion::physical_plan::StatisticsContext::new();
         plan.transform_up(|plan| {
             let Some(join) = plan.downcast_ref::<CrossJoinExec>() else {
                 return Ok(Transformed::no(plan));
             };
             let rows = |side: &Arc<dyn ExecutionPlan>| {
                 Ok::<_, datafusion::error::DataFusionError>(
-                    datafusion::physical_plan::StatisticsContext::new()
+                    stats
                         .compute(
                             side.as_ref(),
                             &datafusion::physical_plan::StatisticsArgs::new(),

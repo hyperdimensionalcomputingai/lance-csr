@@ -8,7 +8,28 @@
 //! instead of carrying them through the aggregate for every input row. Unlike a join
 //! back to the node table, the cost follows the rows looked up, not the table's size.
 
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use arrow::array::{Array, RecordBatch, UInt32Array};
+use arrow::compute::take;
+use arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+};
+use futures::StreamExt;
+
 use super::*;
+use crate::error::Result;
 
 /// `input` plus the columns of the node whose id is in `key_column`. A null or unknown
 /// id (an unmatched OPTIONAL MATCH) gets nulls.
@@ -154,7 +175,9 @@ impl Hash for NodeLookupNode {
 }
 impl PartialOrd for NodeLookupNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (&self.key_column, &self.variable).partial_cmp(&(&other.key_column, &other.variable))
+        (&self.key_column, &self.variable)
+            .partial_cmp(&(&other.key_column, &other.variable))
+            .filter(|order| *order != Ordering::Equal || self == other)
     }
 }
 
@@ -190,20 +213,7 @@ impl UserDefinedLogicalNodeCore for NodeLookupNode {
 
     /// The input only needs the requested input columns plus the key.
     fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
-        let input_width = self.input.schema().fields().len();
-        let key = self
-            .input
-            .schema()
-            .index_of_column_by_name(None, &self.key_column)?;
-        let mut needed: Vec<usize> = output_columns
-            .iter()
-            .copied()
-            .filter(|&i| i < input_width)
-            .chain(std::iter::once(key))
-            .collect();
-        needed.sort_unstable();
-        needed.dedup();
-        Some(vec![needed])
+        necessary_input_columns(&self.input, output_columns, [self.key_column.as_str()])
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -269,7 +279,7 @@ impl NodeLookupExec {
     /// The batch's rows with their node's columns appended.
     async fn lookup(
         batch: RecordBatch,
-        key_column: &str,
+        key_index: usize,
         rows: &NodeRows,
         columns: &[usize],
         schema: &SchemaRef,
@@ -277,7 +287,7 @@ impl NodeLookupExec {
         scan_after: u64,
     ) -> datafusion::common::Result<RecordBatch> {
         let external = |e: GraphError| datafusion::common::DataFusionError::External(Box::new(e));
-        let ids = int64_column(&batch, key_column).map_err(external)?;
+        let ids = int64_values(batch.column(key_index), "Key column").map_err(external)?;
         let mut positions = Vec::with_capacity(ids.len());
         // Row -> its slot in `positions`, or None for a null or unknown id.
         let slots: Vec<Option<u32>> = (0..ids.len())
@@ -412,20 +422,21 @@ impl ExecutionPlan for NodeLookupExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        let key_index = self.input.schema().index_of(&self.key_column)?;
         let scan_after = read_once_after(&self.rows, context.session_config().batch_size());
         let (input, input_time) =
             crate::exec_metrics::time_input(self.input.execute(partition, context)?);
         let (rows, columns, schema) =
             (self.rows.clone(), self.columns.clone(), self.schema.clone());
-        let (key_column, scan_state) = (self.key_column.clone(), self.scan_state.clone());
+        let scan_state = self.scan_state.clone();
         let stream = input.then(move |batch| {
             let (rows, columns, schema) = (rows.clone(), columns.clone(), schema.clone());
-            let (key_column, scan_state) = (key_column.clone(), scan_state.clone());
+            let scan_state = scan_state.clone();
             async move {
                 let batch = batch?;
                 Self::lookup(
                     batch,
-                    &key_column,
+                    key_index,
                     &rows,
                     &columns,
                     &schema,
@@ -482,7 +493,7 @@ mod tests {
             Field::new("b__name", DataType::Utf8, true),
         ]));
         let state = TargetScanState::default();
-        let out = NodeLookupExec::lookup(input, "b__id", &rows, &[1], &schema, &state, u64::MAX)
+        let out = NodeLookupExec::lookup(input, 0, &rows, &[1], &schema, &state, u64::MAX)
             .await
             .unwrap();
         let names = out.column(1).as_string::<i32>();

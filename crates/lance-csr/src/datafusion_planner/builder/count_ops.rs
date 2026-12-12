@@ -8,13 +8,13 @@
 //! hop's filters (eager aggregation, Yan and Larson). Each hop is planned as a one-hop
 //! pattern of its own from `m` and grouped down to one row per `m` before the join, so
 //! the work follows the edges, not the paths. On the CSR the grouping is the expansion
-//! itself: it counts each `m`'s neighbours in place (`HopDegreesNode`).
+//! itself: it counts each `m`'s neighbours in place (`CsrExpandNode::degrees_plan`).
 
 use std::collections::HashSet;
 
 use crate::ast::{BooleanExpression, ComparisonOperator, RelationshipDirection, ValueExpression};
 use crate::case_insensitive::qualify_column;
-use crate::csr_expand::{HopDegreesNode, NodeLookupNode};
+use crate::csr_expand::{CsrExpandNode, NodeLookupNode};
 use crate::datafusion_planner::analysis::PlanningContext;
 use crate::datafusion_planner::DataFusionPlanner;
 use crate::error::Result;
@@ -109,43 +109,43 @@ impl<'a> Hop<'a> {
 
 /// Names of the variables `expr` reads; `None` for an `EXISTS` pattern, whose variables
 /// this does not track.
-fn referenced(expr: &BooleanExpression, out: &mut HashSet<String>) -> Option<()> {
-    match expr {
-        BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
-            referenced(a, out)?;
-            referenced(b, out)
-        }
-        BooleanExpression::Not(inner) => referenced(inner, out),
-        BooleanExpression::Exists(p) => {
-            out.insert(p.variable.clone());
-            Some(())
-        }
-        BooleanExpression::PatternExists { .. } => None,
-        leaf => {
-            crate::ast::transform_boolean_values(&mut leaf.clone(), &mut |value| match value {
-                ValueExpression::Variable(v) => {
-                    out.insert(v.clone());
-                }
-                ValueExpression::Property(p) => {
-                    out.insert(p.variable.clone());
-                }
-                ValueExpression::Literal(crate::ast::PropertyValue::Property(p)) => {
-                    out.insert(p.variable.clone());
-                }
-                _ => {}
-            });
-            Some(())
-        }
+fn referenced<'a>(expr: &'a BooleanExpression, out: &mut HashSet<&'a str>) -> Option<()> {
+    let mut has_pattern = false;
+    crate::ast::visit_booleans(expr, &mut |b| {
+        has_pattern |= matches!(b, BooleanExpression::PatternExists { .. });
+    });
+    if has_pattern {
+        return None;
     }
+    crate::pattern_order::boolean_variables(expr, out);
+    Some(())
 }
 
-fn conjuncts<'a>(expr: &'a BooleanExpression, out: &mut Vec<&'a BooleanExpression>) {
-    match expr {
-        BooleanExpression::And(a, b) => {
-            conjuncts(a, out);
-            conjuncts(b, out);
-        }
-        other => out.push(other),
+fn unqualified_col(name: &str) -> Expr {
+    col(Column::new_unqualified(name))
+}
+
+fn strip_filters<'a>(
+    mut op: &'a LogicalOperator,
+    predicates: &mut Vec<&'a BooleanExpression>,
+) -> &'a LogicalOperator {
+    while let LogicalOperator::Filter { input, predicate } = op {
+        predicates.extend(crate::pattern_order::conjuncts(predicate));
+        op = input;
+    }
+    op
+}
+
+fn wrap_filter(op: LogicalOperator, predicates: Vec<BooleanExpression>) -> LogicalOperator {
+    match predicates
+        .into_iter()
+        .reduce(|a, b| BooleanExpression::And(Box::new(a), Box::new(b)))
+    {
+        Some(predicate) => LogicalOperator::Filter {
+            input: Box::new(op),
+            predicate,
+        },
+        None => op,
     }
 }
 
@@ -337,11 +337,7 @@ impl DataFusionPlanner {
         let counted = counts[0];
 
         let mut predicates = Vec::new();
-        let mut op = input;
-        while let LogicalOperator::Filter { input, predicate } = op {
-            conjuncts(predicate, &mut predicates);
-            op = input;
-        }
+        let op = strip_filters(input, &mut predicates);
         // `OPTIONAL MATCH (m)-[r2]-(y)` after the first hop: the second hop, planned from
         // the distinct `m`, and its own `WHERE`, which applies before rows are null-extended.
         let mut optional_filters = None;
@@ -352,11 +348,7 @@ impl DataFusionPlanner {
                 keys,
             } if predicates.is_empty() => {
                 let mut own = Vec::new();
-                let mut op = optional.as_ref();
-                while let LogicalOperator::Filter { input, predicate } = op {
-                    conjuncts(predicate, &mut own);
-                    op = input;
-                }
+                let op = strip_filters(optional.as_ref(), &mut own);
                 let Some((second, seed)) = Hop::of(op) else {
                     return Ok(None);
                 };
@@ -371,11 +363,7 @@ impl DataFusionPlanner {
                     return Ok(None);
                 }
                 optional_filters = Some(own);
-                let mut op = input.as_ref();
-                while let LogicalOperator::Filter { input, predicate } = op {
-                    conjuncts(predicate, &mut predicates);
-                    op = input;
-                }
+                let op = strip_filters(input.as_ref(), &mut predicates);
                 (second, op)
             }
             op => {
@@ -518,11 +506,11 @@ impl DataFusionPlanner {
             if referenced(predicate, &mut names).is_none() {
                 return Ok(None);
             }
-            if names.iter().all(|n| n == middle) {
+            if names.iter().all(|&n| n == middle) {
                 middle_filter.push(predicate.clone());
-            } else if names.iter().all(|n| first_vars.contains(n.as_str())) {
+            } else if names.iter().all(|&n| first_vars.contains(n)) {
                 first_filter.push(predicate.clone());
-            } else if names.iter().all(|n| second_vars.contains(n.as_str())) {
+            } else if names.iter().all(|&n| second_vars.contains(n)) {
                 second_filter.push(predicate.clone());
             } else {
                 return Ok(None);
@@ -534,7 +522,7 @@ impl DataFusionPlanner {
         for predicate in optional_filters.iter().flatten() {
             let mut names = HashSet::new();
             if referenced(predicate, &mut names).is_none()
-                || !names.iter().all(|n| second_vars.contains(n.as_str()))
+                || !names.iter().all(|&n| second_vars.contains(n))
             {
                 return Ok(None);
             }
@@ -550,16 +538,6 @@ impl DataFusionPlanner {
                 .map(str::to_string)
         };
 
-        let filtered = |op: LogicalOperator, predicates: Vec<BooleanExpression>| match predicates
-            .into_iter()
-            .reduce(|a, b| BooleanExpression::And(Box::new(a), Box::new(b)))
-        {
-            Some(predicate) => LogicalOperator::Filter {
-                input: Box::new(op),
-                predicate,
-            },
-            None => op,
-        };
         // Each hop is re-rooted at `m`, after the filters on `m` alone, so that on the CSR
         // it reads `m`'s neighbours in one direction and can count them in place.
         let from_middle = |hop: &Hop, predicates: Vec<BooleanExpression>| {
@@ -581,12 +559,7 @@ impl DataFusionPlanner {
                 (target_label, target_properties, direction.clone())
             } else {
                 // Only the first hop ends at `m`, and its source is then the root.
-                let reversed = match direction {
-                    RelationshipDirection::Outgoing => RelationshipDirection::Incoming,
-                    RelationshipDirection::Incoming => RelationshipDirection::Outgoing,
-                    RelationshipDirection::Undirected => RelationshipDirection::Undirected,
-                };
-                (root_label, root_properties, reversed)
+                (root_label, root_properties, direction.reversed())
             };
             let scan = LogicalOperator::ScanByLabel {
                 variable: middle.to_string(),
@@ -594,7 +567,7 @@ impl DataFusionPlanner {
                 properties: middle_properties.clone(),
             };
             let expand = LogicalOperator::Expand {
-                input: Box::new(filtered(scan, middle_filter.clone())),
+                input: Box::new(wrap_filter(scan, middle_filter.clone())),
                 source_variable: middle.to_string(),
                 target_variable: hop.other(middle).to_string(),
                 target_label: other_label.clone(),
@@ -604,12 +577,11 @@ impl DataFusionPlanner {
                 properties: properties.clone(),
                 target_properties: other_properties.clone(),
             };
-            Ok(filtered(expand, predicates))
+            Ok(wrap_filter(expand, predicates))
         };
         // Built in the original order, so each hop takes the same relationship instance.
         let first_plan = self.build_operator(ctx, &from_middle(&first, first_filter)?)?;
         let second_plan = self.build_operator(ctx, &from_middle(&second, second_filter)?)?;
-        let column = |name: &str| col(Column::new_unqualified(name));
         if let Some(group) = group.filter(|g| *g != middle) {
             let hops = if group == first.other(middle) {
                 [
@@ -652,17 +624,13 @@ impl DataFusionPlanner {
                     .project_middle_weights(ctx, weights, middle, &middle_id, projections)
                     .map(Some);
             }
-            return LogicalPlanBuilder::from(weights)
-                .aggregate(
-                    Vec::<Expr>::new(),
-                    vec![sum(column("__paths")).alias("__paths")],
-                )?
-                .project(vec![
-                    coalesce(vec![column("__paths"), lit(0_i64)]).alias(output)
-                ])?
-                .build()
-                .map(Some)
-                .map_err(|e| self.plan_error("Failed to sum path counts", e));
+            return self
+                .sum_ungrouped_paths(
+                    LogicalPlanBuilder::from(weights),
+                    unqualified_col("__paths"),
+                    &output,
+                )
+                .map(Some);
         }
 
         let first_plan = self.hop_counts(first_plan, &middle_id, &first_other, 1, self_loops)?;
@@ -671,16 +639,19 @@ impl DataFusionPlanner {
         // A middle node without an optional match still has one row per first-hop edge,
         // with nulls that `count` of an optional variable skips.
         let (join, second_count) = match optional_filters {
-            None => (JoinType::Inner, column("__n2")),
+            None => (JoinType::Inner, unqualified_col("__n2")),
             Some(_) => {
                 let skips_nulls = counted != middle && second_vars.contains(counted);
                 let unmatched = lit(if skips_nulls { 0_i64 } else { 1_i64 });
-                (JoinType::Left, coalesce(vec![column("__n2"), unmatched]))
+                (
+                    JoinType::Left,
+                    coalesce(vec![unqualified_col("__n2"), unmatched]),
+                )
             }
         };
-        let mut paths = column("__n1") * second_count;
+        let mut paths = unqualified_col("__n1") * second_count;
         if self_loops {
-            paths = paths - column("__s1") * column("__s2");
+            paths = paths - unqualified_col("__s1") * unqualified_col("__s2");
         }
         let joined = LogicalPlanBuilder::from(first_plan).join(
             second_plan,
@@ -691,7 +662,7 @@ impl DataFusionPlanner {
         if group.is_some() {
             let weights = joined
                 .project(vec![
-                    column("__m1").alias(&middle_id),
+                    unqualified_col("__m1").alias(&middle_id),
                     paths.alias("__paths"),
                 ])?
                 .build()?;
@@ -699,17 +670,25 @@ impl DataFusionPlanner {
                 .project_middle_weights(ctx, weights, middle, &middle_id, projections)
                 .map(Some);
         }
-        let plan = joined
-            .aggregate(Vec::<Expr>::new(), vec![sum(paths).alias("__paths")])?
-            .project(vec![
-                coalesce(vec![column("__paths"), lit(0_i64)]).alias(output)
-            ])?
-            .build()
-            .map_err(|e| self.plan_error("Failed to build two-hop count", e))?;
-        Ok(Some(plan))
+        self.sum_ungrouped_paths(joined, paths, &output).map(Some)
     }
 
-    /// Count one filtered hop per middle id, lowered to CSR degrees when eligible.
+    fn sum_ungrouped_paths(
+        &self,
+        input: LogicalPlanBuilder,
+        paths: Expr,
+        output: &str,
+    ) -> Result<LogicalPlan> {
+        input
+            .aggregate(Vec::<Expr>::new(), vec![sum(paths).alias("__paths")])?
+            .project(vec![
+                coalesce(vec![unqualified_col("__paths"), lit(0_i64)]).alias(output)
+            ])?
+            .build()
+            .map_err(|e| self.plan_error("Failed to build two-hop count", e))
+    }
+
+    /// Count one filtered hop per middle id, lowered directly to CSR degrees when eligible.
     fn hop_counts(
         &self,
         plan: LogicalPlan,
@@ -718,24 +697,38 @@ impl DataFusionPlanner {
         side: usize,
         loops: bool,
     ) -> Result<LogicalPlan> {
-        let column = |name: &str| col(Column::new_unqualified(name));
         let (paths, self_loops) = (format!("__n{side}"), format!("__s{side}"));
+        let middle_alias = format!("__m{side}");
+        if self.adjacency.is_some() {
+            if let Some(degrees) = CsrExpandNode::degrees_plan(
+                &plan,
+                middle,
+                &middle_alias,
+                &paths,
+                &self_loops,
+                loops,
+            ) {
+                return Ok(degrees);
+            }
+        }
         let mut aggregates = vec![count(lit(1)).alias(&paths)];
         if loops {
             aggregates.push(
-                sum(when(column(other).eq(column(middle)), lit(1_i64)).otherwise(lit(0_i64))?)
-                    .alias(&self_loops),
+                sum(when(
+                    unqualified_col(other).eq(unqualified_col(middle)),
+                    lit(1_i64),
+                )
+                .otherwise(lit(0_i64))?)
+                .alias(&self_loops),
             );
         }
-        let aggregate = LogicalPlanBuilder::from(plan)
-            .aggregate(vec![column(middle).alias(format!("__m{side}"))], aggregates)?
-            .build()?;
-        if self.adjacency.is_none() {
-            return Ok(aggregate);
-        }
-        Ok(LogicalPlan::Extension(Extension {
-            node: std::sync::Arc::new(HopDegreesNode::new(aggregate, middle, &paths, &self_loops)),
-        }))
+        LogicalPlanBuilder::from(plan)
+            .aggregate(
+                vec![unqualified_col(middle).alias(middle_alias)],
+                aggregates,
+            )?
+            .build()
+            .map_err(|e| self.plan_error("Failed to count a hop per node", e))
     }
 
     /// Retain the grouped endpoint's rows, weighted by valid continuations of each edge.
@@ -931,7 +924,7 @@ impl DataFusionPlanner {
 impl DataFusionPlanner {
     /// `RETURN m.name, count(x)` (or `count(*)`) over `(x)-[r]->(m)...`, where nothing else
     /// reads `x` or `r`: on the CSR, count each `m`'s neighbours `x` once (`n(m)`, in place,
-    /// see [`HopDegreesNode`]), plan the rest of the pattern from `m`, and sum `n(m)` over
+    /// via [`crate::csr_expand::CsrExpandNode::degrees_plan`]), plan the rest of the pattern from `m`, and sum `n(m)` over
     /// its rows. The hop's edges are read once to count them, rather than carried, one row
     /// each, through the rest of the pattern and into the aggregate (eager aggregation,
     /// as in [`Self::try_build_two_hop_count`]). `None` (plan as usual) for any other query.
@@ -950,11 +943,7 @@ impl DataFusionPlanner {
             return Ok(None);
         }
         let mut predicates = Vec::new();
-        let mut op = input;
-        while let LogicalOperator::Filter { input, predicate } = op {
-            conjuncts(predicate, &mut predicates);
-            op = input;
-        }
+        let mut op = strip_filters(input, &mut predicates);
         // The pattern's hops, last first, down to the one from the root.
         let mut hops = vec![op];
         while let LogicalOperator::Expand { input, .. } = op {
@@ -1044,9 +1033,9 @@ impl DataFusionPlanner {
             if referenced(predicate, &mut names).is_none() {
                 return Ok(None);
             }
-            if names.iter().all(|n| n == x) {
+            if names.iter().all(|&n| n == x) {
                 far.push(predicate.clone());
-            } else if names.iter().any(|n| hidden.contains(n.as_str())) {
+            } else if names.iter().any(|&n| hidden.contains(n)) {
                 return Ok(None);
             } else {
                 rest.push(predicate.clone());
@@ -1071,18 +1060,13 @@ impl DataFusionPlanner {
             label: target_label.clone(),
             properties: target_properties.clone(),
         };
-        let reversed = match direction {
-            RelationshipDirection::Outgoing => RelationshipDirection::Incoming,
-            RelationshipDirection::Incoming => RelationshipDirection::Outgoing,
-            RelationshipDirection::Undirected => RelationshipDirection::Undirected,
-        };
         let hop = LogicalOperator::Expand {
             input: Box::new(scan.clone()),
             source_variable: m.to_string(),
             target_variable: x.to_string(),
             target_label: root_label.clone(),
             relationship_types: relationship_types.clone(),
-            direction: reversed,
+            direction: direction.reversed(),
             relationship_variable: None,
             properties: properties.clone(),
             target_properties: root_properties.clone(),
@@ -1096,31 +1080,11 @@ impl DataFusionPlanner {
             }
             rest_op = hop;
         }
-        let filtered = |op: LogicalOperator, predicates: Vec<BooleanExpression>| match predicates
-            .into_iter()
-            .reduce(|a, b| BooleanExpression::And(Box::new(a), Box::new(b)))
-        {
-            Some(predicate) => LogicalOperator::Filter {
-                input: Box::new(op),
-                predicate,
-            },
-            None => op,
-        };
         // Built in the original order, so each hop takes the same relationship instance.
-        let hop_plan = self.build_operator(ctx, &filtered(hop, far))?;
-        let rest_plan = self.build_operator(ctx, &filtered(rest_op, rest))?;
+        let hop_plan = self.build_operator(ctx, &wrap_filter(hop, far))?;
+        let rest_plan = self.build_operator(ctx, &wrap_filter(rest_op, rest))?;
 
-        let column = |name: &str| col(Column::new_unqualified(name));
-        let degrees = LogicalPlanBuilder::from(hop_plan)
-            .aggregate(
-                vec![column(&middle_id).alias("__m0")],
-                vec![count(lit(1)).alias("__n0")],
-            )?
-            .build()
-            .map_err(|e| self.plan_error("Failed to count a hop per node", e))?;
-        let degrees = LogicalPlan::Extension(Extension {
-            node: std::sync::Arc::new(HopDegreesNode::new(degrees, &middle_id, "__n0", "__s0")),
-        });
+        let degrees = self.hop_counts(hop_plan, &middle_id, "", 0, false)?;
         let joined = LogicalPlanBuilder::from(rest_plan)
             .join(
                 degrees,
@@ -1309,9 +1273,16 @@ mod tests {
         ] {
             let query = CHAIN.replace("RETURN", &format!("{filter} RETURN"));
             let plan = engine.explain(&query, HashMap::new()).await.unwrap();
-            assert_eq!(plan.matches("CsrExpandExec").count(), 2, "{plan}");
-            // Lowered in the optimizer: only the physical plan counts degrees.
-            assert_eq!(plan.matches("degrees=").count(), degrees, "{query}: {plan}");
+            let hops: Vec<_> = plan
+                .lines()
+                .filter(|l| l.contains("CsrExpandExec:"))
+                .collect();
+            assert_eq!(hops.len(), 2, "{plan}");
+            assert_eq!(
+                hops.iter().filter(|l| l.contains("degrees=")).count(),
+                degrees,
+                "{query}: {plan}"
+            );
         }
         // A far-end filter with a parameter, bound into a cached plan after planning.
         let literal = CHAIN.replace("RETURN", "WHERE c.age > 25 RETURN");
@@ -1322,6 +1293,40 @@ mod tests {
             let result = engine.execute(&query, params.clone()).await.unwrap();
             let column = result.column(0).as_any().downcast_ref::<Int64Array>();
             assert_eq!(column.unwrap().value(0), 3);
+        }
+        // Parameterized target filter pushed into an OPTIONAL MATCH CsrExpandNode during planning:
+        // alternate parameters and compare full sorted rows (including nulls, duplicate edges,
+        // and overlapping filter/output columns) against literal execution.
+        let dup_edges = [(1, 2), (1, 2), (2, 3), (2, 99), (99, 2), (2, 2)];
+        let dup_engine = self::engine(&dup_edges, &[], true).await;
+        let sorted_rows = |batch: &RecordBatch| {
+            let mut rows: Vec<Vec<String>> = (0..batch.num_rows())
+                .map(|i| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|c| arrow::util::display::array_value_to_string(c, i).unwrap())
+                        .collect()
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let opt = "MATCH (a:Person) OPTIONAL MATCH (a)-[:FOLLOWS]->(b:Person) \
+                   WHERE b.age > $age RETURN a.id, b.id, b.age";
+        for age in [25_i64, 50, 25, 1000] {
+            let opt_lit = format!(
+                "MATCH (a:Person) OPTIONAL MATCH (a)-[:FOLLOWS]->(b:Person) \
+                 WHERE b.age > {age} RETURN a.id, b.id, b.age"
+            );
+            let expected = dup_engine.execute(&opt_lit, HashMap::new()).await.unwrap();
+            let params = HashMap::from([("age".to_string(), serde_json::Value::from(age))]);
+            let actual = dup_engine.execute(opt, params).await.unwrap();
+            assert_eq!(
+                sorted_rows(&actual),
+                sorted_rows(&expected),
+                "OPTIONAL MATCH mismatch for age={age}"
+            );
         }
     }
 
