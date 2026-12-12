@@ -114,9 +114,6 @@ def test_pruning_reaches_through_shortest_path_and_path_match() -> None:
     assert "ShortestPathExec" in sp_physical
     assert "b__name" not in sp_physical
     assert "a__name" not in sp_physical
-    assert sorted(csr.execute(sp_query).column("len").to_pylist()) == sorted(
-        join.execute(sp_query).column("len").to_pylist()
-    )
 
     # Hop below PathMatch should drop b__name when only length(p) is returned.
     pm_query = (
@@ -129,9 +126,14 @@ def test_pruning_reaches_through_shortest_path_and_path_match() -> None:
     assert "PathMatchExec" in pm_physical
     assert "b__name" not in pm_physical
     assert "a__name" not in pm_physical
-    assert sorted(csr.execute(pm_query).column("len").to_pylist()) == sorted(
-        join.execute(pm_query).column("len").to_pylist()
-    )
+
+    for query, expected in (
+        (sp_query, Counter({1: 3, 2: 2})),
+        (pm_query, Counter({1: 18, 2: 61})),
+    ):
+        for engine in (csr, join):
+            lengths = engine.execute(query).column("len").to_pylist()
+            assert Counter(lengths) == expected
 
 
 def test_closing_variable_length_csr_hop_matches_join() -> None:
