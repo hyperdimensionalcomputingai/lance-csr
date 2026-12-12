@@ -68,3 +68,18 @@ def test_generation_is_deterministic(tmp_path):
     first = shapes.generate(tmp_path / "a", "tiny", seed=3)
     second = shapes.generate(tmp_path / "b", "tiny", seed=3)
     assert first == second
+
+
+@pytest.mark.parametrize(
+    ("size", "historical"), [("tiny", 53), ("small", 63), ("large", 63)]
+)
+def test_shape_inventory(graph, size, historical):
+    meta = json.loads((graph / "meta.json").read_text())
+    levels = shapes.SIZES[size]["levels"]
+    meta.update(levels=levels, ring={str(d): {"target": 0} for d in levels})
+    specs = [s for g in shapes.groups(meta) for s in g["queries"]]
+    assert len(specs) == historical + 24
+    assert sum(s.get("timed", True) for s in specs) == historical + 12
+    del meta["multigraph"]
+    old = [s for g in shapes.groups(meta) for s in g["queries"]]
+    assert specs[:historical] == old
