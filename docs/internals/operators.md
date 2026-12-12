@@ -117,7 +117,8 @@ ProjectionExec: expr=[b__name@1 as b.name]
   column's pages. Once a relationship filter has seen more than 1/256 of the relationship's edges, the operator reads
   the filter's columns once, in order, builds a bitset per fragment, and checks edges against it from then on.
   Target-column fetches switch to one sequential read once the fetched target rows pass 1/8 of the node table and
-  more than one batch. A named relationship's output columns switch
+  more than one batch, capped at 256 MiB of scanned column bytes (keeping scanned chunks without concatenating them);
+  wider scans stay on takes. A named relationship's output columns switch
   once a hop fetches more than two chunks of them: one take of a chunk of scattered rows costs 0.3 to 0.6 of reading
   the column (measured on tables of 180K to 20M edges). Edges are counted where they are fetched, after the filters.
   When the operator has no filter, closing column or path walk, each input batch's keys give an upper bound on its

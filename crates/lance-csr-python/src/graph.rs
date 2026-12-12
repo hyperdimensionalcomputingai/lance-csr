@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow::compute::concat_batches;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
 use futures::StreamExt;
 use lance_csr::{
     ast::{DistanceMetric as RustDistanceMetric, GraphPattern, ReadingClause},
@@ -557,17 +557,35 @@ fn json_to_python(py: Python, value: &JsonValue) -> PyResult<Py<PyAny>> {
 
 // Helper functions for Arrow conversion
 
+/// Convert a single Python dataset value to Arrow batches without concatenating chunks.
+fn python_dataset_to_batches(value: &Bound<'_, PyAny>) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
+    let (schema, batches) = if value.hasattr("to_table")? {
+        let table = value.call_method0("to_table")?;
+        python_any_to_batches(&table)?
+    } else {
+        python_any_to_batches(value)?
+    };
+    let schema = normalize_schema(&schema);
+    let batches = batches
+        .into_iter()
+        .map(|b| normalize_record_batch_with_schema(b, &schema))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((schema, batches))
+}
+
 /// Convert a single Python dataset value to a RecordBatch
 fn python_dataset_to_batch(value: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
     // Lance datasets land here too: the one-shot `CypherQuery` paths materialize
     // their inputs, unlike `CypherEngine`.
-    let batch = if value.hasattr("to_table")? {
-        let table = value.call_method0("to_table")?;
-        python_any_to_record_batch(&table)?
-    } else {
-        python_any_to_record_batch(value)?
-    };
-    normalize_record_batch(batch)
+    let (schema, mut batches) = python_dataset_to_batches(value)?;
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
+    if batches.len() == 1 {
+        return Ok(batches.pop().expect("len == 1"));
+    }
+    concat_batches(&schema, &batches)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to concatenate batches: {}", e)))
 }
 
 fn python_datasets_to_batches(
@@ -747,22 +765,34 @@ fn collect_aliases_from_pattern(pattern: &GraphPattern, map: &mut HashMap<String
     }
 }
 
-fn normalize_record_batch(batch: RecordBatch) -> PyResult<RecordBatch> {
-    if batch.schema().metadata().is_empty() {
-        return Ok(batch);
+fn normalize_schema(schema: &SchemaRef) -> SchemaRef {
+    if schema.metadata().is_empty() {
+        return schema.clone();
     }
-
-    // DataFusion expects stable, metadata-free schemas across optimization passes.
-    // Rebuild the schema without the PyArrow-specific metadata to avoid mismatches.
-    let columns = batch.columns().to_vec();
-    let fields = batch
-        .schema()
+    let fields = schema
         .fields()
         .iter()
         .map(|field| (**field).clone())
         .collect::<Vec<_>>();
-    let schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, columns).map_err(|e| {
+    Arc::new(Schema::new(fields))
+}
+
+fn normalize_record_batch(batch: RecordBatch) -> PyResult<RecordBatch> {
+    let schema = normalize_schema(&batch.schema());
+    normalize_record_batch_with_schema(batch, &schema)
+}
+
+fn normalize_record_batch_with_schema(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+) -> PyResult<RecordBatch> {
+    if batch.schema().metadata().is_empty() && batch.schema() == *schema {
+        return Ok(batch);
+    }
+    // DataFusion expects stable, metadata-free schemas across optimization passes.
+    // Rebuild the schema without the PyArrow-specific metadata to avoid mismatches.
+    let columns = batch.columns().to_vec();
+    RecordBatch::try_new(schema.clone(), columns).map_err(|e| {
         PyRuntimeError::new_err(format!("Failed to strip metadata from Arrow batch: {}", e))
     })
 }
@@ -777,10 +807,23 @@ fn is_lance_dataset(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 fn python_any_to_record_batch(value: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
+    let (schema, batches) = python_any_to_batches(value)?;
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
+    if batches.len() == 1 {
+        return Ok(batches.into_iter().next().expect("checked len == 1"));
+    }
+    arrow::compute::concat_batches(&schema, &batches)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to concatenate batches: {}", e)))
+}
+
+fn python_any_to_batches(value: &Bound<'_, PyAny>) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
     use arrow::pyarrow::FromPyArrow;
 
     if let Ok(batch) = RecordBatch::from_pyarrow_bound(value) {
-        return Ok(batch);
+        let schema = batch.schema();
+        return Ok((schema, vec![batch]));
     }
 
     let mut reader = ArrowArrayStreamReader::from_pyarrow_bound(value)?;
@@ -794,12 +837,7 @@ fn python_any_to_record_batch(value: &Bound<'_, PyAny>) -> PyResult<RecordBatch>
         batches.push(batch);
     }
 
-    if batches.is_empty() {
-        return Ok(RecordBatch::new_empty(schema));
-    }
-
-    concat_batches(&schema, &batches)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to concatenate batches: {}", e)))
+    Ok((schema, batches))
 }
 
 fn record_batch_to_python_table(
@@ -827,7 +865,8 @@ fn python_value_to_source(
     value: &Bound<'_, PyAny>,
 ) -> PyResult<EngineSource> {
     if !is_lance_dataset(value)? {
-        return Ok(EngineSource::Arrow(python_dataset_to_batch(value)?));
+        let (schema, batches) = python_dataset_to_batches(value)?;
+        return Ok(EngineSource::from_batches(schema, batches));
     }
     // Datasets opened through a namespace client get credentials vended at runtime;
     // reopening by URI would lose them, so refuse rather than read with the wrong identity.
@@ -1561,7 +1600,8 @@ impl SqlEngine {
             // without a graph it is read into memory, as SqlEngine always did.
             let source = match python_value_to_source(py, &name, &value) {
                 Err(_) if config.is_none() && is_lance_dataset(&value)? => {
-                    EngineSource::Arrow(python_dataset_to_batch(&value)?)
+                    let (schema, batches) = python_dataset_to_batches(&value)?;
+                    EngineSource::from_batches(schema, batches)
                 }
                 source => source?,
             };

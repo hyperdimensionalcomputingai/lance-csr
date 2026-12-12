@@ -9,27 +9,28 @@
 //! index, deletion and transaction files, temporary manifests), so it leaves this
 //! folder alone.
 //!
-//! The file preserves the neighbour and packed edge-row arrays. The offsets are
-//! rebuilt from the source layout when saving and released after a load builds it.
-//! The schema has one `UInt64` column, `values`, and the file is a
-//! sequence of [`ARRAYS`]-many record batches of different lengths, one array each,
-//! for the outgoing then the incoming direction: the source keys (`i64` bit-cast)
-//! in CSR position order, the offsets, the neighbours, then the bases, block headers
-//! and words of the packed edge rows (see [`crate::csr_index::PackedU64`]). Every batch is zstd-compressed. The arrays are
-//! not meant to be read on their own; this module is their only reader.
+//! The file preserves the base CSR's compact in-memory layout: direct 32-bit degrees,
+//! unit-degree keys, compact 32-bit degrees, or wide 64-bit offsets; 32-bit target
+//! deltas or 64-bit target values; and the packed edge-row arrays (see
+//! [`crate::csr_index::PackedU64`]). The schema has one `UInt32` column, `values`, and
+//! the file is a sequence of [`ARRAYS`]-many record batches of different lengths, one
+//! array each, for the outgoing then the incoming direction (64-bit arrays are stored as
+//! little-endian `u32` pairs without copying on little-endian hosts). Every batch is
+//! zstd-compressed. The arrays are not meant to be read on their own; this module is
+//! their only reader.
 //!
 //! The schema metadata records the dataset version, the endpoint columns and fields,
-//! and the fragments the base was built from, so [`edge_changes_since`] can bring an
-//! older file up to date. A file is used only if it parses, every array is well
-//! formed and its endpoint fields match; anything else is ignored and the CSR is
-//! rebuilt.
+//! each direction's compact layout, and the fragments the base was built from, so
+//! [`edge_changes_since`] can bring an older file up to date. A file is used only if it
+//! parses, every array is well formed and its endpoint fields match; anything else is
+//! ignored and the CSR is rebuilt.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, RecordBatch, UInt64Array};
+use arrow::array::{Array, AsArray, RecordBatch, UInt32Array};
 use arrow::buffer::{Buffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Schema, UInt64Type};
+use arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use arrow::ipc::convert::fb_to_schema;
 use arrow::ipc::reader::{read_footer_length, FileDecoder};
 use arrow::ipc::root_as_footer;
@@ -39,15 +40,17 @@ use lance::dataset::Dataset;
 use lance_table::format::Fragment;
 use object_store::path::Path;
 
-use crate::csr_expand::{endpoint_fields, Adjacency, EndpointFields};
-use crate::csr_index::{CsrIndex, PackedU64};
+use crate::csr_expand::{
+    endpoint_fields, Adjacency, DirectionLayout, EndpointFields, PersistedArray,
+    PersistedDirection, PersistedSources,
+};
 use crate::error::{GraphError, Result};
 
 /// Folder at the dataset root that holds the files.
 const DIR: &str = "_lance_csr";
 /// Bumped whenever the layout changes; files of another format are ignored.
-const FORMAT: &str = "3";
-/// Arrays per direction: keys, offsets, neighbours, then the bases, headers and words
+const FORMAT: &str = "4";
+/// Arrays per direction: two source arrays, targets, then the bases, headers and words
 /// of the packed edge rows.
 const ARRAYS: usize = 6;
 
@@ -56,6 +59,7 @@ const KEY_VERSION: &str = "lance_csr.version";
 const KEY_ENDPOINTS: &str = "lance_csr.endpoints";
 const KEY_FIELDS: &str = "lance_csr.fields";
 const KEY_FRAGMENTS: &str = "lance_csr.fragments";
+const KEY_LAYOUTS: &str = "lance_csr.layouts";
 
 /// A base CSR read from a file, with what is needed to bring it up to date.
 pub(crate) struct StoredCsr {
@@ -218,15 +222,17 @@ fn encode(
     incoming: &Adjacency,
 ) -> Result<Vec<u8>> {
     let failed = |e: arrow::error::ArrowError| store_error(format!("Failed to encode CSR: {e}"));
+    let layouts = [outgoing.persist_layout(), incoming.persist_layout()];
     let metadata = HashMap::from([
         (KEY_FORMAT.to_string(), FORMAT.to_string()),
         (KEY_VERSION.to_string(), version.to_string()),
         (KEY_ENDPOINTS.to_string(), to_json(&[src, dst])?),
         (KEY_FIELDS.to_string(), to_json(fields)?),
         (KEY_FRAGMENTS.to_string(), to_json(fragments)?),
+        (KEY_LAYOUTS.to_string(), to_json(&layouts)?),
     ]);
     let schema = Arc::new(Schema::new_with_metadata(
-        vec![Field::new("values", DataType::UInt64, false)],
+        vec![Field::new("values", DataType::UInt32, false)],
         metadata,
     ));
     let options = IpcWriteOptions::default()
@@ -236,8 +242,8 @@ fn encode(
     let mut writer =
         FileWriter::try_new_with_options(&mut bytes, &schema, options).map_err(failed)?;
     for adjacency in [outgoing, incoming] {
-        for array in direction_arrays(adjacency) {
-            let column = Arc::new(UInt64Array::new(array, None));
+        for array in direction_arrays(adjacency.persist_parts()) {
+            let column = Arc::new(UInt32Array::new(array, None));
             let batch = RecordBatch::try_new(schema.clone(), vec![column]).map_err(failed)?;
             writer.write(&batch).map_err(failed)?;
         }
@@ -247,14 +253,68 @@ fn encode(
     Ok(bytes)
 }
 
-/// The [`ARRAYS`] arrays of one direction, shared with the CSR rather than copied
-/// (except the keys, collected from the source-key map).
-fn direction_arrays(adjacency: &Adjacency) -> [ScalarBuffer<u64>; ARRAYS] {
-    let (keys, csr) = adjacency.base_parts();
-    let (offsets, neighbors, edge_rows) = csr.packed();
-    let keys: Vec<u64> = keys.into_iter().map(|k| k as u64).collect();
-    let [rb, rm, rw] = edge_rows.parts();
-    [keys.into(), offsets.clone(), neighbors.clone(), rb, rm, rw]
+/// The [`ARRAYS`] compact arrays of one direction as `UInt32` buffers, sharing the
+/// in-memory buffers without copying on little-endian hosts.
+fn direction_arrays(parts: PersistedDirection) -> [ScalarBuffer<u32>; ARRAYS] {
+    let [rb, rm, rw] = parts.edge_rows;
+    [
+        persisted_to_u32(parts.source_a),
+        persisted_to_u32(parts.source_b),
+        persisted_to_u32(parts.targets),
+        u64_to_u32_buffer(&rb),
+        u64_to_u32_buffer(&rm),
+        u64_to_u32_buffer(&rw),
+    ]
+}
+
+fn persisted_to_u32(array: PersistedArray) -> ScalarBuffer<u32> {
+    match array {
+        PersistedArray::U32(buf) => buf,
+        PersistedArray::U64(buf) => u64_to_u32_buffer(&buf),
+    }
+}
+
+fn u64_to_u32_buffer(buf: &ScalarBuffer<u64>) -> ScalarBuffer<u32> {
+    if buf.is_empty() {
+        return ScalarBuffer::from(Vec::<u32>::new());
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let raw = buf.inner();
+        let bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+        if raw.as_ptr().align_offset(std::mem::align_of::<u32>()) == 0 && raw.len() >= bytes {
+            return ScalarBuffer::new(raw.clone(), 0, buf.len() * 2);
+        }
+    }
+    let mut out = Vec::with_capacity(buf.len() * 2);
+    for &v in buf.iter() {
+        out.push(v as u32);
+        out.push((v >> 32) as u32);
+    }
+    out.into()
+}
+
+fn u32_to_u64_buffer(buf: ScalarBuffer<u32>) -> Option<ScalarBuffer<u64>> {
+    if !buf.len().is_multiple_of(2) {
+        return None;
+    }
+    let count = buf.len() / 2;
+    if count == 0 {
+        return Some(ScalarBuffer::from(Vec::<u64>::new()));
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let raw = buf.inner();
+        let bytes = count.saturating_mul(std::mem::size_of::<u64>());
+        if raw.as_ptr().align_offset(std::mem::align_of::<u64>()) == 0 && raw.len() >= bytes {
+            return Some(ScalarBuffer::new(raw.clone(), 0, count));
+        }
+    }
+    let out: Vec<u64> = buf
+        .chunks_exact(2)
+        .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
+        .collect();
+    Some(out.into())
 }
 
 fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
@@ -286,6 +346,7 @@ fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
     let version = meta(KEY_VERSION)?.parse().map_err(|_| bad(KEY_VERSION))?;
     let fields = from_json(meta(KEY_FIELDS)?)?;
     let fragments = from_json(meta(KEY_FRAGMENTS)?)?;
+    let [out_layout, in_layout]: [DirectionLayout; 2] = from_json(meta(KEY_LAYOUTS)?)?;
 
     let blocks = footer.recordBatches().ok_or_else(|| bad("no batches"))?;
     if blocks.len() != 2 * ARRAYS {
@@ -303,7 +364,7 @@ fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
             .read_record_batch(block, &data)
             .map_err(ipc)?
             .ok_or_else(|| bad("empty batch"))?;
-        let column = batch.column(0).as_primitive_opt::<UInt64Type>();
+        let column = batch.column(0).as_primitive_opt::<UInt32Type>();
         let column = column
             .filter(|c| c.null_count() == 0)
             .ok_or_else(|| bad("array type"))?;
@@ -314,21 +375,34 @@ fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
         version,
         fragments,
         fields,
-        outgoing: decode_direction(arrays).ok_or_else(|| bad("outgoing arrays"))?,
-        incoming: decode_direction(incoming).ok_or_else(|| bad("incoming arrays"))?,
+        outgoing: decode_direction(out_layout, arrays).ok_or_else(|| bad("outgoing arrays"))?,
+        incoming: decode_direction(in_layout, incoming).ok_or_else(|| bad("incoming arrays"))?,
     })
 }
 
-fn decode_direction(arrays: Vec<ScalarBuffer<u64>>) -> Option<Adjacency> {
-    let [keys, offsets, neighbors, rb, rm, rw]: [ScalarBuffer<u64>; ARRAYS] =
-        arrays.try_into().ok()?;
-    let edge_rows = PackedU64::from_parts(neighbors.len(), [rb, rm, rw])?;
-    if keys.len() + 1 != offsets.len() {
-        return None;
-    }
-    let csr = CsrIndex::from_packed(offsets, neighbors, edge_rows)?;
-    let keys: Vec<i64> = keys.iter().map(|&k| k as i64).collect();
-    Adjacency::from_base(&keys, csr)
+fn decode_direction(layout: DirectionLayout, arrays: Vec<ScalarBuffer<u32>>) -> Option<Adjacency> {
+    let [b0, b1, b2, b3, b4, b5]: [ScalarBuffer<u32>; ARRAYS] = arrays.try_into().ok()?;
+    let (source_a, source_b) = match layout.sources {
+        PersistedSources::Direct { .. } => (PersistedArray::U32(b0), PersistedArray::U32(b1)),
+        PersistedSources::Unit | PersistedSources::Compact => (
+            PersistedArray::U64(u32_to_u64_buffer(b0)?),
+            PersistedArray::U32(b1),
+        ),
+        PersistedSources::Wide => (
+            PersistedArray::U64(u32_to_u64_buffer(b0)?),
+            PersistedArray::U64(u32_to_u64_buffer(b1)?),
+        ),
+    };
+    let targets = match layout.target_min {
+        Some(_) => PersistedArray::U32(b2),
+        None => PersistedArray::U64(u32_to_u64_buffer(b2)?),
+    };
+    let edge_rows = [
+        u32_to_u64_buffer(b3)?,
+        u32_to_u64_buffer(b4)?,
+        u32_to_u64_buffer(b5)?,
+    ];
+    Adjacency::from_persisted_parts(layout, source_a, source_b, targets, edge_rows)
 }
 
 fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
@@ -337,4 +411,216 @@ fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
 
 fn to_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|e| store_error(format!("Failed to encode CSR: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+    use arrow::datatypes::Schema;
+
+    async fn build_pair(edges: &[(i64, i64)]) -> (Adjacency, Adjacency) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+        let src = Arc::new(Int64Array::from_iter_values(edges.iter().map(|&(s, _)| s)));
+        let dst = Arc::new(Int64Array::from_iter_values(edges.iter().map(|&(_, d)| d)));
+        let batch = RecordBatch::try_new(schema, vec![src, dst]).unwrap();
+        let out = Adjacency::build_with_address_column(
+            futures::stream::iter([Ok::<_, String>(batch.clone())]),
+            "src",
+            "dst",
+            None,
+        )
+        .await
+        .unwrap();
+        let inc = Adjacency::build_with_address_column(
+            futures::stream::iter([Ok::<_, String>(batch)]),
+            "dst",
+            "src",
+            None,
+        )
+        .await
+        .unwrap();
+        (out, inc)
+    }
+
+    fn collect_neighbors(adj: &Adjacency, keys: &[i64]) -> Vec<(i64, Vec<u64>)> {
+        keys.iter()
+            .map(|&k| {
+                let mut ns = Vec::new();
+                adj.for_each_neighbor(k, |n| ns.push(n));
+                (k, ns)
+            })
+            .collect()
+    }
+
+    fn dummy_fields() -> EndpointFields {
+        [(0, "src".to_string()), (1, "dst".to_string())]
+    }
+
+    #[test]
+    fn u64_u32_buffer_roundtrip_including_slices() {
+        let full: ScalarBuffer<u64> = vec![0u64, 1, 0x0123_4567_89ab_cdef, u64::MAX, 42].into();
+        let sliced = full.slice(1, 3);
+        let as_u32 = u64_to_u32_buffer(&sliced);
+        assert_eq!(as_u32.len(), 6);
+        let back = u32_to_u64_buffer(as_u32).unwrap();
+        assert_eq!(back.as_ref(), sliced.as_ref());
+        assert!(u32_to_u64_buffer(ScalarBuffer::from(vec![1u32, 2, 3])).is_none());
+    }
+
+    #[tokio::test]
+    async fn format4_roundtrips_dense_sparse_negative_and_empty() {
+        // Dense Direct + Narrow, plus negative keys and holes.
+        let dense_edges = vec![(-10, 100), (-10, 102), (-8, 101), (-7, 100)];
+        let (out, inc) = build_pair(&dense_edges).await;
+        assert!(matches!(
+            out.persist_layout().sources,
+            PersistedSources::Direct { min: -10, count: 3 }
+        ));
+        assert_eq!(out.persist_layout().target_min, Some(100));
+
+        let encoded = encode(7, "src", "dst", &dummy_fields(), &[], &out, &inc).unwrap();
+        let decoded = decode(Buffer::from(encoded), "src", "dst").unwrap();
+        assert_eq!(decoded.version, 7);
+        assert_eq!(
+            collect_neighbors(&decoded.outgoing, &[-11, -10, -9, -8, -7, -6]),
+            collect_neighbors(&out, &[-11, -10, -9, -8, -7, -6])
+        );
+        assert_eq!(
+            collect_neighbors(&decoded.incoming, &[99, 100, 101, 102, 103]),
+            collect_neighbors(&inc, &[99, 100, 101, 102, 103])
+        );
+
+        // Sparse Ranges + Wide targets (> u32::MAX span).
+        let sparse_edges = vec![
+            (i64::MIN, i64::MAX),
+            (i64::MIN, 0),
+            (1_000_000_000_000, -1),
+            (9_000_000_000_000, i64::MIN),
+        ];
+        let (out, inc) = build_pair(&sparse_edges).await;
+        assert_eq!(out.persist_layout().sources, PersistedSources::Compact);
+        assert_eq!(out.persist_layout().target_min, None);
+
+        let encoded = encode(2, "src", "dst", &dummy_fields(), &[], &out, &inc).unwrap();
+        let decoded = decode(Buffer::from(encoded), "src", "dst").unwrap();
+        let probe = [
+            i64::MIN,
+            -1,
+            0,
+            1_000_000_000_000,
+            9_000_000_000_000,
+            i64::MAX,
+        ];
+        assert_eq!(
+            collect_neighbors(&decoded.outgoing, &probe),
+            collect_neighbors(&out, &probe)
+        );
+        assert_eq!(
+            collect_neighbors(&decoded.incoming, &probe),
+            collect_neighbors(&inc, &probe)
+        );
+
+        // Empty graph.
+        let (out, inc) = build_pair(&[]).await;
+        let encoded = encode(1, "src", "dst", &dummy_fields(), &[], &out, &inc).unwrap();
+        let decoded = decode(Buffer::from(encoded), "src", "dst").unwrap();
+        assert_eq!(decoded.outgoing.num_sources(), 0);
+        assert_eq!(decoded.incoming.num_sources(), 0);
+    }
+
+    #[test]
+    fn from_persisted_parts_rejects_malformed_layouts() {
+        let empty_rows = || {
+            [
+                ScalarBuffer::from(Vec::<u64>::new()),
+                ScalarBuffer::from(Vec::<u64>::new()),
+                ScalarBuffer::from(Vec::<u64>::new()),
+            ]
+        };
+        let two_rows = crate::csr_index::PackedU64::pack(&[0, 1]).parts();
+
+        // Direct with leading/trailing zero degree rejected.
+        let bad_direct = DirectionLayout {
+            sources: PersistedSources::Direct { min: 0, count: 2 },
+            target_min: Some(0),
+            edges: 2,
+        };
+        assert!(Adjacency::from_persisted_parts(
+            bad_direct,
+            PersistedArray::U32(vec![0, 1, 1].into()),
+            PersistedArray::U32(Vec::<u32>::new().into()),
+            PersistedArray::U32(vec![10, 20].into()),
+            two_rows.clone(),
+        )
+        .is_none());
+
+        // Direct with wrong non-empty count rejected.
+        assert!(Adjacency::from_persisted_parts(
+            bad_direct,
+            PersistedArray::U32(vec![2].into()),
+            PersistedArray::U32(Vec::<u32>::new().into()),
+            PersistedArray::U32(vec![10, 20].into()),
+            two_rows.clone(),
+        )
+        .is_none());
+
+        // Direct with overflowing degree sum rejected.
+        assert!(Adjacency::from_persisted_parts(
+            bad_direct,
+            PersistedArray::U32(vec![u32::MAX, 1].into()),
+            PersistedArray::U32(Vec::<u32>::new().into()),
+            PersistedArray::U32(vec![10, 20].into()),
+            two_rows.clone(),
+        )
+        .is_none());
+
+        // Compact with duplicate keys rejected.
+        let compact = DirectionLayout {
+            sources: PersistedSources::Compact,
+            target_min: Some(0),
+            edges: 2,
+        };
+        assert!(Adjacency::from_persisted_parts(
+            compact,
+            PersistedArray::U64(vec![5, 5].into()),
+            PersistedArray::U32(vec![1, 1].into()),
+            PersistedArray::U32(vec![1, 2].into()),
+            two_rows.clone(),
+        )
+        .is_none());
+
+        // Unit with mismatched edge count rejected.
+        let unit = DirectionLayout {
+            sources: PersistedSources::Unit,
+            target_min: None,
+            edges: 2,
+        };
+        assert!(Adjacency::from_persisted_parts(
+            unit,
+            PersistedArray::U64(vec![5].into()),
+            PersistedArray::U32(Vec::<u32>::new().into()),
+            PersistedArray::U64(vec![1, 2].into()),
+            two_rows,
+        )
+        .is_none());
+
+        // Direct with zero count rejected.
+        let empty_direct = DirectionLayout {
+            sources: PersistedSources::Direct { min: 0, count: 0 },
+            target_min: None,
+            edges: 0,
+        };
+        assert!(Adjacency::from_persisted_parts(
+            empty_direct,
+            PersistedArray::U32(vec![0, 0].into()),
+            PersistedArray::U32(Vec::<u32>::new().into()),
+            PersistedArray::U64(Vec::<u64>::new().into()),
+            empty_rows(),
+        )
+        .is_none());
+    }
 }

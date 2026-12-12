@@ -65,7 +65,10 @@ fn layouts(keys: &[i64], offsets: &[u64], neighbours: &[u64]) -> Vec<Adjacency> 
         .unwrap()
     };
     let ranges = CsrBase::with_layout(keys, csr(), false).unwrap();
-    assert!(matches!(ranges.sources, Sources::Ranges(_)));
+    assert!(matches!(
+        ranges.sources,
+        Sources::Ranges(_) | Sources::Direct { .. }
+    ));
     // The layout for over four billion edges, without allocating them.
     let wide = CsrBase {
         sources: Sources::Wide {
@@ -76,7 +79,7 @@ fn layouts(keys: &[i64], offsets: &[u64], neighbours: &[u64]) -> Vec<Adjacency> 
                 .collect(),
             offsets: offsets.to_vec().into(),
         },
-        neighbors: neighbours.to_vec().into(),
+        neighbors: Targets::Wide(neighbours.to_vec().into()),
         edge_rows: rows.clone(),
         max_degree: 0,
     };
@@ -200,6 +203,33 @@ fn bitmaps_are_chosen_only_for_many_clustered_keys() {
     assert!(matches!(adjacency.base.sources, Sources::Ranges(_)));
 }
 
+#[tokio::test]
+async fn compact_targets_and_direct_sources_preserve_boundaries_and_deltas() {
+    let end = i64::from(u32::MAX) - 2;
+    let stream = edge_stream(
+        vec![Some(-2), Some(-4), Some(-2)],
+        vec![Some(end), Some(-2), Some(end)],
+    );
+    let base = Adjacency::build(stream, "src", "dst").await.unwrap();
+    assert!(matches!(base.base.sources, Sources::Direct { .. }));
+    assert!(matches!(base.base.neighbors, Targets::Narrow { .. }));
+    let (keys, packed) = base.base_parts();
+    assert_eq!(keys, [-4, -2]);
+    let restored = Adjacency::from_base(&keys, packed).unwrap();
+    assert_eq!(restored.num_sources(), 2);
+    for k in [-5, -3, -1, i64::MIN, i64::MAX] {
+        assert!(neighbors(&restored, k).is_empty());
+    }
+    let updated = restored.with_changes(&[(-3, i64::MAX, 4), (-2, i64::MIN, 5)], &rows([0]));
+    assert_eq!(neighbors(&updated, -4), [-2]);
+    assert_eq!(neighbors(&updated, -3), [i64::MAX]);
+    assert_eq!(neighbors(&updated, -2), [i64::MIN, end]);
+    assert_eq!(neighbors(&restored, -2), [end, end]);
+    let wide_stream = edge_stream(vec![Some(0), Some(1)], vec![Some(end + 1), Some(-2)]);
+    let wide = Adjacency::build(wide_stream, "src", "dst").await.unwrap();
+    assert!(matches!(wide.base.neighbors, Targets::Wide(_)));
+}
+
 #[test]
 fn packed_ranges_preserve_the_full_u32_boundary() {
     let end = u64::from(u32::MAX);
@@ -209,7 +239,7 @@ fn packed_ranges_preserve_the_full_u32_boundary() {
                 .into_iter()
                 .collect(),
         ),
-        neighbors: Vec::new().into(),
+        neighbors: Targets::Wide(Vec::new().into()),
         edge_rows: PackedU64::pack(&[]),
         max_degree: 0,
     };
@@ -1179,7 +1209,59 @@ async fn target_columns_read_once_match_fetches_by_row_id() {
             }
         }
         assert!(scanned.take(&[u64::MAX], &[2]).is_err());
+        assert!(scanned
+            .take(&[], &[1, 2])
+            .unwrap()
+            .iter()
+            .all(|a| a.is_empty()));
     }
+}
+
+#[tokio::test]
+async fn multi_batch_memory_tables_match_single_batch() {
+    use arrow::array::StringArray;
+
+    let make = |ids: Vec<i64>, names: Vec<&str>| {
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+            ("name", Arc::new(StringArray::from(names)) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let b0 = make(vec![10, 20], vec!["a", "b"]);
+    let b_empty = make(vec![], vec![]);
+    let b1 = make(vec![30, 40, 50], vec!["c", "d", "e"]);
+    let schema = b0.schema();
+    let nodes = NodeRows::from_batches(
+        schema.clone(),
+        vec![b0.clone(), b_empty.clone(), b1.clone()],
+        "id",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(nodes.num_rows(), 5);
+    let positions: Vec<u64> = [50, 10, 30, 50, 20]
+        .iter()
+        .map(|&id| nodes.position(id).unwrap())
+        .collect();
+    assert_eq!(positions, vec![4, 0, 2, 4, 1]);
+    let taken = nodes.take(&positions, &[1]).await.unwrap();
+    let got: Vec<&str> = taken[0]
+        .as_string::<i32>()
+        .iter()
+        .map(|v| v.unwrap())
+        .collect();
+    assert_eq!(got, vec!["e", "a", "c", "e", "b"]);
+    assert!(nodes.take(&[5], &[1]).await.is_err());
+
+    let edges = EdgeRows::from_batches(schema, vec![b0, b_empty, b1]);
+    let all = edges.read_all().await.unwrap();
+    assert_eq!(all.num_rows(), 5);
+    let edge_taken = edges.take(&[4, 1], &[0, 1]).await.unwrap();
+    assert_eq!(
+        edge_taken[0].as_primitive::<Int64Type>().values(),
+        &[50, 20]
+    );
 }
 
 #[tokio::test]

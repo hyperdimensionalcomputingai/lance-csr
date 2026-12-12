@@ -41,6 +41,89 @@ use crate::error::{GraphError, Result};
 
 type FastMap<K, V> = HashMap<K, V, RandomState>;
 
+const ABSENT_ID: u32 = u32::MAX;
+const EDGE_CHUNK: usize = 65_536;
+
+/// Estimated allocated bytes of a `FastMap<i64, u32>` (`hashbrown` buckets × 13 B).
+fn id_map_bytes(entries: usize) -> usize {
+    let min_buckets = entries.saturating_mul(8).div_ceil(7).max(8);
+    let buckets = min_buckets
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    buckets.saturating_mul(13)
+}
+
+/// Compact node-key -> dense-id (`0..n`, `< u32::MAX`) lookup for one label.
+enum IdMap {
+    /// Flat array indexed by `key - min` for dense integer keys; `ABSENT_ID` marks holes.
+    Slots { min: i64, ids: Vec<u32> },
+    /// Hash map fallback for sparse or wide key ranges.
+    Map(FastMap<i64, u32>),
+}
+
+impl IdMap {
+    /// Build a key -> dense-id map for `keys`, assigning `start + i`.
+    /// Returns `Err(key)` on the first duplicate key in scan order.
+    fn build(keys: &[i64], start: u64) -> std::result::Result<Self, i64> {
+        if keys.is_empty() {
+            return Ok(Self::Map(FastMap::default()));
+        }
+        let (mut min, mut max) = (keys[0], keys[0]);
+        for &k in &keys[1..] {
+            min = min.min(k);
+            max = max.max(k);
+        }
+        let dense_span = usize::try_from(max.abs_diff(min))
+            .ok()
+            .and_then(|d| d.checked_add(1))
+            .filter(|&span| {
+                span.checked_mul(std::mem::size_of::<u32>())
+                    .is_some_and(|bytes| bytes <= id_map_bytes(keys.len()))
+            });
+        if let Some(span) = dense_span {
+            let mut ids = vec![ABSENT_ID; span];
+            for (i, &key) in keys.iter().enumerate() {
+                let slot = key.abs_diff(min) as usize;
+                if ids[slot] != ABSENT_ID {
+                    return Err(key);
+                }
+                ids[slot] = (start + i as u64) as u32;
+            }
+            return Ok(Self::Slots { min, ids });
+        }
+        let mut map = FastMap::with_capacity_and_hasher(keys.len(), RandomState::default());
+        for (i, &key) in keys.iter().enumerate() {
+            if map.insert(key, (start + i as u64) as u32).is_some() {
+                return Err(key);
+            }
+        }
+        Ok(Self::Map(map))
+    }
+
+    #[inline(always)]
+    fn get(&self, key: i64) -> Option<u32> {
+        match self {
+            Self::Slots { min, ids } => {
+                if key < *min {
+                    return None;
+                }
+                let slot = key.abs_diff(*min);
+                let id = *ids.get(usize::try_from(slot).ok()?)?;
+                (id != ABSENT_ID).then_some(id)
+            }
+            Self::Map(map) => map.get(&key).copied(),
+        }
+    }
+}
+
+/// Per-row outcome of parallel endpoint mapping in [`EdgeBuilder::add`].
+#[derive(Clone, Copy)]
+enum MappedEdge {
+    Skip,
+    Drop,
+    Edge(u32, u32),
+}
+
 /// A graph as dense CSR arrays; see [`crate::CypherEngine::export_graph`].
 #[derive(Debug, Clone)]
 pub struct GraphExport {
@@ -287,10 +370,16 @@ pub(crate) async fn export_graph(
         }
     }
 
-    // Node keys -> dense ids, one map per label.
-    let mut node_keys: Vec<i64> = Vec::new();
+    // Node keys -> dense ids, one compact lookup per label.
+    let mut expected_nodes = 0usize;
+    for label in &labels {
+        let source = find_source(label)
+            .ok_or_else(|| config_error(format!("No dataset registered for '{label}'")))?;
+        expected_nodes = expected_nodes.saturating_add(source.num_rows(label).await.unwrap_or(0));
+    }
+    let mut node_keys: Vec<i64> = Vec::with_capacity(expected_nodes);
     let mut label_ranges = Vec::with_capacity(labels.len());
-    let mut maps: Vec<FastMap<i64, u64>> = Vec::with_capacity(labels.len());
+    let mut maps: Vec<IdMap> = Vec::with_capacity(labels.len());
     for label in &labels {
         let mapping = config.get_node_mapping(label).expect("resolved above");
         let source = find_source(label)
@@ -303,22 +392,24 @@ pub(crate) async fn export_graph(
                 mapping.id_field
             )));
         }
-        let start = node_keys.len() as u64;
-        let mut map = FastMap::default();
+        let start = node_keys.len();
         let mut stream = source.scan_columns(&[mapping.id_field.as_str()]).await?;
         while let Some(batch) = stream.next().await {
             let keys = int64(batch?.column(0), &mapping.id_field, label)?;
-            for key in keys.iter().flatten() {
-                let id = node_keys.len() as u64;
-                if map.insert(key, id).is_some() {
-                    return Err(exec_error(format!(
-                        "Node key {key} appears twice in '{label}'; the export needs unique keys"
-                    )));
-                }
-                node_keys.push(key);
-            }
+            node_keys.extend(keys.iter().flatten());
         }
-        label_ranges.push((label.clone(), start, node_keys.len() as u64));
+        if node_keys.len() as u64 > u64::from(u32::MAX) {
+            return Err(exec_error(format!(
+                "{} nodes is more than the export supports",
+                node_keys.len()
+            )));
+        }
+        let map = IdMap::build(&node_keys[start..], start as u64).map_err(|key| {
+            exec_error(format!(
+                "Node key {key} appears twice in '{label}'; the export needs unique keys"
+            ))
+        })?;
+        label_ranges.push((label.clone(), start as u64, node_keys.len() as u64));
         maps.push(map);
     }
     let n = node_keys.len() as u64;
@@ -357,6 +448,7 @@ pub(crate) async fn export_graph(
             edges.add(&s, &d, src_map, dst_map, w.as_ref(), constant);
         }
     }
+    drop(maps);
     Ok(edges.finish(Int64Array::from(node_keys), label_ranges, combine))
 }
 
@@ -522,11 +614,14 @@ pub(crate) fn export_rows(
         keys.par_sort_unstable();
         keys.dedup();
         let start = node_keys.len() as u64;
-        let mut map = FastMap::with_capacity_and_hasher(keys.len(), RandomState::default());
-        for &key in keys.iter() {
-            map.insert(key, node_keys.len() as u64);
-            node_keys.push(key);
+        node_keys.extend_from_slice(keys);
+        if node_keys.len() as u64 > u64::from(u32::MAX) {
+            return Err(exec_error(format!(
+                "{} nodes is more than the export supports",
+                node_keys.len()
+            )));
         }
+        let map = IdMap::build(keys, start).expect("deduped keys are unique");
         if let Some(label) = label {
             label_ranges.push((label.clone(), start, node_keys.len() as u64));
         }
@@ -549,6 +644,7 @@ pub(crate) fn export_rows(
     };
     let mut builder = EdgeBuilder::new(n, directed, weights.is_some(), rows.num_rows());
     builder.add(s, d, src_map, dst_map, weight.as_ref(), constant);
+    drop(maps);
     let combine = weights.map(|w| w.combine).unwrap_or_default();
     Ok(builder.finish(Int64Array::from(node_keys), label_ranges, combine))
 }
@@ -565,6 +661,7 @@ struct EdgeBuilder {
     weighted: bool,
     out: Vec<u64>,
     out_w: Vec<(u64, f64)>,
+    chunk: Vec<MappedEdge>,
     dropped: u64,
 }
 
@@ -580,6 +677,7 @@ impl EdgeBuilder {
             weighted,
             out: Vec::with_capacity(keys),
             out_w: Vec::with_capacity(pairs),
+            chunk: Vec::new(),
             dropped: 0,
         }
     }
@@ -591,42 +689,53 @@ impl EdgeBuilder {
         &mut self,
         s: &Int64Array,
         d: &Int64Array,
-        src_map: &FastMap<i64, u64>,
-        dst_map: &FastMap<i64, u64>,
+        src_map: &IdMap,
+        dst_map: &IdMap,
         w: Option<&Float64Array>,
         constant: f64,
     ) {
-        let pairs: Vec<Option<(u64, u64, usize)>> = (0..s.len())
-            .into_par_iter()
-            .with_min_len(4096)
-            .filter(|&i| s.is_valid(i) && d.is_valid(i))
-            .map(|i| {
-                // A null weight drops the edge, as a missing endpoint does: no weight
-                // is a safe stand-in for an unknown one.
-                if w.is_some_and(|w| w.is_null(i)) {
-                    return None;
-                }
-                Some((*src_map.get(&s.value(i))?, *dst_map.get(&d.value(i))?, i))
-            })
-            .collect();
         let n = self.n;
-        for pair in pairs {
-            let Some((a, b, i)) = pair else {
-                self.dropped += 1;
-                continue;
-            };
-            // A self-loop's reverse is itself; adding it would count its weight twice.
-            let reverse = !self.directed && a != b;
-            if self.weighted {
-                let w = w.map_or(constant, |w| w.value(i));
-                self.out_w.push((a * n + b, w));
-                if reverse {
-                    self.out_w.push((b * n + a, w));
-                }
-            } else {
-                self.out.push(a * n + b);
-                if reverse {
-                    self.out.push(b * n + a);
+        for chunk_start in (0..s.len()).step_by(EDGE_CHUNK) {
+            let chunk_end = (chunk_start + EDGE_CHUNK).min(s.len());
+            (chunk_start..chunk_end)
+                .into_par_iter()
+                .with_min_len(4096)
+                .map(|i| {
+                    if s.is_null(i) || d.is_null(i) {
+                        return MappedEdge::Skip;
+                    }
+                    // A null weight drops the edge, as a missing endpoint does: no weight
+                    // is a safe stand-in for an unknown one.
+                    if w.is_some_and(|w| w.is_null(i)) {
+                        return MappedEdge::Drop;
+                    }
+                    match (src_map.get(s.value(i)), dst_map.get(d.value(i))) {
+                        (Some(a), Some(b)) => MappedEdge::Edge(a, b),
+                        _ => MappedEdge::Drop,
+                    }
+                })
+                .collect_into_vec(&mut self.chunk);
+            for (offset, &entry) in self.chunk.iter().enumerate() {
+                match entry {
+                    MappedEdge::Skip => {}
+                    MappedEdge::Drop => self.dropped += 1,
+                    MappedEdge::Edge(a, b) => {
+                        let (a, b) = (u64::from(a), u64::from(b));
+                        // A self-loop's reverse is itself; adding it would count its weight twice.
+                        let reverse = !self.directed && a != b;
+                        if self.weighted {
+                            let weight = w.map_or(constant, |w| w.value(chunk_start + offset));
+                            self.out_w.push((a * n + b, weight));
+                            if reverse {
+                                self.out_w.push((b * n + a, weight));
+                            }
+                        } else {
+                            self.out.push(a * n + b);
+                            if reverse {
+                                self.out.push(b * n + a);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -634,11 +743,12 @@ impl EdgeBuilder {
 
     /// Sort, deduplicate (combining weights by `combine`) and build the CSR arrays.
     fn finish(
-        self,
+        mut self,
         node_keys: Int64Array,
         label_ranges: Vec<(String, u64, u64)>,
         combine: CombineEdges,
     ) -> GraphExport {
+        self.chunk = Vec::new();
         let (n, directed) = (self.n, self.directed);
         let (out_indptr, out_indices, out_weights) = if self.weighted {
             drop(self.out);
@@ -1858,6 +1968,30 @@ mod tests {
                 .values()
                 .all(|s| *s == DatasetOptimizeStats::default()),
             "{again:?}"
+        );
+    }
+
+    #[test]
+    fn id_map_slots_and_map_handle_holes_duplicates_and_wide_keys() {
+        let dense = IdMap::build(&[-5, -2, -4], 10).unwrap();
+        assert!(matches!(dense, IdMap::Slots { min: -5, .. }));
+        assert_eq!(dense.get(-6), None);
+        assert_eq!(dense.get(-5), Some(10));
+        assert_eq!(dense.get(-4), Some(12));
+        assert_eq!(dense.get(-3), None);
+        assert_eq!(dense.get(-2), Some(11));
+        assert_eq!(dense.get(-1), None);
+        assert_eq!(IdMap::build(&[-5, -2, -5], 0).err(), Some(-5));
+
+        let wide = IdMap::build(&[i64::MIN, 0, i64::MAX], 3).unwrap();
+        assert!(matches!(wide, IdMap::Map(_)));
+        assert_eq!(wide.get(i64::MIN), Some(3));
+        assert_eq!(wide.get(0), Some(4));
+        assert_eq!(wide.get(i64::MAX), Some(5));
+        assert_eq!(wide.get(1), None);
+        assert_eq!(
+            IdMap::build(&[i64::MIN, i64::MAX, i64::MAX], 0).err(),
+            Some(i64::MAX)
         );
     }
 }

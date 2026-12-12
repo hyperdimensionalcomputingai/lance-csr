@@ -29,12 +29,17 @@ async fn sf1_memory_ledger() {
             // per-source entry, 25 for a 64-key bitmap, plus the wide layout's offsets.
             let buckets = |capacity: usize| capacity / 7 * 8;
             let (layout, source_bytes) = match &adj.base.sources {
+                Sources::Direct { offsets, .. } => ("direct", offsets.len() * 4),
                 Sources::Ranges(map) => ("ranges", buckets(map.capacity()) * 17),
                 Sources::Wide { positions, offsets } => (
                     "wide",
                     buckets(positions.capacity()) * 17 + offsets.len() * 8,
                 ),
                 Sources::Bitmap(bitmaps) => ("bitmap", buckets(bitmaps.capacity()) * 25),
+            };
+            let neighbor_bytes = match &adj.base.neighbors {
+                Targets::Wide(values) => values.len() * 8,
+                Targets::Narrow { deltas, .. } => deltas.len() * 4,
             };
             println!(
                 "LEDGER,{},{},{},{},{},{},{}",
@@ -43,7 +48,7 @@ async fn sf1_memory_ledger() {
                 adj.num_sources(),
                 layout,
                 source_bytes,
-                adj.base.neighbors.len() * 8,
+                neighbor_bytes,
                 adj.base.edge_rows.size_bytes(),
             );
         }
