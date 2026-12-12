@@ -66,6 +66,25 @@ fn all_columns(plan: &LogicalPlan) -> Vec<usize> {
 /// columns its extension nodes add dropped.
 #[recursive::recursive]
 fn prune(plan: LogicalPlan, required: &[usize]) -> DFResult<Transformed<LogicalPlan>> {
+    // DataFusion can insert a column-only projection between a CSR hop and
+    // its edge-identity filter. Once late_lookup moves a wide column above
+    // the sort, do not keep fetching it just to pass it through that projection.
+    if let LogicalPlan::Projection(p) = &plan {
+        if required.len() < p.expr.len()
+            && p.expr.iter().all(|e| matches!(e, Expr::Column(_)))
+            && matches!(p.input.as_ref(), LogicalPlan::Extension(ext) if ext.node.as_any().is::<CsrExpandNode>())
+        {
+            let columns = p
+                .expr
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| required.contains(i))
+                .map(|(_, e)| e.clone())
+                .collect();
+            let narrowed = LogicalPlan::Projection(Projection::try_new(columns, p.input.clone())?);
+            return Ok(Transformed::yes(prune_inputs(narrowed, &[])?.data));
+        }
+    }
     match prune_outputs(&plan, required)? {
         // A lookup none of whose columns is read was replaced by its input, which may
         // itself be an extension node: visit it as a new node.
@@ -630,6 +649,19 @@ mod tests {
             panic!("the projection moves above the sort")
         };
         assert!(matches!(top.input.as_ref(), LogicalPlan::Extension(_)));
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_projection_does_not_pin_wide_hop_columns() {
+        let projected = LogicalPlanBuilder::from(hop_to_b().await)
+            .project(vec![col("b__id"), col("b__name")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = pruned(return_sorted(projected, "b.id", Some(1)));
+        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
+        assert_eq!(hop_columns(&plan), ["b__id"]);
+        assert!(!prune_plan(plan).unwrap().transformed);
     }
 
     #[tokio::test]

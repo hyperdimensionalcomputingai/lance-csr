@@ -20,15 +20,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 impl DataFusionPlanner {
-    /// A path without a path variable whose variable-length segment shares a relationship
-    /// type with another segment (`(a)-[:R*1..2]-(f)-[:R]-(g)`). The segments must not
-    /// share an edge, so they are planned as one trail instead of separate expansions: a
-    /// CSR walk seeded at each start row ([`TrailWalkNode`]) when every type and label is
-    /// indexed and no segment filters relationship properties, otherwise one chain of
-    /// joins per combination of segment lengths ([`Self::build_trail_chain`]). Either way
-    /// the work follows the rows' start nodes; no edge inventory is built.
-    ///
-    /// If the combined chain would be too wide, plan each segment independently.
+    /// Plan overlapping segments of an unnamed path as a single trail.
+    /// Variable-length segments can share a CSR walk ([`TrailWalkNode`]).
+    /// Fixed chains retain individual CSR expansions with edge row IDs.
+    /// Without suitable indexes, [`Self::build_trail_chain`] builds a join
+    /// branch for each combination of segment lengths.
     fn build_overlapping_trail(
         &self,
         ctx: &PlanningContext,
@@ -78,7 +74,11 @@ impl DataFusionPlanner {
             &start_label,
             &path.start_node.properties,
         )?;
-        let walked = self.try_build_trail_walk(&input, [&start, &start_label], path, &ends)?;
+        let walked = if segments.iter().all(|s| s.relationship.length.is_none()) {
+            None // Fixed chains can retain per-hop CSR lookups and target filters.
+        } else {
+            self.try_build_trail_walk(&input, [&start, &start_label], path, &ends)?
+        };
         let mut plan = match walked {
             Some(plan) => plan,
             None => {

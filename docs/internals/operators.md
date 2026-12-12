@@ -337,6 +337,13 @@ Additional planning and schema details:
 
 ### Trails across segments of an unnamed path
 
+In an unnamed chain of three or more fixed hops with repeated relationship types, the planner tracks
+edge occurrences when the relationships are anonymous and the boundary labels resolve. After type
+alternatives are resolved, each `CsrExpandExec` for a repeated type emits its edge row ID alongside
+the requested columns. The next hop of that type excludes the IDs already used by the trail. If any
+hop cannot use the required indexes, the whole chain uses joins so all comparisons use the same
+source of row IDs.
+
 For an unnamed path such as `(p)-[:KNOWS*1..2]-(f)-[:KNOWS]-(g)`, the final hop must exclude edge occurrences
 already used by the first segment:
 

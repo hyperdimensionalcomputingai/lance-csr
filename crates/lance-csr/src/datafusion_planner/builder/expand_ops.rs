@@ -246,6 +246,7 @@ impl DataFusionPlanner {
                 direction,
                 target_lookup,
                 relationship_variable.is_some(),
+                None,
             )?
         } else {
             None
@@ -435,7 +436,7 @@ impl DataFusionPlanner {
     /// scan would use, so the target join that follows is unchanged. A named
     /// relationship (`named`) also gets its other columns, fetched by edge row.
     #[allow(clippy::too_many_arguments)]
-    fn try_build_csr_expand(
+    pub(super) fn try_build_csr_expand(
         &self,
         left_plan: &LogicalPlan,
         rel_alias: &str,
@@ -445,6 +446,7 @@ impl DataFusionPlanner {
         direction: &RelationshipDirection,
         target: Option<crate::csr_expand::TargetLookup>,
         named: bool,
+        edge_row: Option<&str>,
     ) -> Result<Option<LogicalPlan>> {
         use crate::csr_expand::{is_supported_id_type, CsrExpandNode, EdgeLookup};
         use datafusion::logical_expr::Extension;
@@ -511,11 +513,16 @@ impl DataFusionPlanner {
                 .with_name(qualify_column(rel_alias, f.name()))
                 .with_nullable(true)
         };
-        let node = CsrExpandNode::try_new(
+        let node = CsrExpandNode::with_endpoints(
             left_plan.clone(),
             key_column.to_string(),
-            output(&key_field),
-            output(&neighbor_field),
+            [
+                Some(output(&key_field)),
+                Some(output(&neighbor_field)),
+                edge_row.map(|name| {
+                    arrow_schema::Field::new(name, arrow_schema::DataType::UInt64, false)
+                }),
+            ],
             adjacency,
             target,
             edge,
@@ -583,7 +590,10 @@ impl DataFusionPlanner {
     }
 
     /// Mark a freshly built CSR expansion as a closing edge on `bound_target`.
-    fn with_closing_column(plan: LogicalPlan, bound_target: String) -> Result<LogicalPlan> {
+    pub(super) fn with_closing_column(
+        plan: LogicalPlan,
+        bound_target: String,
+    ) -> Result<LogicalPlan> {
         use crate::csr_expand::CsrExpandNode;
         use datafusion::logical_expr::Extension;
 
@@ -601,7 +611,7 @@ impl DataFusionPlanner {
 
     /// A fused target lookup for `target_variable`, if a node index exists for its
     /// label and the variable is not already bound (reuse needs the join's filter).
-    fn csr_target_lookup(
+    pub(super) fn csr_target_lookup(
         &self,
         cat: &Arc<dyn crate::GraphSourceCatalog>,
         left_plan: &LogicalPlan,

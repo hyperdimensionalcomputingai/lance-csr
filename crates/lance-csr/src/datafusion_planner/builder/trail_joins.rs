@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The lance-csr Authors
 
-//! Relational fallback for variable-length segments: one variable-length relationship, or a
-//! chain of segments that must not share an edge, unrolled into one branch of joins per
-//! combination of hop sequences. The stored endpoints and an occurrence number among
-//! parallel edges distinguish a hop from earlier hops of the same type.
+//! Plan a chain of hops that cannot reuse an edge. Fixed chains can carry
+//! edge row IDs through CSR expansions. The join fallback uses a branch per
+//! hop sequence with stored row IDs or occurrence numbers among parallel edges.
 
 use crate::ast::{PropertyValue, RelationshipDirection};
 use crate::case_insensitive::{qualify_column, EqIgnoreCase};
@@ -99,6 +98,21 @@ impl DataFusionPlanner {
                     })
             })
             .expect("an unused prefix");
+        if self.adjacency.is_some()
+            && segments.len() >= 3
+            && end_properties.is_empty()
+            && segments
+                .iter()
+                .all(|s| s.range == [1, 1] && s.properties.is_empty())
+        {
+            if let Some(plan) =
+                self.fixed_csr_chain(input, [start, start_label], segments, &prefix)?
+            {
+                // As in a regular expansion, leave internal columns for projection
+                // pruning. An extra projection here blocks late top-k lookups.
+                return Ok(Some(plan));
+            }
+        }
         let projection = self.chain_projection(input, start, segments)?;
         let no_properties = HashMap::new();
         let mut choice = vec![0_usize; segments.len()];
@@ -192,6 +206,100 @@ impl DataFusionPlanner {
         )
         .map_err(|e| self.plan_error("Failed to union trail branches", e))?;
         Ok(Some(LogicalPlan::Union(union)))
+    }
+
+    fn exclude_used_edges(
+        &self,
+        mut builder: LogicalPlanBuilder,
+        rank: String,
+        walked: &mut Vec<Expr>,
+    ) -> Result<LogicalPlanBuilder> {
+        let edge = col(Column::new_unqualified(rank));
+        if let Some(repeated) = walked
+            .iter()
+            .map(|prior| edge.clone().eq(prior.clone()))
+            .reduce(Expr::or)
+        {
+            builder = builder
+                .filter(!repeated)
+                .map_err(|e| self.plan_error("Failed to filter repeated relationships", e))?;
+        }
+        walked.push(edge);
+
+        Ok(builder)
+    }
+
+    /// Use one identity space throughout the chain. If any hop lacks a CSR
+    /// lookup, fall back to the occurrence-aware joins for the entire path.
+    fn fixed_csr_chain(
+        &self,
+        input: &LogicalPlan,
+        start: [&str; 2],
+        segments: &[ChainSegment],
+        prefix: &str,
+    ) -> Result<Option<LogicalPlan>> {
+        let cat = self.get_catalog()?;
+        let mut plan = input.clone();
+        let [mut source, mut label] = start;
+        let mut histories = HashMap::<String, Vec<Expr>>::new();
+        for (i, segment) in segments.iter().enumerate() {
+            let [kind] = segment.types else {
+                return Ok(None);
+            };
+            let mapping = self.get_relationship_mapping(kind)?;
+            let Some(rel) = cat.relationship_source(mapping.table_name()) else {
+                return Ok(None);
+            };
+            let Some(from) = self.config.get_node_mapping(label) else {
+                return Ok(None);
+            };
+            let Some(to) = self.config.get_node_mapping(segment.end_label) else {
+                return Ok(None);
+            };
+            let end_key = qualify_column(segment.end, &to.id_field);
+            let closing = plan.schema().has_column_with_unqualified_name(&end_key);
+            let target = self.csr_target_lookup(cat, &plan, segment.end, segment.end_label, to);
+            if !closing && target.is_none() {
+                return Ok(None);
+            }
+            let alias = format!("{prefix}r{i}");
+            let repeated = segments
+                .iter()
+                .enumerate()
+                .any(|(j, s)| i != j && s.types.iter().any(|t| t.eq_ignore_case(kind)));
+            let rank = repeated.then(|| rank_column(&alias));
+            let Some(mut hop) = self.try_build_csr_expand(
+                &plan,
+                &alias,
+                mapping,
+                &qualify_column(source, &from.id_field),
+                &rel.schema(),
+                segment.direction,
+                target,
+                false,
+                rank.as_deref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            if closing {
+                hop = Self::with_closing_column(hop, end_key)?;
+            }
+            plan = if let Some(rank) = rank {
+                self.exclude_used_edges(
+                    LogicalPlanBuilder::from(hop),
+                    rank,
+                    histories.entry(kind.to_lowercase()).or_default(),
+                )?
+                .build()
+                .map_err(|e| self.plan_error("Failed to build fixed trail", e))?
+            } else {
+                hop
+            };
+            source = segment.end;
+            label = segment.end_label;
+        }
+        Ok(Some(plan))
     }
 
     /// No rows, with the normal boundary columns, when a segment cannot reach its end label.
@@ -408,18 +516,8 @@ impl DataFusionPlanner {
                 direction,
             },
         )?;
-        if let Some(walked) = walked {
-            let edge = col(Column::new_unqualified(rank_column(&instance.alias)));
-            if let Some(repeated) = walked
-                .iter()
-                .map(|prior| edge.clone().eq(prior.clone()))
-                .reduce(Expr::or)
-            {
-                builder = builder
-                    .filter(!repeated)
-                    .map_err(|e| self.plan_error("Failed to filter repeated relationships", e))?;
-            }
-            walked.push(edge);
+        if let Some(history) = walked {
+            builder = self.exclude_used_edges(builder, rank_column(&instance.alias), history)?;
         }
         self.join_relationship_to_target(
             builder,
