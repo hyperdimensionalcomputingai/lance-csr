@@ -163,3 +163,18 @@ def test_shortest_path_relationships_inside_exists(use_csr: bool) -> None:
     )
     assert engine.execute(where_q).to_pylist() == [{"n": 2}]
     assert engine.execute(projected_q).to_pylist() == [{"v": True}]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("loops", [1, 2, 3])
+def test_fixed_chain_preserves_parallel_self_loops(use_csr: bool, loops: int) -> None:
+    # The first edge reaches 1. Any ordered pair of distinct loop rows can follow.
+    edges = pa.table({"src": [0] + [1] * loops, "dst": [1] * (loops + 1)})
+    engine = CypherEngine(CONFIG, {**DATA, "R": edges}, use_csr=use_csr)
+    suffix = " WHERE a.id = 0 RETURN a.id AS src, d.id AS dst"
+    expected = [{"src": 0, "dst": 1}] * (loops * (loops - 1))
+    for pattern in (
+        "MATCH (a:P)-[:R]->(b:P)-[:R]->(c:P)-[:R]->(d:P)",
+        "MATCH p = (a:P)-[:R*3..3]->(d:P)",
+    ):
+        assert engine.execute(pattern + suffix).to_pylist() == expected, pattern

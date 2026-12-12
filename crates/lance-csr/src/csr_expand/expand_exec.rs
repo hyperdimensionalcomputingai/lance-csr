@@ -10,7 +10,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt32Array};
+use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow::compute::{cast, filter as filter_array, take};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::{Column, DFSchema, DFSchemaRef};
@@ -42,8 +42,8 @@ pub struct CsrExpandNode {
     pub(super) input: LogicalPlan,
     /// Input column holding the source node id.
     pub(super) key_column: String,
-    /// Output names/types of the relationship endpoint columns, as the relationship scan names them.
-    pub(super) endpoints: [Option<Field>; 2],
+    /// Key, neighbour and optional physical edge row, in output order.
+    pub(super) endpoints: [Option<Field>; 3],
     pub(super) adjacency: Neighbors,
     /// When set, the target node's columns are fetched here instead of by a join.
     pub(super) target: Option<TargetLookup>,
@@ -81,17 +81,17 @@ impl CsrExpandNode {
         Self::with_endpoints(
             input,
             key_column,
-            [Some(key_output), Some(neighbor_output)],
+            [Some(key_output), Some(neighbor_output), None],
             adjacency,
             target,
             edge,
         )
     }
 
-    fn with_endpoints(
+    pub(crate) fn with_endpoints(
         input: LogicalPlan,
         key_column: String,
-        endpoints: [Option<Field>; 2],
+        endpoints: [Option<Field>; 3],
         adjacency: Neighbors,
         target: Option<TargetLookup>,
         edge: Option<EdgeLookup>,
@@ -204,7 +204,7 @@ impl CsrExpandNode {
             ..target.clone()
         };
         let mut counted = node
-            .rebuilt(node.input.clone(), [None, None], Some(target), None)
+            .rebuilt(node.input.clone(), [None, None, None], Some(target), None)
             .ok()?;
         counted
             .count_degrees([count, loops].map(|n| Field::new(n, DataType::Int64, false)))
@@ -252,7 +252,7 @@ impl CsrExpandNode {
     fn rebuilt(
         &self,
         input: LogicalPlan,
-        endpoints: [Option<Field>; 2],
+        endpoints: [Option<Field>; 3],
         target: Option<TargetLookup>,
         edge: Option<EdgeLookup>,
     ) -> Result<Self> {
@@ -406,7 +406,7 @@ impl Hash for CsrExpandNode {
 }
 impl PartialOrd for CsrExpandNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        fn names(fields: &[Option<Field>; 2]) -> [Option<&String>; 2] {
+        fn names(fields: &[Option<Field>; 3]) -> [Option<&String>; 3] {
             fields.each_ref().map(|f| f.as_ref().map(Field::name))
         }
         (&self.key_column, names(&self.endpoints))
@@ -538,7 +538,7 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
 /// Physical operator for [`CsrExpandNode`]; expands input rows in bounded chunks.
 #[derive(Debug)]
 pub struct CsrExpandExec {
-    output_endpoints: [bool; 2],
+    output_endpoints: [bool; 3],
     /// Per-partition metrics for `EXPLAIN ANALYZE`.
     metrics: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
     input: Arc<dyn ExecutionPlan>,
@@ -577,7 +577,7 @@ impl CsrExpandExec {
     pub(super) fn new(
         input: Arc<dyn ExecutionPlan>,
         key_column: String,
-        output_endpoints: [bool; 2],
+        output_endpoints: [bool; 3],
         adjacency: Neighbors,
         target: Option<TargetLookup>,
         edge: Option<EdgeLookup>,
@@ -1008,7 +1008,7 @@ impl ExpandedRows {
 pub(super) async fn materialize(
     batch: &RecordBatch,
     expanded: ExpandedRows,
-    (key_output, neighbor_output): (Option<usize>, bool),
+    (key_output, neighbor_output, row_output): (Option<usize>, bool, bool),
     target: Option<&TargetLookup>,
     scanned: Option<&TargetColumns>,
     edge: Option<&EdgeLookup>,
@@ -1073,6 +1073,7 @@ pub(super) async fn materialize(
             schema.field(columns.len()).data_type(),
         )?);
     }
+    let row_position = columns.len();
     if let Some(target) = target {
         let id_index = target.rows.id_index;
         let fetch: Vec<usize> = target
@@ -1131,6 +1132,9 @@ pub(super) async fn materialize(
             }
             Err(e) => return Err(datafusion::common::DataFusionError::External(Box::new(e))),
         }
+    }
+    if row_output {
+        columns.insert(row_position, Arc::new(UInt64Array::from(edge_rows)));
     }
     Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
@@ -1476,7 +1480,7 @@ impl ExecutionPlan for CsrExpandExec {
         let out_schema = schema.clone();
         let traversal = self.traversal.clone();
         let degrees = self.degrees;
-        let [key_output, neighbor_output] = self.output_endpoints;
+        let [key_output, neighbor_output, row_output] = self.output_endpoints;
         let outer = self.outer;
         // Under a pushed-down limit, a chunk asks for no more rows than are still owed, so
         // a `LIMIT 10` fetches target columns for 10 rows, not a batch. Not when a filter
@@ -1522,7 +1526,7 @@ impl ExecutionPlan for CsrExpandExec {
                             };
                             let mut expansion =
                                 BatchExpansion::try_new(batch?, key_index, closing_index)?;
-                            expansion.edge_rows = edge.is_some();
+                            expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
                             expansion.matched = outer.then(|| vec![false; rows]);
@@ -1638,7 +1642,7 @@ impl ExecutionPlan for CsrExpandExec {
                         let batch = materialize(
                             &expansion.batch,
                             chunk,
-                            (key_output.then_some(key_index), neighbor_output),
+                            (key_output.then_some(key_index), neighbor_output, row_output),
                             target.as_deref(),
                             scanned.as_deref(),
                             edge.as_deref(),

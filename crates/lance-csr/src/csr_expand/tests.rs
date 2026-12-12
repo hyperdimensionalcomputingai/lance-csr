@@ -430,14 +430,16 @@ async fn expansion_repeats_rows_per_neighbor_and_resumes_between_chunks() {
         Field::new("a__id", DataType::Int32, true),
         Field::new("r__src", DataType::Int32, true),
         Field::new("r__dst", DataType::Int32, true),
+        Field::new("edge_row", DataType::UInt64, false),
     ]));
     let adj = Neighbors::directed(Arc::new(adj));
     let mut expansion = BatchExpansion::try_new(input.clone(), 0, None).unwrap();
+    expansion.edge_rows = true;
     let chunk = expansion.next_chunk(&adj, None, 8192).await;
     let out = materialize(
         &input,
         chunk,
-        (Some(0), true),
+        (Some(0), true, true),
         None,
         None,
         None,
@@ -452,6 +454,8 @@ async fn expansion_repeats_rows_per_neighbor_and_resumes_between_chunks() {
     assert_eq!(out.num_rows(), 2);
     let dst = out.column(2).as_primitive::<arrow::datatypes::Int32Type>();
     assert_eq!(dst.values().to_vec(), vec![2, 3]);
+    let ids = out.column(3).as_primitive::<arrow::datatypes::UInt64Type>();
+    assert_eq!(ids.values().as_ref(), &[0, 1]);
     assert!(expansion.next_chunk(&adj, None, 8192).await.rows.is_empty());
     // Output is split at `batch_size` rows.
     let mut expansion = BatchExpansion::try_new(input, 0, None).unwrap();
@@ -936,7 +940,7 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                 let out = materialize(
                     &input,
                     expanded,
-                    (Some(0), true),
+                    (Some(0), true, false),
                     Some(&target),
                     None,
                     None,
@@ -1051,7 +1055,7 @@ async fn relationship_filter_runs_per_chunk_or_as_a_mask() {
     let out = materialize(
         &input,
         chunk,
-        (Some(0), true),
+        (Some(0), true, false),
         None,
         None,
         Some(&edge),
@@ -1076,7 +1080,7 @@ async fn relationship_filter_runs_per_chunk_or_as_a_mask() {
     let out = materialize(
         &input,
         chunk,
-        (Some(0), true),
+        (Some(0), true, false),
         None,
         None,
         Some(&edge),
@@ -1496,7 +1500,7 @@ async fn csr_expand_exec_rejects_invalid_child_counts() {
     let exec = Arc::new(CsrExpandExec::new(
         child.clone(),
         "a__id".to_string(),
-        [true, true],
+        [true, true, false],
         adj,
         None,
         None,

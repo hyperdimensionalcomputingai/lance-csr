@@ -196,9 +196,11 @@ RETURN length(p), nodes(p)
 
 ### Relationship uniqueness and reuse
 
-- **Within one `MATCH`:** two single-hop relationships of the same type never bind the same edge, so
-  `(a)-[:KNOWS]->(b)<-[:KNOWS]-(c)` never matches `c = a`. Separate `MATCH` clauses may reuse the same edge.
-  For this single-hop check, edges compare by endpoints (parallel edges count as one).
+- **Within one `MATCH`:** a trail can visit the same node more than once, but it cannot use the same
+  relationship twice. Separate `MATCH` clauses may reuse an edge. In a chain of three or more fixed hops
+  with anonymous relationships and resolved labels, each edge row counts separately. For example, after
+  `(a)-[:R]->(b)` reaches a node with two self-loops, the next two `R` hops can take the loops in either
+  order. The ordinary two-hop check still compares endpoints, so it treats parallel edges as one.
 - **Across segments of a path:** named paths track edge occurrences across all of their segments. Unnamed paths
   such as `(p)-[:KNOWS*1..2]-(f)-[:KNOWS]-(g)` do the same when the relationships are anonymous and typed, their
   boundary labels resolve, and a shared CSR walk or bounded join chain (at most 64 branches) applies; separate

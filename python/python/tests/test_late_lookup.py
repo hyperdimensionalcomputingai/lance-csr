@@ -82,6 +82,15 @@ def test_top_k_looks_names_up_after_the_sort():
     assert "take=b[b__id*]" in plan, plan
 
 
+def test_top_k_keeps_intermediate_ids_when_only_the_last_id_is_sorted(datasets):
+    query = f"{CHAIN} RETURN b.name, c.name, d.name ORDER BY d.id LIMIT 10"
+    plan = CypherEngine(CONFIG, datasets, use_csr=True).explain(query)
+    above_sort, below_sort = plan[plan.index("physical_plan") :].split("SortExec", 1)
+    for node in "bcd":
+        assert f"NodeLookupExec: key={node}__id" in above_sort, plan
+        assert f"{node}__name" not in below_sort, plan
+
+
 def test_a_variable_bound_again_keeps_its_own_label():
     # b is a Person in the first part and a Company after WITH, so both b__name
     # columns share a name; the hop's must not be looked up for the company's.

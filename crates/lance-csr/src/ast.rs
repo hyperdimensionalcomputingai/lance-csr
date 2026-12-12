@@ -512,12 +512,19 @@ impl RelationshipPattern {
 }
 
 impl PathPattern {
-    /// A variable-length segment can revisit an edge used by another segment of this path.
+    /// Longer fixed chains need the same occurrence tracking as variable-length
+    /// segments. Resolve type alternatives first so each fixed hop has one table.
+    /// Keep two-hop patterns on their specialised degree-count route.
     pub(crate) fn needs_trail_across_segments(&self) -> bool {
+        let fixed_chain = self.segments.len() >= 3
+            && self.segments.iter().all(|s| {
+                let rel = &s.relationship;
+                rel.length.is_none() && rel.variable.is_none() && rel.types.len() == 1
+            });
         self.variable.is_none()
             && self.shortest.is_none()
             && self.segments.iter().enumerate().any(|(i, segment)| {
-                segment.relationship.length.is_some()
+                (fixed_chain || segment.relationship.length.is_some())
                     && self.segments.iter().enumerate().any(|(j, other)| {
                         i != j
                             && (segment.relationship.types.is_empty()

@@ -82,6 +82,31 @@ fn prune(plan: LogicalPlan, required: &[usize]) -> DFResult<Transformed<LogicalP
     }
 }
 
+/// Projection pushdown can discard intermediate node ids before a trail
+/// filter. Bypass column selections directly on hops while planning a top-k
+/// lookup so the sort can retain those ids instead of carrying wide values.
+/// Stop at any other operator, especially projections that rebind variables.
+#[recursive::recursive]
+fn expose_hop_keys(plan: LogicalPlan) -> DFResult<Transformed<LogicalPlan>> {
+    match &plan {
+        LogicalPlan::Projection(p)
+            if p.expr.iter().all(|e| matches!(e, Expr::Column(_)))
+                && matches!(p.input.as_ref(), LogicalPlan::Extension(ext) if ext.node.as_any().is::<CsrExpandNode>()) =>
+        {
+            Ok(Transformed::yes(
+                expose_hop_keys(p.input.as_ref().clone())?.data,
+            ))
+        }
+        LogicalPlan::Filter(_) => plan
+            .map_children(expose_hop_keys)?
+            .map_data(LogicalPlan::recompute_schema),
+        LogicalPlan::Extension(ext) if ext.node.as_any().is::<CsrExpandNode>() => {
+            plan.map_children(expose_hop_keys)
+        }
+        _ => Ok(Transformed::no(plan)),
+    }
+}
+
 /// `plan`, a top-k sort (`ORDER BY ... LIMIT`) of a projection, as RETURN and WITH plan
 /// it, with the wide target columns the projection reads, and the sort doesn't,
 /// fetched after the sort instead of by the CSR hops below it. The hops then carry
@@ -99,7 +124,8 @@ fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     let Some(keys) = keys_below_projection(sort, projection)? else {
         return Ok(None);
     };
-    let input = projection.input.as_ref();
+    let expanded = expose_hop_keys(projection.input.as_ref().clone())?;
+    let input = &expanded.data;
     let schema = input.schema();
     let (mut reads, mut sorted) = (Vec::new(), Vec::new());
     for expr in &projection.expr {
@@ -630,6 +656,19 @@ mod tests {
             panic!("the projection moves above the sort")
         };
         assert!(matches!(top.input.as_ref(), LogicalPlan::Extension(_)));
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_projection_does_not_pin_wide_hop_columns() {
+        let projected = LogicalPlanBuilder::from(hop_to_b().await)
+            .project(vec![col("b__id"), col("b__name")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = pruned(return_sorted(projected, "b.id", Some(1)));
+        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
+        assert_eq!(hop_columns(&plan), ["b__id"]);
+        assert!(!prune_plan(plan).unwrap().transformed);
     }
 
     #[tokio::test]
