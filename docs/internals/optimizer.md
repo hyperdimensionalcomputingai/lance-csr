@@ -40,7 +40,8 @@ the sort then discards. When the RETURN or WITH projection under such a sort rea
 binaries and lists) that the sort keys don't, the rule drops them from their hops and adds a `NodeLookup` per node
 after the sort, which fetches them by id for the `n` rows kept. The projection moves above the sort, so it runs on
 those rows too. When DataFusion inserts a projection that only passes columns through from a CSR hop to
-an edge uniqueness filter, the rule also drops unused columns from that projection. Numbers and booleans
+an edge uniqueness filter, the rule bypasses it to keep intermediate node ids available for lookup, even
+when the query only sorts by the final node id. Numbers and booleans
 stay with their hop, since copying one costs about as much as looking it up:
 
 ```text

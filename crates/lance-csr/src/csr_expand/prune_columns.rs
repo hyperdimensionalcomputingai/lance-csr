@@ -66,25 +66,6 @@ fn all_columns(plan: &LogicalPlan) -> Vec<usize> {
 /// columns its extension nodes add dropped.
 #[recursive::recursive]
 fn prune(plan: LogicalPlan, required: &[usize]) -> DFResult<Transformed<LogicalPlan>> {
-    // DataFusion can insert a column-only projection between a CSR hop and
-    // its edge-identity filter. Once late_lookup moves a wide column above
-    // the sort, do not keep fetching it just to pass it through that projection.
-    if let LogicalPlan::Projection(p) = &plan {
-        if required.len() < p.expr.len()
-            && p.expr.iter().all(|e| matches!(e, Expr::Column(_)))
-            && matches!(p.input.as_ref(), LogicalPlan::Extension(ext) if ext.node.as_any().is::<CsrExpandNode>())
-        {
-            let columns = p
-                .expr
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| required.contains(i))
-                .map(|(_, e)| e.clone())
-                .collect();
-            let narrowed = LogicalPlan::Projection(Projection::try_new(columns, p.input.clone())?);
-            return Ok(Transformed::yes(prune_inputs(narrowed, &[])?.data));
-        }
-    }
     match prune_outputs(&plan, required)? {
         // A lookup none of whose columns is read was replaced by its input, which may
         // itself be an extension node: visit it as a new node.
@@ -98,6 +79,31 @@ fn prune(plan: LogicalPlan, required: &[usize]) -> DFResult<Transformed<LogicalP
             Some(plan) => Ok(Transformed::yes(plan)),
             None => prune_inputs(plan, required),
         },
+    }
+}
+
+/// Projection pushdown can discard intermediate node ids before a trail
+/// filter. Bypass column selections directly on hops while planning a top-k
+/// lookup so the sort can retain those ids instead of carrying wide values.
+/// Stop at any other operator, especially projections that rebind variables.
+#[recursive::recursive]
+fn expose_hop_keys(plan: LogicalPlan) -> DFResult<Transformed<LogicalPlan>> {
+    match &plan {
+        LogicalPlan::Projection(p)
+            if p.expr.iter().all(|e| matches!(e, Expr::Column(_)))
+                && matches!(p.input.as_ref(), LogicalPlan::Extension(ext) if ext.node.as_any().is::<CsrExpandNode>()) =>
+        {
+            Ok(Transformed::yes(
+                expose_hop_keys(p.input.as_ref().clone())?.data,
+            ))
+        }
+        LogicalPlan::Filter(_) => plan
+            .map_children(expose_hop_keys)?
+            .map_data(LogicalPlan::recompute_schema),
+        LogicalPlan::Extension(ext) if ext.node.as_any().is::<CsrExpandNode>() => {
+            plan.map_children(expose_hop_keys)
+        }
+        _ => Ok(Transformed::no(plan)),
     }
 }
 
@@ -118,7 +124,8 @@ fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     let Some(keys) = keys_below_projection(sort, projection)? else {
         return Ok(None);
     };
-    let input = projection.input.as_ref();
+    let expanded = expose_hop_keys(projection.input.as_ref().clone())?;
+    let input = &expanded.data;
     let schema = input.schema();
     let (mut reads, mut sorted) = (Vec::new(), Vec::new());
     for expr in &projection.expr {
