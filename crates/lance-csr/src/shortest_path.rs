@@ -215,6 +215,32 @@ impl UserDefinedLogicalNodeCore for ShortestPathNode {
         vec![]
     }
 
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        let mut needed = crate::csr_expand::necessary_input_columns(
+            &self.input,
+            output_columns,
+            [
+                self.spec.source_column.as_str(),
+                self.spec.target_column.as_str(),
+            ],
+        )?;
+        if let Some(edges) = &self.edges {
+            let schema = edges.schema();
+            let mut edge_cols = Vec::with_capacity(2);
+            for name in [&self.spec.edge_source, &self.spec.edge_target] {
+                let index = schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(name))?;
+                edge_cols.push(index);
+            }
+            edge_cols.sort_unstable();
+            edge_cols.dedup();
+            needed.push(edge_cols);
+        }
+        Some(needed)
+    }
+
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let s = &self.spec;
         write!(

@@ -1,0 +1,1026 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Indexed node and edge row storage, adaptive scan/filter caches, and lookups.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::array::{
+    new_empty_array, Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt64Array,
+};
+use arrow::compute::take;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::Session;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchema};
+use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::PhysicalExpr;
+use futures::StreamExt;
+use lance::dataset::{Dataset, ProjectionRequest};
+
+use super::{
+    cooperative_yield, exec_error, int64_column, is_supported_id_type, AdaptiveOnce, FastMap,
+    Neighbors, ROW_ADDR,
+};
+use crate::case_insensitive::qualify_column;
+use crate::error::{GraphError, Result};
+
+/// Rows of one node table, addressable by node id, for the fused target lookup.
+pub struct NodeRows {
+    /// Node id -> Lance row id, or row index into the in-memory batch.
+    positions: FastMap<i64, u64>,
+    data: TableData,
+    pub(super) schema: SchemaRef,
+    /// Index of the id column in `schema`; its values are reconstructed, never fetched.
+    pub(super) id_index: usize,
+    #[cfg(test)]
+    pub(super) fetched_cells: std::sync::atomic::AtomicUsize,
+}
+
+/// A table whose rows are fetched by position.
+enum TableData {
+    /// Pinned dataset; positions are Lance row ids (node tables) or row addresses
+    /// (relationship tables), which stay valid for this version.
+    Lance(Arc<Dataset>),
+    Memory(RecordBatch),
+}
+
+impl TableData {
+    /// Fetch `columns` (ascending schema indices) of the rows at `positions`, in
+    /// row order with duplicates kept. Lance positions are row addresses when
+    /// `addresses` is set, row ids otherwise.
+    async fn take(
+        &self,
+        schema: &Schema,
+        positions: &[u64],
+        columns: &[usize],
+        addresses: bool,
+    ) -> Result<Vec<ArrayRef>> {
+        if columns.is_empty() {
+            return Ok(vec![]);
+        }
+        if positions.is_empty() {
+            return Ok(columns
+                .iter()
+                .map(|&c| new_empty_array(schema.field(c).data_type()))
+                .collect());
+        }
+        let take_error = |e: lance::Error| exec_error(format!("Failed to take rows: {}", e));
+        match self {
+            Self::Lance(dataset) => {
+                let names = columns.iter().map(|&c| schema.field(c).name());
+                // Lance returns projected columns in schema order, which `columns` follows.
+                let projection = ProjectionRequest::from_columns(names, dataset.schema());
+                let batch = if addresses {
+                    let plan = projection
+                        .into_projection_plan(dataset.clone())
+                        .map_err(take_error)?;
+                    lance::dataset::TakeBuilder::try_new_from_addresses(
+                        dataset.clone(),
+                        positions.to_vec(),
+                        Arc::new(plan),
+                    )
+                    .map_err(take_error)?
+                    .execute()
+                    .await
+                } else {
+                    dataset.take_rows(positions, projection).await
+                }
+                .map_err(take_error)?;
+                Ok(batch.columns().to_vec())
+            }
+            Self::Memory(batch) => {
+                let indices = UInt64Array::from(positions.to_vec());
+                columns
+                    .iter()
+                    .map(|&c| take(batch.column(c).as_ref(), &indices, None))
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
+            }
+        }
+    }
+}
+
+impl NodeRows {
+    /// Index a Lance node table by scanning only its id column with row ids.
+    ///
+    /// Returns `None` when ids are not integers or are not unique: a duplicate id
+    /// matches several rows in the join, which a single position cannot reproduce.
+    pub async fn from_lance(dataset: Arc<Dataset>, id_column: &str) -> Result<Option<Self>> {
+        let schema: SchemaRef = Arc::new(Schema::from(dataset.schema()));
+        let Some((id_index, id_name)) = supported_id_column(&schema, id_column) else {
+            return Ok(None);
+        };
+        let lance_err = |e: lance::Error| exec_error(format!("Failed to scan node ids: {}", e));
+        let mut scanner = dataset.scan();
+        scanner.project(&[id_name.as_str()]).map_err(lance_err)?;
+        scanner.with_row_id();
+        let mut stream = scanner.try_into_stream().await.map_err(lance_err)?;
+        let mut positions = FastMap::default();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(lance_err)?;
+            let ids = int64_column(&batch, &id_name)?;
+            let row_ids = batch
+                .column_by_name(lance::dataset::ROW_ID)
+                .ok_or_else(|| exec_error("Node scan returned no row ids".to_string()))?
+                .as_primitive::<arrow::datatypes::UInt64Type>()
+                .clone();
+            if !insert_unique(&mut positions, &ids, |i| row_ids.value(i)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            positions,
+            data: TableData::Lance(dataset),
+            schema,
+            id_index,
+            #[cfg(test)]
+            fetched_cells: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+
+    /// Index an in-memory node table. Same `None` rules as [`Self::from_lance`].
+    pub fn from_batch(batch: RecordBatch, id_column: &str) -> Result<Option<Self>> {
+        let Some((id_index, id_name)) = supported_id_column(&batch.schema(), id_column) else {
+            return Ok(None);
+        };
+        let ids = int64_column(&batch, &id_name)?;
+        let mut positions = FastMap::default();
+        if !insert_unique(&mut positions, &ids, |i| i as u64) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            positions,
+            schema: batch.schema(),
+            data: TableData::Memory(batch),
+            id_index,
+            #[cfg(test)]
+            fetched_cells: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn num_rows(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub(crate) fn in_memory(&self) -> bool {
+        matches!(self.data, TableData::Memory(_))
+    }
+
+    pub(crate) fn position(&self, id: i64) -> Option<u64> {
+        self.positions.get(&id).copied()
+    }
+
+    /// Fetch `columns` (ascending schema indices) of the rows at `positions`, in
+    /// row order with duplicates kept. Returns one array per requested column.
+    pub(super) async fn take(&self, positions: &[u64], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        #[cfg(test)]
+        if !columns.is_empty() {
+            self.fetched_cells.fetch_add(
+                positions.len() * columns.len(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        self.data
+            .take(&self.schema, positions, columns, false)
+            .await
+    }
+
+    /// `columns` (ascending schema indices) of every row, from one sequential read.
+    /// `None` for an in-memory table, which already gathers without I/O.
+    pub(super) async fn scan_columns(&self, columns: &[usize]) -> Result<Option<TargetColumns>> {
+        let TableData::Lance(dataset) = &self.data else {
+            return Ok(None);
+        };
+        let scan_error = |e: lance::Error| exec_error(format!("Failed to scan nodes: {}", e));
+        let names: Vec<&str> = columns
+            .iter()
+            .map(|&c| self.schema.field(c).name().as_str())
+            .collect();
+        let mut scanner = dataset.scan();
+        scanner.project(&names).map_err(scan_error)?;
+        scanner.with_row_id();
+        let mut stream = scanner.try_into_stream().await.map_err(scan_error)?;
+        let mut index = FastMap::default();
+        let mut parts: Vec<Vec<ArrayRef>> = vec![Vec::new(); columns.len()];
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(scan_error)?;
+            let row_ids = batch
+                .column_by_name(lance::dataset::ROW_ID)
+                .ok_or_else(|| exec_error("Node scan returned no row ids".into()))?
+                .as_primitive::<arrow::datatypes::UInt64Type>();
+            // Row ids are not offsets (fragments, deletions, stable ids), so map them.
+            for &row_id in row_ids.values() {
+                let next = index.len() as u64;
+                index.insert(row_id, next);
+            }
+            for (part, name) in parts.iter_mut().zip(&names) {
+                part.push(
+                    batch
+                        .column_by_name(name)
+                        .cloned()
+                        .ok_or_else(|| exec_error("Node scan lost a column".into()))?,
+                );
+            }
+            cooperative_yield().await;
+        }
+        let concat_error = |e: arrow::error::ArrowError| exec_error(e.to_string());
+        let arrays = parts
+            .iter()
+            .zip(columns)
+            .map(|(part, &c)| {
+                let part: Vec<&dyn Array> = part.iter().map(|a| a.as_ref()).collect();
+                if part.is_empty() {
+                    Ok((c, new_empty_array(self.schema.field(c).data_type())))
+                } else {
+                    arrow::compute::concat(&part)
+                        .map(|a| (c, a))
+                        .map_err(concat_error)
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(TargetColumns {
+            index,
+            columns: arrays,
+        }))
+    }
+}
+
+/// A target table's columns read once, sequentially, for a hop that fetches a large
+/// share of it; later fetches gather from memory instead of reading pages again.
+pub(super) struct TargetColumns {
+    /// Lance row id -> position in `columns`' arrays.
+    index: FastMap<u64, u64>,
+    /// Schema index -> the column's values for every row.
+    columns: Vec<(usize, ArrayRef)>,
+}
+
+impl TargetColumns {
+    /// Same contract as [`NodeRows::take`], for columns this read covers.
+    pub(super) fn take(&self, positions: &[u64], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        let indices = positions
+            .iter()
+            .map(|p| self.index.get(p).copied())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| exec_error("Node row missing from its own snapshot".into()))?;
+        let indices = UInt64Array::from(indices);
+        columns
+            .iter()
+            .map(|c| {
+                let (_, array) = self
+                    .columns
+                    .iter()
+                    .find(|(column, _)| column == c)
+                    .ok_or_else(|| exec_error("Target column was not read".into()))?;
+                take(array.as_ref(), &indices, None)
+                    .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
+            })
+            .collect()
+    }
+}
+
+/// Shared by an operator's partitions: target rows fetched so far, and the target
+/// columns once that count made one sequential read worthwhile. `None` once set
+/// means the table is in memory and gathers directly.
+#[derive(Default)]
+pub(super) struct TargetScanState(pub(super) AdaptiveOnce<Option<Arc<TargetColumns>>>);
+
+impl fmt::Debug for TargetScanState {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("TargetScanState")
+            .field("scanned", &self.0.get().is_some_and(Option::is_some))
+            .finish()
+    }
+}
+
+/// Switch from fetching target columns per chunk to one read of the needed columns
+/// once the fetched target rows pass 1/`TARGET_SCAN_FRACTION` of the node table and
+/// one batch (a scan's setup outweighs one small take), as
+/// [`EDGE_MASK_FRACTION`] does for relationship filters. The read columns stay in
+/// memory for the rest of the query.
+// shortcut: fixed share and no memory budget (the engine sets no DataFusion memory pool); add a reservation and fall back to per-chunk fetches if one is configured.
+const TARGET_SCAN_FRACTION: u64 = 8;
+
+/// Fetched rows of `rows` after which [`TargetScanState::read_once`] reads the columns
+/// whole. Fetching at most one batch makes at most one take: never worth a scan.
+pub(super) fn read_once_after(rows: &NodeRows, batch_size: usize) -> u64 {
+    (rows.num_rows() as u64 / TARGET_SCAN_FRACTION).max(batch_size as u64 + 1)
+}
+
+impl TargetScanState {
+    pub(super) async fn read_once(
+        &self,
+        rows: &NodeRows,
+        columns: &[usize],
+        fetched: u64,
+        scan_after: u64,
+    ) -> datafusion::common::Result<Option<Arc<TargetColumns>>> {
+        if self.0.should_build(fetched, scan_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    let cols = rows
+                        .scan_columns(columns)
+                        .await
+                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+                    Ok::<_, datafusion::common::DataFusionError>(cols.map(Arc::new))
+                })
+                .await?;
+        }
+        Ok(self.0.get().cloned().flatten())
+    }
+}
+
+/// Fetch a target's columns from the read-once columns when present, else by row id.
+pub(super) async fn take_target(
+    target: &TargetLookup,
+    scanned: Option<&TargetColumns>,
+    positions: &[u64],
+    columns: &[usize],
+) -> datafusion::common::Result<Vec<ArrayRef>> {
+    match scanned {
+        Some(scanned) if !columns.is_empty() => scanned.take(positions, columns),
+        _ => target.rows.take(positions, columns).await,
+    }
+    .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
+}
+
+// Summary only, for the same reason as `Adjacency`.
+impl fmt::Debug for NodeRows {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("NodeRows")
+            .field("rows", &self.positions.len())
+            .finish()
+    }
+}
+
+/// Index and actual name of the id column, if it exists (case-insensitively) with a supported type.
+fn supported_id_column(schema: &Schema, id_column: &str) -> Option<(usize, String)> {
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name().eq_ignore_ascii_case(id_column))
+        .filter(|(_, f)| is_supported_id_type(f.data_type()))
+        .map(|(i, f)| (i, f.name().clone()))
+}
+
+/// Insert non-null ids; false if any id repeats.
+fn insert_unique(
+    positions: &mut FastMap<i64, u64>,
+    ids: &Int64Array,
+    position_of: impl Fn(usize) -> u64,
+) -> bool {
+    for i in 0..ids.len() {
+        if ids.is_valid(i) && positions.insert(ids.value(i), position_of(i)).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rows of one relationship table, fetched by the edge rows an [`Adjacency`] stores.
+/// Must be the same snapshot the adjacency describes.
+pub struct EdgeRows {
+    data: TableData,
+    schema: SchemaRef,
+}
+
+impl EdgeRows {
+    /// Rows of a pinned Lance dataset, by row address.
+    pub fn from_lance(dataset: Arc<Dataset>) -> Self {
+        Self {
+            schema: Arc::new(Schema::from(dataset.schema())),
+            data: TableData::Lance(dataset),
+        }
+    }
+
+    /// Rows of an in-memory table, by row index.
+    pub fn from_batch(batch: RecordBatch) -> Self {
+        Self {
+            schema: batch.schema(),
+            data: TableData::Memory(batch),
+        }
+    }
+}
+
+impl EdgeRows {
+    pub(super) fn in_memory(&self) -> bool {
+        matches!(self.data, TableData::Memory(_))
+    }
+
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Every row, with a [`ROW_ADDR`] column holding the position [`Adjacency`] stores
+    /// for it (row address on Lance, row index in memory), so a full read and a CSR walk
+    /// name each edge the same way.
+    pub(crate) async fn read_all(&self) -> Result<RecordBatch> {
+        let (batch, addresses): (RecordBatch, ArrayRef) = match &self.data {
+            TableData::Memory(batch) => (
+                batch.clone(),
+                Arc::new(arrow::array::UInt64Array::from_iter_values(
+                    0..batch.num_rows() as u64,
+                )),
+            ),
+            TableData::Lance(dataset) => {
+                let scan_error =
+                    |e: lance::Error| exec_error(format!("Failed to scan edges: {}", e));
+                let mut scanner = dataset.scan();
+                scanner.with_row_address();
+                let mut stream = scanner.try_into_stream().await.map_err(scan_error)?;
+                let mut read = Vec::new();
+                while let Some(batch) = stream.next().await {
+                    read.push(batch.map_err(scan_error)?);
+                    cooperative_yield().await;
+                }
+                let schema = read.first().map_or_else(
+                    || {
+                        let mut fields: Vec<Field> = self
+                            .schema
+                            .fields()
+                            .iter()
+                            .map(|f| f.as_ref().clone())
+                            .collect();
+                        fields.push(Field::new(ROW_ADDR, DataType::UInt64, true));
+                        Arc::new(Schema::new(fields))
+                    },
+                    |b| b.schema(),
+                );
+                let read = arrow::compute::concat_batches(&schema, &read)
+                    .map_err(|e| exec_error(e.to_string()))?;
+                let index = read
+                    .schema()
+                    .index_of(ROW_ADDR)
+                    .map_err(|e| exec_error(e.to_string()))?;
+                let addresses = read.column(index).clone();
+                let mut columns = read.columns().to_vec();
+                columns.remove(index);
+                let batch = RecordBatch::try_new(self.schema.clone(), columns)
+                    .map_err(|e| exec_error(e.to_string()))?;
+                (batch, addresses)
+            }
+        };
+        let mut fields: Vec<Field> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields.push(Field::new(ROW_ADDR, DataType::UInt64, false));
+        let mut columns = batch.columns().to_vec();
+        columns.push(addresses);
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .map_err(|e| exec_error(e.to_string()))
+    }
+
+    pub(crate) async fn take(&self, rows: &[u64], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        self.data.take(&self.schema, rows, columns, true).await
+    }
+
+    /// The rows passing `filter`, from one sequential read of its columns.
+    pub(super) async fn mask(&self, filter: &CompiledFilter) -> Result<EdgeMask> {
+        let mut mask = EdgeMask::default();
+        let df_error = |e: datafusion::common::DataFusionError| exec_error(e.to_string());
+        match &self.data {
+            TableData::Memory(batch) => {
+                let columns = filter.columns.iter().map(|&c| batch.column(c).clone());
+                let keep = filter.keep(columns.collect()).map_err(df_error)?;
+                mask.extend(
+                    keep.iter()
+                        .enumerate()
+                        .filter(|(_, &k)| k)
+                        .map(|(i, _)| i as u64),
+                );
+            }
+            TableData::Lance(dataset) => {
+                let scan_error =
+                    |e: lance::Error| exec_error(format!("Failed to scan edges: {}", e));
+                let names: Vec<&str> = filter
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect();
+                let mut scanner = dataset.scan();
+                scanner.project(&names).map_err(scan_error)?;
+                scanner.with_row_address();
+                let mut stream = scanner.try_into_stream().await.map_err(scan_error)?;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.map_err(scan_error)?;
+                    let columns = names
+                        .iter()
+                        .map(|n| batch.column_by_name(n).cloned())
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| exec_error("Edge scan lost a filter column".into()))?;
+                    let addresses = batch
+                        .column_by_name(ROW_ADDR)
+                        .ok_or_else(|| exec_error("Edge scan returned no row addresses".into()))?
+                        .as_primitive::<arrow::datatypes::UInt64Type>()
+                        .clone();
+                    let keep = filter.keep(columns).map_err(df_error)?;
+                    mask.extend(
+                        keep.iter()
+                            .zip(addresses.values())
+                            .filter(|(&k, _)| k)
+                            .map(|(_, &a)| a),
+                    );
+                    cooperative_yield().await;
+                }
+            }
+        }
+        Ok(mask)
+    }
+
+    /// `columns` (schema indices) of every row, from one sequential read. `None` when
+    /// gathering per chunk is the better plan: an in-memory table, a column that is
+    /// not fixed-width, or a read over [`EDGE_SCAN_BYTES`].
+    pub(super) async fn scan_columns(&self, columns: &[usize]) -> Result<Option<EdgeColumns>> {
+        let TableData::Lance(dataset) = &self.data else {
+            return Ok(None);
+        };
+        let scan_error = |e: lance::Error| exec_error(format!("Failed to scan edges: {}", e));
+        let fields = columns.iter().map(|&c| self.schema.field(c));
+        let Some(width) = fields
+            .map(|f| f.data_type().primitive_width())
+            .sum::<Option<usize>>()
+        else {
+            return Ok(None);
+        };
+        let rows = dataset.count_rows(None).await.map_err(scan_error)?;
+        if (rows as u64).saturating_mul(width as u64) > EDGE_SCAN_BYTES {
+            return Ok(None);
+        }
+        let names: Vec<&str> = columns
+            .iter()
+            .map(|&c| self.schema.field(c).name().as_str())
+            .collect();
+        let mut scanner = dataset.scan();
+        scanner.project(&names).map_err(scan_error)?;
+        scanner.with_row_address();
+        let mut stream = scanner.try_into_stream().await.map_err(scan_error)?;
+        let mut read = EdgeColumns::default();
+        let mut parts: Vec<Vec<ArrayRef>> = vec![Vec::new(); columns.len()];
+        let mut position = 0_u32;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(scan_error)?;
+            let addresses = batch
+                .column_by_name(ROW_ADDR)
+                .ok_or_else(|| exec_error("Edge scan returned no row addresses".into()))?
+                .as_primitive::<arrow::datatypes::UInt64Type>();
+            // Within the byte budget, so positions fit `u32`.
+            read.extend(addresses.values(), position);
+            position += batch.num_rows() as u32;
+            for (part, name) in parts.iter_mut().zip(&names) {
+                part.push(
+                    batch
+                        .column_by_name(name)
+                        .cloned()
+                        .ok_or_else(|| exec_error("Edge scan lost a column".into()))?,
+                );
+            }
+            cooperative_yield().await;
+        }
+        read.columns = parts
+            .iter()
+            .zip(columns)
+            .map(|(part, &c)| {
+                let part: Vec<&dyn Array> = part.iter().map(|a| a.as_ref()).collect();
+                if part.is_empty() {
+                    Ok(new_empty_array(self.schema.field(c).data_type()))
+                } else {
+                    arrow::compute::concat(&part).map_err(|e| exec_error(e.to_string()))
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(read))
+    }
+}
+
+/// The edge rows that pass a relationship filter: one bitset per fragment id, indexed
+/// by the row's offset in it (row index for in-memory input, fragment 0). Indexed by
+/// fragment id rather than hashed: it is checked once per expanded edge.
+#[derive(Default)]
+pub(super) struct EdgeMask {
+    fragments: Vec<Vec<u64>>,
+}
+
+impl EdgeMask {
+    pub(super) fn extend(&mut self, rows: impl Iterator<Item = u64>) {
+        for row in rows {
+            let (fragment, offset) = ((row >> 32) as usize, row as u32 as usize);
+            if self.fragments.len() <= fragment {
+                self.fragments.resize_with(fragment + 1, Vec::new);
+            }
+            let bits = &mut self.fragments[fragment];
+            if bits.len() <= offset / 64 {
+                bits.resize(offset / 64 + 1, 0);
+            }
+            bits[offset / 64] |= 1 << (offset % 64);
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, row: u64) -> bool {
+        let offset = row as u32 as usize;
+        self.fragments
+            .get((row >> 32) as usize)
+            .and_then(|bits| bits.get(offset / 64))
+            .is_some_and(|word| word >> (offset % 64) & 1 == 1)
+    }
+}
+
+/// Shared by an operator's partitions: edges expanded before the relationship filter
+/// ran, and the filter's mask once that count made a full read worthwhile.
+#[derive(Default)]
+pub(crate) struct EdgeFilterState(pub(super) AdaptiveOnce<Arc<EdgeMask>>);
+
+impl EdgeFilterState {
+    /// Count `checked` more edges and, once the count reaches `mask_after`, read
+    /// `filter`'s columns whole into a mask. Returns the mask when there is one; the
+    /// check that crosses the threshold already uses it.
+    pub(super) async fn mask_if_due(
+        &self,
+        rows: &EdgeRows,
+        filter: &CompiledFilter,
+        checked: u64,
+        mask_after: u64,
+    ) -> Result<Option<&Arc<EdgeMask>>> {
+        if self.0.should_build(checked, mask_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    Ok::<_, GraphError>(Arc::new(rows.mask(filter).await?))
+                })
+                .await?;
+        }
+        Ok(self.0.get())
+    }
+
+    /// Which of `edge_rows` pass `filter`: the filter columns of just these rows, until
+    /// [`Self::mask_if_due`] switches to the mask.
+    pub(crate) async fn keep(
+        &self,
+        rows: &EdgeRows,
+        edge_rows: &[u64],
+        filter: &CompiledFilter,
+        mask_after: u64,
+    ) -> Result<Vec<bool>> {
+        let checked = edge_rows.len() as u64;
+        if let Some(mask) = self.mask_if_due(rows, filter, checked, mask_after).await? {
+            return Ok(edge_rows.iter().map(|&r| mask.contains(r)).collect());
+        }
+        let columns = rows.take(edge_rows, &filter.columns).await?;
+        filter.keep(columns).map_err(|e| exec_error(e.to_string()))
+    }
+}
+
+/// When a named path's [`EdgeFilterState`] switches to a whole-column mask, by the same
+/// rule as [`CsrExpandExec`]: never in memory, where each check gathers from loaded
+/// arrays; the shared mask only beats scattered Lance reads.
+pub(crate) fn mask_after(rows: &EdgeRows, neighbors: &Neighbors) -> u64 {
+    if rows.in_memory() {
+        u64::MAX
+    } else {
+        (neighbors.num_edges() / EDGE_MASK_FRACTION).max(1)
+    }
+}
+
+impl fmt::Debug for EdgeFilterState {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("EdgeFilterState")
+            .field("masked", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+/// For a Lance relationship table, switch from fetching filter columns per expanded
+/// edge to one read of the whole column once the expanded edges pass
+/// 1/`EDGE_MASK_FRACTION` of the relationship's edges. A batch of scattered rows from
+/// a large Lance table touches most of the column's pages, so each batch fetched before
+/// the switch costs about one full read. In-memory tables never switch.
+// shortcut: fixed share, measured on IC5 (half of a 1.6M-edge table) and IC11; tune if hops in between regress.
+pub(super) const EDGE_MASK_FRACTION: u64 = 256;
+
+/// A named relationship's output columns read once, sequentially, for a hop that
+/// fetches many of its edges; later chunks gather from memory instead of taking
+/// scattered rows. Indexed like [`EdgeMask`], by fragment id then row offset.
+#[derive(Default)]
+pub(super) struct EdgeColumns {
+    /// Per fragment id, by row offset: the row's position in `columns`' arrays
+    /// (`u32::MAX` for an offset with no row).
+    fragments: Vec<Vec<u32>>,
+    /// The read columns, in the order they were asked for.
+    columns: Vec<ArrayRef>,
+}
+
+impl EdgeColumns {
+    /// Record `addresses` as rows `first..` of the read.
+    fn extend(&mut self, addresses: &[u64], first: u32) {
+        for (&address, position) in addresses.iter().zip(first..) {
+            let (fragment, offset) = ((address >> 32) as usize, address as u32 as usize);
+            if self.fragments.len() <= fragment {
+                self.fragments.resize_with(fragment + 1, Vec::new);
+            }
+            let positions = &mut self.fragments[fragment];
+            if positions.len() <= offset {
+                positions.resize(offset + 1, u32::MAX);
+            }
+            positions[offset] = position;
+        }
+    }
+
+    /// Same contract as [`EdgeRows::take`], for every column of the read.
+    pub(super) fn take(&self, rows: &[u64]) -> Result<Vec<ArrayRef>> {
+        let indices = rows
+            .iter()
+            .map(|&row| {
+                self.fragments
+                    .get((row >> 32) as usize)
+                    .and_then(|positions| positions.get(row as u32 as usize))
+                    .copied()
+                    .filter(|&position| position != u32::MAX)
+            })
+            .collect::<Option<Vec<u32>>>()
+            .ok_or_else(|| exec_error("Edge row missing from its own snapshot".into()))?;
+        let indices = arrow::array::UInt32Array::from(indices);
+        self.columns
+            .iter()
+            .map(|array| {
+                take(array.as_ref(), &indices, None)
+                    .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
+            })
+            .collect()
+    }
+}
+
+/// Shared by an operator's partitions: edges whose columns were fetched so far, and
+/// those columns once that count made one read worthwhile. `None` once set means
+/// [`EdgeRows::scan_columns`] declined, and chunks keep fetching their own rows.
+#[derive(Default)]
+pub(super) struct EdgeScanState(pub(super) AdaptiveOnce<Option<Arc<EdgeColumns>>>);
+
+impl EdgeScanState {
+    /// Count `fetched` more edges of `edge`, read its output columns whole once the count
+    /// reaches `scan_after`, and return that read when there is one. The fetch that
+    /// crosses the threshold already uses the read.
+    pub(super) async fn read_once(
+        &self,
+        edge: &EdgeLookup,
+        fetched: u64,
+        scan_after: u64,
+    ) -> Result<Option<Arc<EdgeColumns>>> {
+        if !edge.columns.is_empty() && self.0.should_build(fetched, scan_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    Ok::<_, GraphError>(edge.rows.scan_columns(&edge.columns).await?.map(Arc::new))
+                })
+                .await?;
+        }
+        Ok(self.0.get().cloned().flatten())
+    }
+}
+
+impl fmt::Debug for EdgeScanState {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("EdgeScanState")
+            .field("scanned", &self.0.get().is_some_and(Option::is_some))
+            .finish()
+    }
+}
+
+/// The most a read-once of relationship columns may hold in memory. Only fixed-width
+/// columns are read whole: a wide value (a string, an embedding, an image) is stored for
+/// direct access, where a take is the right read and a whole column may not fit.
+// shortcut: fixed budget (the engine sets no DataFusion memory pool); past it every chunk takes its own rows, so read per fragment if hops over larger tables need this.
+const EDGE_SCAN_BYTES: u64 = 256 << 20;
+
+// Summary only, for the same reason as `Adjacency`.
+impl fmt::Debug for EdgeRows {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("EdgeRows")
+            .field("columns", &self.schema.fields().len())
+            .finish()
+    }
+}
+
+/// A named relationship's columns other than its endpoints, fetched from `rows`.
+#[derive(Clone)]
+pub struct EdgeLookup {
+    pub(super) variable: String,
+    pub(super) rows: Arc<EdgeRows>,
+    /// Endpoint column names, output by the expansion itself.
+    pub(super) endpoints: [String; 2],
+    /// Output fields, named as the relationship scan would name them (`{variable}__{column}`).
+    pub(super) fields: Vec<Field>,
+    /// For each output field, its column index in `rows` (ascending).
+    pub(super) columns: Vec<usize>,
+}
+
+impl EdgeLookup {
+    /// Every column of `rows` except `endpoints`, or `None` if `rows` lacks one of
+    /// `names` (the relationship columns the planner expects).
+    pub fn new(
+        variable: &str,
+        rows: Arc<EdgeRows>,
+        names: &[&str],
+        endpoints: [&str; 2],
+    ) -> Option<Self> {
+        let mut columns: Vec<usize> = names
+            .iter()
+            .filter(|n| !endpoints.iter().any(|e| e.eq_ignore_ascii_case(n)))
+            .map(|n| rows.schema.index_of(n).ok())
+            .collect::<Option<_>>()?;
+        columns.sort_unstable();
+        let fields = columns
+            .iter()
+            .map(|&c| {
+                let f = rows.schema.field(c);
+                f.clone().with_name(qualify_column(variable, f.name()))
+            })
+            .collect();
+        Some(Self {
+            variable: variable.to_string(),
+            rows,
+            endpoints: endpoints.map(str::to_string),
+            fields,
+            columns,
+        })
+    }
+
+    /// Qualified output name (`k__since`) -> the table's own column name, for every
+    /// non-endpoint column, including ones pruned from the output.
+    pub(super) fn raw_columns(&self) -> HashMap<String, String> {
+        self.rows
+            .schema
+            .fields()
+            .iter()
+            .filter(|f| {
+                !self
+                    .endpoints
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(f.name()))
+            })
+            .map(|f| (qualify_column(&self.variable, f.name()), f.name().clone()))
+            .collect()
+    }
+
+    pub(super) fn compile_filter(
+        &self,
+        filter: &Expr,
+        state: &dyn Session,
+    ) -> datafusion::common::Result<CompiledFilter> {
+        CompiledFilter::new(filter, &self.raw_columns(), &self.rows.schema, state)
+    }
+
+    pub(super) fn describe_columns(&self) -> String {
+        let names: Vec<_> = self.fields.iter().map(|f| f.name().as_str()).collect();
+        format!("[{}]", names.join(", "))
+    }
+}
+
+impl fmt::Debug for EdgeLookup {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("EdgeLookup")
+            .field("variable", &self.variable)
+            .field("columns", &self.describe_columns())
+            .finish()
+    }
+}
+
+/// A fused target lookup: the target variable's columns, fetched from `rows`.
+#[derive(Clone)]
+pub struct TargetLookup {
+    pub variable: String,
+    pub rows: Arc<NodeRows>,
+    /// Output fields, named as the target scan would name them (`{variable}__{column}`).
+    pub(super) fields: Vec<Field>,
+    /// For each output field, its column index in `rows` (ascending).
+    pub(super) columns: Vec<usize>,
+}
+
+/// A moved target or relationship filter compiled for one query: evaluated on just
+/// the columns it reads, for the candidate rows of each batch.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledFilter {
+    pub(super) predicate: Arc<dyn PhysicalExpr>,
+    /// Table column indices the predicate reads, ascending (`schema`'s order).
+    pub(super) columns: Vec<usize>,
+    pub(super) schema: SchemaRef,
+}
+
+impl CompiledFilter {
+    /// Compile `filter`, an expression over qualified columns such as `b__name`,
+    /// against `table`'s own columns; `raw` maps each qualified name to its column.
+    pub(crate) fn new(
+        filter: &Expr,
+        raw: &HashMap<String, String>,
+        table: &Schema,
+        state: &dyn Session,
+    ) -> datafusion::common::Result<Self> {
+        let filter = filter
+            .clone()
+            .transform(|e| match &e {
+                Expr::Column(c) => match raw.get(&c.name) {
+                    Some(name) => Ok(Transformed::yes(Expr::Column(Column::from_name(name)))),
+                    None => Ok(Transformed::no(e)),
+                },
+                _ => Ok(Transformed::no(e)),
+            })?
+            .data;
+        let mut columns: Vec<usize> = filter
+            .column_refs()
+            .iter()
+            .map(|c| table.index_of(&c.name))
+            .collect::<std::result::Result<_, _>>()?;
+        columns.sort_unstable();
+        columns.dedup();
+        let schema = Arc::new(table.project(&columns)?);
+        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+        let mut coercer =
+            datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter::new(&df_schema);
+        let filter = filter.rewrite(&mut coercer)?.data;
+        let predicate = state.create_physical_expr(filter, &df_schema)?;
+        Ok(Self {
+            predicate,
+            columns,
+            schema,
+        })
+    }
+
+    /// Which rows of `columns` (one array per filter column) pass; null counts as false.
+    pub(super) fn keep(&self, columns: Vec<ArrayRef>) -> datafusion::common::Result<Vec<bool>> {
+        let candidates = RecordBatch::try_new(self.schema.clone(), columns)?;
+        let mask = self
+            .predicate
+            .evaluate(&candidates)?
+            .into_array(candidates.num_rows())?;
+        let mask = mask.as_boolean();
+        Ok((0..mask.len())
+            .map(|i| mask.is_valid(i) && mask.value(i))
+            .collect())
+    }
+}
+
+// Summary only, like `Adjacency`: DataFusion formats extension nodes with `{:?}`.
+impl fmt::Debug for TargetLookup {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("TargetLookup")
+            .field("variable", &self.variable)
+            .field("columns", &self.describe_columns())
+            .finish()
+    }
+}
+
+impl TargetLookup {
+    /// Qualified output name (`b__name`) -> the node table's own column name, for
+    /// every column of the table, including ones pruned from the output.
+    pub(super) fn raw_columns(&self) -> HashMap<String, String> {
+        self.rows
+            .schema
+            .fields()
+            .iter()
+            .map(|f| (qualify_column(&self.variable, f.name()), f.name().clone()))
+            .collect()
+    }
+
+    /// Compile `filter` (an expression over qualified target columns such as
+    /// `b__name`) against the target table's own columns, for per-batch evaluation.
+    pub(super) fn compile_filter(
+        &self,
+        filter: &Expr,
+        state: &dyn Session,
+    ) -> datafusion::common::Result<CompiledFilter> {
+        CompiledFilter::new(filter, &self.raw_columns(), &self.rows.schema, state)
+    }
+
+    /// `[b__id*, b__name]`: output columns, `*` marking the id rebuilt from neighbour values.
+    pub(super) fn describe_columns(&self) -> String {
+        let names: Vec<String> = self
+            .columns
+            .iter()
+            .zip(&self.fields)
+            .map(|(&c, f)| {
+                let mark = if c == self.rows.id_index { "*" } else { "" };
+                format!("{}{}", f.name(), mark)
+            })
+            .collect();
+        format!("[{}]", names.join(", "))
+    }
+
+    /// All target columns; [`PruneCsrTargetColumns`] later drops unused ones.
+    pub fn new(variable: String, rows: Arc<NodeRows>, fields: Vec<Field>) -> Self {
+        let columns = (0..fields.len()).collect();
+        Self {
+            variable,
+            rows,
+            fields,
+            columns,
+        }
+    }
+}

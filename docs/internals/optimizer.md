@@ -63,10 +63,10 @@ the branches of a `UNION` do, or a variable bound again after `WITH` to a node o
 keeps a pattern's relationships distinct sits above every multi-hop pattern and removes almost none, so a lookup after
 it would read nearly the same rows the hop did.
 
-Pruning stops at an operator that doesn't report which input columns it reads (through
-`necessary_children_exprs`): everything below it keeps all its columns. `ShortestPath` and `PathMatch` don't
-report them yet, so a hop under a shortest path still fetches every property of its target, even when the
-query returns only the path's length.
+Pruning stops at any operator that doesn't report which input columns it reads (through `necessary_children_exprs`):
+everything below it keeps all its columns. Every lance-csr extension node (`CsrExpand`, `NodeLookup`, `PathExists`,
+`TrailWalk`, `ShortestPath` and `PathMatch`) implements `necessary_children_exprs`, so pruning reaches through path
+operators to drop unread properties from hops below them (while keeping `PathMatch`'s inventory table scans intact).
 
 ### Why the order matters
 

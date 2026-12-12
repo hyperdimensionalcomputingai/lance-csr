@@ -107,7 +107,10 @@ All paths are under
 
 | File | What it holds | Origin |
 | --- | --- | --- |
-| `csr_expand.rs` | `Adjacency`, `NodeRows`, `EdgeRows`, `CsrExpandNode` and `CsrExpandExec`, `CsrExtensionPlanner`, `CsrQueryPlanner`, `PushCsrTargetFilters`, fragment diffing for `checkout_latest()` | lance-csr |
+| `csr_expand/mod.rs` | `CsrExtensionPlanner`, `CsrQueryPlanner`, `PushCsrTargetFilters`, `AdaptiveOnce`, shared helpers and re-exports | lance-csr |
+| `csr_expand/adjacency.rs` | `Adjacency`, `AdjacencyCatalog`, `Neighbors`, fragment diffing for `checkout_latest()` | lance-csr |
+| `csr_expand/storage.rs` | `NodeRows`, `EdgeRows`, `TargetLookup`, `EdgeLookup`, adaptive scan/filter caches and `CompiledFilter` | lance-csr |
+| `csr_expand/expand_exec.rs` | `CsrExpandNode` and `CsrExpandExec` | lance-csr |
 | `csr_expand/node_lookup.rs` | `NodeLookupNode` and `NodeLookupExec` | lance-csr |
 | `csr_expand/path_exists.rs` | `PathExistsNode` and `PathExistsExec` | lance-csr |
 | `csr_expand/prune_columns.rs` | `PruneCsrTargetColumns` | lance-csr |

@@ -367,6 +367,36 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
             .cloned()
             .collect()
     }
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        let input = self.inputs.first()?;
+        let schema = input.schema();
+        let width = schema.fields().len();
+        let mut input_needed: Vec<usize> = output_columns
+            .iter()
+            .copied()
+            .filter(|&i| i < width)
+            .collect();
+        for binding in &self.spec.bindings {
+            if let Some(i) = schema.index_of_column_by_name(None, &binding.id_column) {
+                input_needed.push(i);
+            } else if let Some(i) =
+                schema.index_of_column_by_name(None, &binding.variable.to_lowercase())
+            {
+                input_needed.push(i);
+            }
+        }
+        input_needed.sort_unstable();
+        input_needed.dedup();
+        if input_needed.is_empty() && width > 0 {
+            return None;
+        }
+        let mut needed = Vec::with_capacity(self.inputs.len());
+        needed.push(input_needed);
+        for source in &self.inputs[1..] {
+            needed.push((0..source.schema().fields().len()).collect());
+        }
+        Some(needed)
+    }
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
@@ -382,6 +412,9 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
         )
     }
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
+        if inputs.is_empty() {
+            return datafusion::common::internal_err!("PathMatch expected at least one input");
+        }
         let mut node = self.clone();
         let values = node.filters.iter().map(Vec::len).sum::<usize>();
         if exprs.len()
@@ -400,6 +433,15 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
                 condition, &mut exprs,
             )?);
         }
+        let old_prefix = self.inputs[0].schema().fields().len();
+        let added_fields = self
+            .schema
+            .iter()
+            .skip(old_prefix)
+            .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+            .collect();
+        let added = DFSchema::new_with_metadata(added_fields, HashMap::new())?;
+        node.schema = Arc::new(inputs[0].schema().join(&added)?);
         node.inputs = inputs;
         Ok(node)
     }

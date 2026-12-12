@@ -26,7 +26,7 @@ and updated incrementally.
 
 ## The adjacency
 
-`Adjacency` (in `csr_expand.rs`, over the store in `csr_index.rs`) holds one relationship type in one direction;
+`Adjacency` (in `csr_expand/adjacency.rs`, over the store in `csr_index.rs`) holds one relationship type in one direction;
 each type has an outgoing and an incoming one. It is built from the relationship table alone:
 
 - source endpoint values map to their neighbour ranges through one of the [source layouts](#source-layouts);
