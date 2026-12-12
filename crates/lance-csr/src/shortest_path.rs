@@ -503,30 +503,33 @@ impl ExecutionPlan for ShortestPathExec {
     }
 }
 
-/// The adjacency for a query without a CSR: built once from the edge scan, in the
-/// direction(s) the search follows.
+/// The adjacency for a query without a CSR: built once from one pass of the edge scan,
+/// in the direction(s) the search follows.
 async fn build_adjacency(
     edges: Option<Arc<dyn ExecutionPlan>>,
     spec: &ShortestPathSpec,
     context: Arc<TaskContext>,
 ) -> datafusion::common::Result<Neighbors> {
     let edges = edges.expect("an edge scan when there is no CSR");
-    let read = |from: String, to: String| {
-        let (edges, context) = (edges.clone(), context.clone());
-        async move {
-            let stream = edges.execute(0, context)?;
-            Adjacency::build_with_address_column(stream, &from, &to, None)
-                .await
-                .map(Arc::new)
-                .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
-        }
-    };
-    let (src, dst) = (spec.edge_source.clone(), spec.edge_target.clone());
+    let (src, dst) = (spec.edge_source.as_str(), spec.edge_target.as_str());
+    let stream = edges.execute(0, context)?;
+    let err = |e| datafusion::common::DataFusionError::External(Box::new(e));
     Ok(match spec.direction {
-        SearchDirection::Outgoing => Neighbors::directed(read(src, dst).await?),
-        SearchDirection::Incoming => Neighbors::directed(read(dst, src).await?),
+        SearchDirection::Outgoing => Neighbors::directed(Arc::new(
+            Adjacency::build_with_address_column(stream, src, dst, None)
+                .await
+                .map_err(err)?,
+        )),
+        SearchDirection::Incoming => Neighbors::directed(Arc::new(
+            Adjacency::build_with_address_column(stream, dst, src, None)
+                .await
+                .map_err(err)?,
+        )),
         SearchDirection::Undirected => {
-            Neighbors::undirected(read(src.clone(), dst.clone()).await?, read(dst, src).await?)
+            let (out, inc) = Adjacency::build_pair_with_address_column(stream, src, dst, None)
+                .await
+                .map_err(err)?;
+            Neighbors::undirected(Arc::new(out), Arc::new(inc))
         }
     })
 }
@@ -1605,5 +1608,148 @@ mod tests {
                 "LIMIT 1 materialized {output_rows} rows (expected <= 16)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn undirected_edge_scan_builds_both_directions_from_one_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_plan::{DisplayAs, DisplayFormatType, Partitioning};
+        use datafusion::prelude::SessionContext;
+
+        /// Single-shot execution plan mimicking Lance's `FilteredReadExec`, which drains
+        /// its shared stream on the first `execute(0)` call and yields nothing afterwards.
+        #[derive(Debug)]
+        struct OneShotEdges {
+            batch: RecordBatch,
+            calls: Arc<AtomicUsize>,
+            properties: Arc<PlanProperties>,
+        }
+
+        impl DisplayAs for OneShotEdges {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "OneShotEdges")
+            }
+        }
+
+        impl ExecutionPlan for OneShotEdges {
+            fn name(&self) -> &str {
+                "OneShotEdges"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn PhysicalExpr>,
+                )
+                    -> datafusion::common::Result<TreeNodeRecursion>,
+            ) -> datafusion::common::Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::common::Result<SendableRecordBatchStream> {
+                let first = self.calls.fetch_add(1, AtomicOrdering::SeqCst) == 0;
+                let batches = if first {
+                    vec![Ok(self.batch.clone())]
+                } else {
+                    vec![]
+                };
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.batch.schema(),
+                    futures::stream::iter(batches),
+                )))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, true),
+            Field::new("dst", DataType::Int64, true),
+        ]));
+        // Reverse edge 2->1, alternative route 1->3->2, 1->4, duplicate 2->1, self-loop 1->1,
+        // and a null endpoint row.
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(2),
+                    Some(2),
+                    Some(1),
+                    Some(1),
+                    Some(3),
+                    Some(1),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(3),
+                    Some(4),
+                    Some(2),
+                    Some(1),
+                    Some(2),
+                ])),
+            ],
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let edges: Arc<dyn ExecutionPlan> = Arc::new(OneShotEdges {
+            batch,
+            calls: calls.clone(),
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+        });
+        let spec = ShortestPathSpec {
+            source_column: "a__id".into(),
+            target_column: "b__id".into(),
+            direction: SearchDirection::Undirected,
+            min_hops: 1,
+            max_hops: 3,
+            all: true,
+            length_column: "length".into(),
+            nodes_column: "nodes".into(),
+            edge_source: "src".into(),
+            edge_target: "dst".into(),
+        };
+        let ctx = SessionContext::new();
+        let adjacency = build_adjacency(Some(edges), &spec, ctx.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "undirected build must scan the edge plan exactly once"
+        );
+
+        // Self-loop 1->1 is visited once; both reverse edges 2->1 are reachable from 1.
+        let mut from_1 = Vec::new();
+        adjacency.for_each_neighbor(1, |n| from_1.push(n as i64));
+        from_1.sort_unstable();
+        assert_eq!(from_1, vec![1, 2, 2, 3, 4]);
+
+        // Bidirectional shortest path from 1 to 2 finds the two parallel 1-hop reverse edges.
+        let (depth, parents) =
+            search_bidirectional(&adjacency, &adjacency, 1, 2, spec.max_hops).await;
+        assert_eq!(depth.get(&2).copied(), Some(1));
+        assert_eq!(parents.get(&2).map(Vec::as_slice), Some(&[1, 1][..]));
     }
 }

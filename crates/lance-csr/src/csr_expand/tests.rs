@@ -1349,3 +1349,75 @@ async fn edge_filter_keeps_the_same_rows_per_edge_and_by_mask() {
         assert!(masked.0.get().is_some());
     }
 }
+
+#[tokio::test]
+async fn build_pair_matches_separate_builds_with_row_addresses() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("src", DataType::Int64, true),
+        Field::new("dst", DataType::Int64, true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![
+                Some(2),
+                Some(2),
+                Some(1),
+                None,
+                Some(3),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(4),
+                None,
+            ])),
+            Arc::new(arrow::array::UInt64Array::from(vec![10, 11, 12, 13, 14])),
+        ],
+    )
+    .unwrap();
+    let stream = || {
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            futures::stream::iter(vec![Ok(batch.clone())]),
+        )) as SendableRecordBatchStream
+    };
+    let (pair_out, pair_inc) =
+        Adjacency::build_pair_with_address_column(stream(), "src", "dst", Some(ROW_ADDR))
+            .await
+            .unwrap();
+    let sep_out = Adjacency::build_with_address_column(stream(), "src", "dst", Some(ROW_ADDR))
+        .await
+        .unwrap();
+    let sep_inc = Adjacency::build_with_address_column(stream(), "dst", "src", Some(ROW_ADDR))
+        .await
+        .unwrap();
+
+    for key in [1, 2, 3, 4] {
+        let mut p_out = Vec::new();
+        let mut s_out = Vec::new();
+        pair_out
+            .candidates_from::<true>(key, &mut 0)
+            .flatten()
+            .for_each(|x| p_out.push(x));
+        sep_out
+            .candidates_from::<true>(key, &mut 0)
+            .flatten()
+            .for_each(|x| s_out.push(x));
+        assert_eq!(p_out, s_out, "forward key={key}");
+
+        let mut p_inc = Vec::new();
+        let mut s_inc = Vec::new();
+        pair_inc
+            .candidates_from::<true>(key, &mut 0)
+            .flatten()
+            .for_each(|x| p_inc.push(x));
+        sep_inc
+            .candidates_from::<true>(key, &mut 0)
+            .flatten()
+            .for_each(|x| s_inc.push(x));
+        assert_eq!(p_inc, s_inc, "reverse key={key}");
+    }
+}

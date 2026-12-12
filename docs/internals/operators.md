@@ -247,8 +247,9 @@ not the product of the degrees along every path. A last hop to a bound node read
 ## `ShortestPath`: breadth-first search over the adjacency
 
 `shortestPath` and `allShortestPaths` run as a breadth-first search over the CSR adjacency. Without a CSR, the node
-gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from it once per
-query, shared by all partitions. When the query reads only the length, the operator skips constructing the
+gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from one pass of that
+scan once per query (building both directions from the same pass for undirected searches), shared by all partitions.
+When the query reads only the length, the operator skips constructing the
 list of node ids. With `allShortestPaths`, it still emits a row for each shortest path.
 
 - A source with one target searches from both ends using the outgoing and incoming adjacency. It expands the smaller

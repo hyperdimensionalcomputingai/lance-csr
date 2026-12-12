@@ -260,6 +260,45 @@ impl Adjacency {
             }
             position += batch.num_rows() as u64;
         }
+        Ok(Self::from_edges(edges))
+    }
+
+    /// Consume a relationship stream once and build both `(from -> to, to -> from)`
+    /// adjacencies from the same endpoint pairs.
+    pub(crate) async fn build_pair_with_address_column<E: fmt::Display>(
+        mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+        address_column: Option<&str>,
+    ) -> Result<(Self, Self)> {
+        let mut forward: Vec<(i64, u64, u64)> = Vec::new();
+        let mut reverse: Vec<(i64, u64, u64)> = Vec::new();
+        let mut position = 0u64;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| exec_error(format!("Failed to read edges: {}", e)))?;
+            let from_col = int64_column(&batch, from)?;
+            let to_col = int64_column(&batch, to)?;
+            let addresses = address_column
+                .and_then(|name| batch.column_by_name(name))
+                .map(|c| c.as_primitive::<arrow::datatypes::UInt64Type>().clone());
+            for i in 0..batch.num_rows() {
+                if from_col.is_null(i) || to_col.is_null(i) {
+                    continue;
+                }
+                let row = addresses
+                    .as_ref()
+                    .map_or(position + i as u64, |a| a.value(i));
+                let src = from_col.value(i);
+                let dst = to_col.value(i);
+                forward.push((src, dst as u64, row));
+                reverse.push((dst, src as u64, row));
+            }
+            position += batch.num_rows() as u64;
+        }
+        Ok((Self::from_edges(forward), Self::from_edges(reverse)))
+    }
+
+    fn from_edges(mut edges: Vec<(i64, u64, u64)>) -> Self {
         // Grouped by source, each source's edges in table order.
         edges.sort_unstable_by_key(|&(key, _, row)| (key, row));
         // Each source's first row and where its edges start, in key order.
@@ -297,7 +336,7 @@ impl Adjacency {
         drop(edges);
         let csr = CsrIndex::from_packed(offsets.into(), neighbors.into(), PackedU64::pack(&rows))
             .expect("offsets built from the sorted edges");
-        Ok(Self::from_base(&keys, csr).expect("keys are distinct"))
+        Self::from_base(&keys, csr).expect("keys are distinct")
     }
 
     /// A new adjacency sharing this base, with `removed` edge rows tombstoned and
@@ -446,7 +485,7 @@ impl Adjacency {
     /// visible to cancellation without repeating lookups for every edge. Without
     /// `ROWS` the edge row is 0 and never loaded, so plain hops pay nothing for it.
     #[inline(always)]
-    fn candidates_from<'a, const ROWS: bool>(
+    pub(super) fn candidates_from<'a, const ROWS: bool>(
         &'a self,
         key: i64,
         offset: &'a mut usize,
