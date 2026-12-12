@@ -1044,34 +1044,24 @@ impl Ready {
                     ("src", Arc::new(Int64Array::from(from)) as ArrayRef),
                     ("dst", Arc::new(Int64Array::from(to)) as ArrayRef),
                 ])?;
-                let stream = || {
-                    let chunks: Vec<_> = (0..batch.num_rows())
-                        .step_by(1024)
-                        .map(|start| batch.slice(start, (batch.num_rows() - start).min(1024)))
-                        .collect();
-                    Box::pin(RecordBatchStreamAdapter::new(
-                        batch.schema(),
-                        futures::stream::iter(chunks).then(|batch| async move {
-                            cooperative_yield().await;
-                            Ok(batch)
-                        }),
-                    )) as SendableRecordBatchStream
-                };
+                let chunks: Vec<_> = (0..batch.num_rows())
+                    .step_by(1024)
+                    .map(|start| batch.slice(start, (batch.num_rows() - start).min(1024)))
+                    .collect();
+                let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                    batch.schema(),
+                    futures::stream::iter(chunks).then(|batch| async move {
+                        cooperative_yield().await;
+                        Ok(batch)
+                    }),
+                ));
+                let (forward, reverse) =
+                    Adjacency::build_pair_with_address_column(stream, "src", "dst", None)
+                        .await
+                        .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
                 ReadyMode::Shortest {
-                    forward: Neighbors::directed(Arc::new(
-                        Adjacency::build(stream(), "src", "dst")
-                            .await
-                            .map_err(|e| {
-                                datafusion::common::DataFusionError::External(Box::new(e))
-                            })?,
-                    )),
-                    reverse: Neighbors::directed(Arc::new(
-                        Adjacency::build(stream(), "dst", "src")
-                            .await
-                            .map_err(|e| {
-                                datafusion::common::DataFusionError::External(Box::new(e))
-                            })?,
-                    )),
+                    forward: Neighbors::directed(Arc::new(forward)),
+                    reverse: Neighbors::directed(Arc::new(reverse)),
                 }
             } else {
                 ReadyMode::Inventory { edges_allowed }
