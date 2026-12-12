@@ -49,7 +49,8 @@ use crate::case_insensitive::EqIgnoreCase;
 use crate::config::{GraphConfig, RelationshipMapping};
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
-    CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns, PushCsrTargetFilters,
+    AdjacencyScratch, CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns,
+    PushCsrTargetFilters,
 };
 use crate::csr_store;
 use crate::error::{GraphError, Result};
@@ -75,9 +76,23 @@ pub enum EngineSource {
     /// In-memory Arrow data supplied by the caller. Treated as immutable: replacing
     /// it requires a new engine.
     Arrow(RecordBatch),
+    /// In-memory Arrow table split across batches, kept zero-copy without concatenating.
+    ArrowBatches {
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    },
 }
 
 impl EngineSource {
+    /// Build an in-memory source from zero or more Arrow batches without concatenating.
+    pub fn from_batches(schema: SchemaRef, mut batches: Vec<RecordBatch>) -> Self {
+        batches.retain(|b| b.num_rows() > 0);
+        if batches.len() == 1 {
+            Self::Arrow(batches.pop().expect("len == 1"))
+        } else {
+            Self::ArrowBatches { schema, batches }
+        }
+    }
     /// Open a Lance dataset at `uri`, pinned to `version` (`None` means the latest).
     ///
     /// `storage_options` are kept so [`CypherEngine::checkout_latest`] can reopen the same
@@ -143,6 +158,15 @@ impl EngineSource {
                     exec_error(format!("Failed to create MemTable for {}: {}", name, e))
                 })?,
             ),
+            Self::ArrowBatches { schema, batches } => Arc::new(
+                MemTable::try_new(
+                    schema.clone(),
+                    memtable_partitions_from_batches(schema, batches),
+                )
+                .map_err(|e| {
+                    exec_error(format!("Failed to create MemTable for {}: {}", name, e))
+                })?,
+            ),
         })
     }
 
@@ -162,40 +186,9 @@ impl EngineSource {
                 "_rowaddr".to_string(),
             )),
             Self::Arrow(batch) => {
-                let schema = batch.schema();
-                let mut column = "__lance_csr_edge_ordinal".to_string();
-                while schema
-                    .fields()
-                    .iter()
-                    .any(|f| f.name().eq_ignore_ascii_case(&column))
-                {
-                    column.push('_');
-                }
-                let mut fields: Vec<arrow_schema::FieldRef> =
-                    schema.fields().iter().cloned().collect();
-                fields.push(Arc::new(arrow_schema::Field::new(
-                    &column,
-                    arrow_schema::DataType::UInt64,
-                    false,
-                )));
-                let mut columns = batch.columns().to_vec();
-                columns.push(Arc::new(arrow_array::UInt64Array::from_iter_values(
-                    0..batch.num_rows() as u64,
-                )));
-                let numbered = RecordBatch::try_new(
-                    Arc::new(arrow_schema::Schema::new_with_metadata(
-                        fields,
-                        schema.metadata().clone(),
-                    )),
-                    columns,
-                )
-                .map_err(|e| exec_error(format!("Failed to number edges of {}: {}", name, e)))?;
-                let table = MemTable::try_new(numbered.schema(), memtable_partitions(&numbered))
-                    .map_err(|e| {
-                        exec_error(format!("Failed to create MemTable for {}: {}", name, e))
-                    })?;
-                Ok((Arc::new(table), column))
+                occurrence_memtable(name, &batch.schema(), std::slice::from_ref(batch))
             }
+            Self::ArrowBatches { schema, batches } => occurrence_memtable(name, schema, batches),
         }
     }
 
@@ -203,7 +196,7 @@ impl EngineSource {
     pub fn lance_version(&self) -> Option<u64> {
         match self {
             Self::Lance { dataset, .. } => Some(dataset.manifest().version),
-            Self::Arrow(_) => None,
+            Self::Arrow(_) | Self::ArrowBatches { .. } => None,
         }
     }
 
@@ -212,12 +205,20 @@ impl EngineSource {
     fn same_data(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Lance { dataset: a, .. }, Self::Lance { dataset: b, .. }) => Arc::ptr_eq(a, b),
-            (Self::Arrow(a), Self::Arrow(b)) => {
-                a.num_columns() == b.num_columns()
-                    && a.columns()
+            (Self::Arrow(a), Self::Arrow(b)) => same_batch_data(a, b),
+            (
+                Self::ArrowBatches {
+                    batches: a_batches, ..
+                },
+                Self::ArrowBatches {
+                    batches: b_batches, ..
+                },
+            ) => {
+                a_batches.len() == b_batches.len()
+                    && a_batches
                         .iter()
-                        .zip(b.columns())
-                        .all(|(x, y)| x.to_data().ptr_eq(&y.to_data()))
+                        .zip(b_batches)
+                        .all(|(a, b)| same_batch_data(a, b))
             }
             _ => false,
         }
@@ -228,6 +229,9 @@ impl EngineSource {
         Arc::new(match self {
             Self::Lance { dataset, .. } => EdgeRows::from_lance(dataset.clone()),
             Self::Arrow(batch) => EdgeRows::from_batch(batch.clone()),
+            Self::ArrowBatches { schema, batches } => {
+                EdgeRows::from_batches(schema.clone(), batches.clone())
+            }
         })
     }
 
@@ -249,6 +253,9 @@ impl EngineSource {
                 stream.map(move |b| b.map_err(scan_error)).boxed()
             }
             Self::Arrow(batch) => futures::stream::iter([Ok(batch.clone())]).boxed(),
+            Self::ArrowBatches { batches, .. } => {
+                futures::stream::iter(batches.clone().into_iter().map(Ok)).boxed()
+            }
         })
     }
 
@@ -257,6 +264,7 @@ impl EngineSource {
         match self {
             Self::Lance { dataset, .. } => Arc::new(dataset.schema().into()),
             Self::Arrow(batch) => batch.schema(),
+            Self::ArrowBatches { schema, .. } => schema.clone(),
         }
     }
 
@@ -299,6 +307,11 @@ impl EngineSource {
                     .boxed()
             }
             Self::Arrow(batch) => futures::stream::iter([project(batch.clone())]).boxed(),
+            Self::ArrowBatches { batches, .. } => {
+                let projected: Vec<Result<RecordBatch>> =
+                    batches.iter().cloned().map(&project).collect();
+                futures::stream::iter(projected).boxed()
+            }
         })
     }
 
@@ -306,6 +319,7 @@ impl EngineSource {
     pub(crate) async fn num_rows(&self, name: &str) -> Result<usize> {
         Ok(match self {
             Self::Arrow(batch) => batch.num_rows(),
+            Self::ArrowBatches { batches, .. } => batches.iter().map(RecordBatch::num_rows).sum(),
             Self::Lance { dataset, .. } => dataset
                 .count_rows(None)
                 .await
@@ -933,18 +947,34 @@ async fn build_engine_state(
 
     validate_sources(config, &schemas)?;
     let (csr, node_index) = if options.use_csr {
-        // Node indexes scan while stored CSRs decode on the blocking pool.
-        futures::try_join!(
-            build_csr_entries(
+        if options.persist_csr == PersistCsr::Off {
+            // Without stored CSRs decoding on the blocking pool, running sequentially
+            // avoids overlapping node-index and CSR transient build buffers.
+            let node_index = build_node_index(config, &sources, previous).await?;
+            let csr = build_csr_entries(
                 config,
                 &sources,
                 &schemas,
                 previous,
                 rebuild_deltas,
                 options.persist_csr,
-            ),
-            build_node_index(config, &sources, previous),
-        )?
+            )
+            .await?;
+            (csr, node_index)
+        } else {
+            // Node indexes scan while stored CSRs decode on the blocking pool.
+            futures::try_join!(
+                build_csr_entries(
+                    config,
+                    &sources,
+                    &schemas,
+                    previous,
+                    rebuild_deltas,
+                    options.persist_csr,
+                ),
+                build_node_index(config, &sources, previous),
+            )?
+        }
     } else {
         (HashMap::new(), HashMap::new())
     };
@@ -1024,6 +1054,9 @@ async fn build_node_index(
                 NodeRows::from_lance(dataset.clone(), &mapping.id_field).await?
             }
             EngineSource::Arrow(batch) => NodeRows::from_batch(batch.clone(), &mapping.id_field)?,
+            EngineSource::ArrowBatches { schema, batches } => {
+                NodeRows::from_batches(schema.clone(), batches.clone(), &mapping.id_field)?
+            }
         };
         if let Some(rows) = rows {
             entries.insert(
@@ -1048,18 +1081,85 @@ const MEMTABLE_BATCH_ROWS: usize = 8192;
 /// `RoundRobinBatch` repartitioning moves whole batches, so every operator that does
 /// not hash-repartition (such as `CsrExpandExec`) would run on one thread over all of
 /// it. Slicing shares the input's buffers; nothing is copied.
+fn same_batch_data(a: &RecordBatch, b: &RecordBatch) -> bool {
+    a.num_columns() == b.num_columns()
+        && a.columns()
+            .iter()
+            .zip(b.columns())
+            .all(|(x, y)| x.to_data().ptr_eq(&y.to_data()))
+}
+
+fn occurrence_memtable(
+    name: &str,
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<(Arc<dyn TableProvider>, String)> {
+    let mut column = "__lance_csr_edge_ordinal".to_string();
+    while schema
+        .fields()
+        .iter()
+        .any(|f| f.name().eq_ignore_ascii_case(&column))
+    {
+        column.push('_');
+    }
+    let mut fields: Vec<arrow_schema::FieldRef> = schema.fields().iter().cloned().collect();
+    fields.push(Arc::new(arrow_schema::Field::new(
+        &column,
+        arrow_schema::DataType::UInt64,
+        false,
+    )));
+    let out_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let mut numbered = Vec::with_capacity(batches.len());
+    let mut offset = 0u64;
+    for batch in batches {
+        let len = batch.num_rows() as u64;
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(arrow_array::UInt64Array::from_iter_values(
+            offset..offset + len,
+        )));
+        numbered.push(
+            RecordBatch::try_new(out_schema.clone(), columns)
+                .map_err(|e| exec_error(format!("Failed to number edges of {}: {}", name, e)))?,
+        );
+        offset += len;
+    }
+    let table = MemTable::try_new(
+        out_schema.clone(),
+        memtable_partitions_from_batches(&out_schema, &numbered),
+    )
+    .map_err(|e| exec_error(format!("Failed to create MemTable for {}: {}", name, e)))?;
+    Ok((Arc::new(table), column))
+}
+
 fn memtable_partitions(batch: &RecordBatch) -> Vec<Vec<RecordBatch>> {
+    memtable_partitions_from_batches(&batch.schema(), std::slice::from_ref(batch))
+}
+
+fn memtable_partitions_from_batches(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Vec<Vec<RecordBatch>> {
     let partitions = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     let mut out = vec![Vec::new(); partitions];
-    let rows = batch.num_rows();
-    if rows == 0 {
-        return vec![vec![batch.clone()]];
+    let mut chunk_idx = 0usize;
+    for batch in batches {
+        let rows = batch.num_rows();
+        if rows == 0 {
+            continue;
+        }
+        for offset in (0..rows).step_by(MEMTABLE_BATCH_ROWS) {
+            let len = MEMTABLE_BATCH_ROWS.min(rows - offset);
+            out[chunk_idx % partitions].push(batch.slice(offset, len));
+            chunk_idx += 1;
+        }
     }
-    for (i, offset) in (0..rows).step_by(MEMTABLE_BATCH_ROWS).enumerate() {
-        let len = MEMTABLE_BATCH_ROWS.min(rows - offset);
-        out[i % partitions].push(batch.slice(offset, len));
+    if chunk_idx == 0 {
+        return vec![vec![RecordBatch::new_empty(schema.clone())]];
     }
     out.retain(|p| !p.is_empty());
     out
@@ -1222,8 +1322,8 @@ async fn build_csr_entries(
 ) -> Result<HashMap<String, CsrEntry>> {
     // Types run concurrently so stored loads, which decode on the blocking pool, overlap.
     // Deltas and builds run on this task, where overlapping gains nothing and would blur
-    // each one's `build_ms`, so they take turns.
-    let one_at_a_time = futures::lock::Mutex::new(());
+    // each one's `build_ms`, so they take turns and reuse one scratch workspace.
+    let one_at_a_time = futures::lock::Mutex::new(AdjacencyScratch::default());
     let one_at_a_time = &one_at_a_time;
     // Collected first: a lazy `map` closure over borrows makes `checkout_latest()` lose `Send`.
     let entries: Vec<_> = config
@@ -1264,7 +1364,7 @@ async fn build_csr_entries(
                 }
             }
 
-            let _turn = one_at_a_time.lock().await;
+            let mut scratch = one_at_a_time.lock().await;
             if let Some(old) = previous_entry.filter(|_| !rebuild_deltas) {
                 if let Some(entry) = try_apply_csr_delta(old, source, src.name(), dst.name()).await
                 {
@@ -1279,20 +1379,25 @@ async fn build_csr_entries(
             let scan = || source.edge_stream(src.name(), dst.name());
             let address_column = match source {
                 EngineSource::Lance { .. } => Some("_rowaddr"),
-                EngineSource::Arrow(_) => None,
+                EngineSource::Arrow(_) | EngineSource::ArrowBatches { .. } => None,
             };
-            let outgoing = Adjacency::build_with_address_column(
+            let expected_edges = source.num_rows(name).await.ok();
+            let outgoing = Adjacency::build_with_scratch(
                 scan().await?,
                 src.name(),
                 dst.name(),
                 address_column,
+                expected_edges,
+                &mut scratch,
             )
             .await?;
-            let incoming = Adjacency::build_with_address_column(
+            let incoming = Adjacency::build_with_scratch(
                 scan().await?,
                 dst.name(),
                 src.name(),
                 address_column,
+                expected_edges,
+                &mut scratch,
             )
             .await?;
             let build_ms = started.elapsed().as_secs_f64() * 1e3;

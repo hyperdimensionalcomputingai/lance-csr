@@ -1179,7 +1179,59 @@ async fn target_columns_read_once_match_fetches_by_row_id() {
             }
         }
         assert!(scanned.take(&[u64::MAX], &[2]).is_err());
+        assert!(scanned
+            .take(&[], &[1, 2])
+            .unwrap()
+            .iter()
+            .all(|a| a.is_empty()));
     }
+}
+
+#[tokio::test]
+async fn multi_batch_memory_tables_match_single_batch() {
+    use arrow::array::StringArray;
+
+    let make = |ids: Vec<i64>, names: Vec<&str>| {
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+            ("name", Arc::new(StringArray::from(names)) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let b0 = make(vec![10, 20], vec!["a", "b"]);
+    let b_empty = make(vec![], vec![]);
+    let b1 = make(vec![30, 40, 50], vec!["c", "d", "e"]);
+    let schema = b0.schema();
+    let nodes = NodeRows::from_batches(
+        schema.clone(),
+        vec![b0.clone(), b_empty.clone(), b1.clone()],
+        "id",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(nodes.num_rows(), 5);
+    let positions: Vec<u64> = [50, 10, 30, 50, 20]
+        .iter()
+        .map(|&id| nodes.position(id).unwrap())
+        .collect();
+    assert_eq!(positions, vec![4, 0, 2, 4, 1]);
+    let taken = nodes.take(&positions, &[1]).await.unwrap();
+    let got: Vec<&str> = taken[0]
+        .as_string::<i32>()
+        .iter()
+        .map(|v| v.unwrap())
+        .collect();
+    assert_eq!(got, vec!["e", "a", "c", "e", "b"]);
+    assert!(nodes.take(&[5], &[1]).await.is_err());
+
+    let edges = EdgeRows::from_batches(schema, vec![b0, b_empty, b1]);
+    let all = edges.read_all().await.unwrap();
+    assert_eq!(all.num_rows(), 5);
+    let edge_taken = edges.take(&[4, 1], &[0, 1]).await.unwrap();
+    assert_eq!(
+        edge_taken[0].as_primitive::<Int64Type>().values(),
+        &[50, 20]
+    );
 }
 
 #[tokio::test]

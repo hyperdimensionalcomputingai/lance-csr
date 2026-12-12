@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow::array::{
     new_empty_array, Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt64Array,
 };
-use arrow::compute::take;
+use arrow::compute::{interleave, take};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -39,12 +39,92 @@ pub struct NodeRows {
     pub(super) fetched_cells: std::sync::atomic::AtomicUsize,
 }
 
+/// One or more Arrow batches addressed by flat row index (`0..num_rows`), without
+/// copying multi-chunk tables into a single contiguous batch.
+struct MemoryTable {
+    batches: Vec<RecordBatch>,
+    /// Starting row index of each non-empty batch in `batches`.
+    starts: Vec<u64>,
+    num_rows: usize,
+}
+
+impl MemoryTable {
+    fn from_batch(batch: RecordBatch) -> Self {
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            Self {
+                batches: Vec::new(),
+                starts: Vec::new(),
+                num_rows: 0,
+            }
+        } else {
+            Self {
+                batches: vec![batch],
+                starts: vec![0],
+                num_rows,
+            }
+        }
+    }
+
+    fn from_batches(batches: Vec<RecordBatch>) -> Self {
+        let mut non_empty = Vec::with_capacity(batches.len());
+        let mut starts = Vec::with_capacity(batches.len());
+        let mut offset = 0u64;
+        for batch in batches {
+            let rows = batch.num_rows();
+            if rows > 0 {
+                starts.push(offset);
+                offset += rows as u64;
+                non_empty.push(batch);
+            }
+        }
+        Self {
+            batches: non_empty,
+            starts,
+            num_rows: offset as usize,
+        }
+    }
+
+    fn take(&self, positions: &[u64], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        if let [batch] = self.batches.as_slice() {
+            let indices = UInt64Array::from(positions.to_vec());
+            return columns
+                .iter()
+                .map(|&c| take(batch.column(c).as_ref(), &indices, None))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| exec_error(format!("Failed to take rows: {}", e)));
+        }
+        let mut indices = Vec::with_capacity(positions.len());
+        let total = self.num_rows as u64;
+        for &pos in positions {
+            if pos >= total {
+                return Err(exec_error(format!(
+                    "Row position {} out of bounds for {} rows",
+                    pos, total
+                )));
+            }
+            let chunk = self.starts.partition_point(|&s| s <= pos) - 1;
+            let local = (pos - self.starts[chunk]) as usize;
+            indices.push((chunk, local));
+        }
+        columns
+            .iter()
+            .map(|&c| {
+                let arrays: Vec<&dyn Array> =
+                    self.batches.iter().map(|b| b.column(c).as_ref()).collect();
+                interleave(&arrays, &indices)
+            })
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
+    }
+}
+
 /// A table whose rows are fetched by position.
 enum TableData {
     /// Pinned dataset; positions are Lance row ids (node tables) or row addresses
     /// (relationship tables), which stay valid for this version.
     Lance(Arc<Dataset>),
-    Memory(RecordBatch),
+    Memory(MemoryTable),
 }
 
 impl TableData {
@@ -91,14 +171,7 @@ impl TableData {
                 .map_err(take_error)?;
                 Ok(batch.columns().to_vec())
             }
-            Self::Memory(batch) => {
-                let indices = UInt64Array::from(positions.to_vec());
-                columns
-                    .iter()
-                    .map(|&c| take(batch.column(c).as_ref(), &indices, None))
-                    .collect::<std::result::Result<_, _>>()
-                    .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
-            }
+            Self::Memory(table) => table.take(positions, columns),
         }
     }
 }
@@ -117,8 +190,9 @@ impl NodeRows {
         let mut scanner = dataset.scan();
         scanner.project(&[id_name.as_str()]).map_err(lance_err)?;
         scanner.with_row_id();
+        let expected = dataset.count_rows(None).await.unwrap_or(0);
         let mut stream = scanner.try_into_stream().await.map_err(lance_err)?;
-        let mut positions = FastMap::default();
+        let mut positions = FastMap::with_capacity_and_hasher(expected, Default::default());
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(lance_err)?;
             let ids = int64_column(&batch, &id_name)?;
@@ -143,18 +217,33 @@ impl NodeRows {
 
     /// Index an in-memory node table. Same `None` rules as [`Self::from_lance`].
     pub fn from_batch(batch: RecordBatch, id_column: &str) -> Result<Option<Self>> {
-        let Some((id_index, id_name)) = supported_id_column(&batch.schema(), id_column) else {
+        let schema = batch.schema();
+        Self::from_batches(schema, vec![batch], id_column)
+    }
+
+    /// Index an in-memory node table split across batches without concatenating them.
+    pub fn from_batches(
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        id_column: &str,
+    ) -> Result<Option<Self>> {
+        let Some((id_index, id_name)) = supported_id_column(&schema, id_column) else {
             return Ok(None);
         };
-        let ids = int64_column(&batch, &id_name)?;
-        let mut positions = FastMap::default();
-        if !insert_unique(&mut positions, &ids, |i| i as u64) {
-            return Ok(None);
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let mut positions = FastMap::with_capacity_and_hasher(total_rows, Default::default());
+        let mut offset = 0u64;
+        for batch in &batches {
+            let ids = int64_column(batch, &id_name)?;
+            if !insert_unique(&mut positions, &ids, |i| offset + i as u64) {
+                return Ok(None);
+            }
+            offset += batch.num_rows() as u64;
         }
         Ok(Some(Self {
             positions,
-            schema: batch.schema(),
-            data: TableData::Memory(batch),
+            schema,
+            data: TableData::Memory(MemoryTable::from_batches(batches)),
             id_index,
             #[cfg(test)]
             fetched_cells: std::sync::atomic::AtomicUsize::new(0),
@@ -193,11 +282,17 @@ impl NodeRows {
     }
 
     /// `columns` (ascending schema indices) of every row, from one sequential read.
-    /// `None` for an in-memory table, which already gathers without I/O.
+    /// `None` for an in-memory table, which already gathers without I/O, or when the
+    /// scanned columns plus row-id map would exceed [`TARGET_SCAN_BYTES`].
     pub(super) async fn scan_columns(&self, columns: &[usize]) -> Result<Option<TargetColumns>> {
         let TableData::Lance(dataset) = &self.data else {
             return Ok(None);
         };
+        // Row-id map alone is ~16 bytes per entry; skip the scan early if that exceeds budget.
+        let est_index_bytes = self.num_rows().saturating_mul(16);
+        if est_index_bytes > TARGET_SCAN_BYTES {
+            return Ok(None);
+        }
         let scan_error = |e: lance::Error| exec_error(format!("Failed to scan nodes: {}", e));
         let names: Vec<&str> = columns
             .iter()
@@ -207,78 +302,118 @@ impl NodeRows {
         scanner.project(&names).map_err(scan_error)?;
         scanner.with_row_id();
         let mut stream = scanner.try_into_stream().await.map_err(scan_error)?;
-        let mut index = FastMap::default();
+        let mut index: FastMap<u64, (u32, u32)> =
+            FastMap::with_capacity_and_hasher(self.num_rows(), Default::default());
         let mut parts: Vec<Vec<ArrayRef>> = vec![Vec::new(); columns.len()];
+        let mut bytes = est_index_bytes;
+        let mut chunk_idx = 0usize;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(scan_error)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let Ok(chunk) = u32::try_from(chunk_idx) else {
+                return Ok(None);
+            };
             let row_ids = batch
                 .column_by_name(lance::dataset::ROW_ID)
                 .ok_or_else(|| exec_error("Node scan returned no row ids".into()))?
                 .as_primitive::<arrow::datatypes::UInt64Type>();
-            // Row ids are not offsets (fragments, deletions, stable ids), so map them.
-            for &row_id in row_ids.values() {
-                let next = index.len() as u64;
-                index.insert(row_id, next);
+            for (local, &row_id) in row_ids.values().iter().enumerate() {
+                let Ok(local) = u32::try_from(local) else {
+                    return Ok(None);
+                };
+                index.insert(row_id, (chunk, local));
             }
             for (part, name) in parts.iter_mut().zip(&names) {
-                part.push(
-                    batch
-                        .column_by_name(name)
-                        .cloned()
-                        .ok_or_else(|| exec_error("Node scan lost a column".into()))?,
-                );
+                let col = batch
+                    .column_by_name(name)
+                    .cloned()
+                    .ok_or_else(|| exec_error("Node scan lost a column".into()))?;
+                bytes = bytes.saturating_add(col.get_array_memory_size());
+                if bytes > TARGET_SCAN_BYTES {
+                    return Ok(None);
+                }
+                part.push(col);
             }
+            chunk_idx += 1;
             cooperative_yield().await;
         }
-        let concat_error = |e: arrow::error::ArrowError| exec_error(e.to_string());
-        let arrays = parts
-            .iter()
-            .zip(columns)
-            .map(|(part, &c)| {
-                let part: Vec<&dyn Array> = part.iter().map(|a| a.as_ref()).collect();
-                if part.is_empty() {
-                    Ok((c, new_empty_array(self.schema.field(c).data_type())))
-                } else {
-                    arrow::compute::concat(&part)
-                        .map(|a| (c, a))
-                        .map_err(concat_error)
-                }
-            })
-            .collect::<Result<_>>()?;
+        let arrays = columns.iter().copied().zip(parts).collect();
         Ok(Some(TargetColumns {
+            schema: self.schema.clone(),
             index,
             columns: arrays,
         }))
     }
 }
 
+/// Byte budget for one adaptive [`TargetColumns`] scan, matching [`EDGE_SCAN_BYTES`].
+/// Past it, chunks fall back to per-batch `take_rows` instead of caching whole columns.
+const TARGET_SCAN_BYTES: usize = EDGE_SCAN_BYTES as usize;
+
 /// A target table's columns read once, sequentially, for a hop that fetches a large
 /// share of it; later fetches gather from memory instead of reading pages again.
 pub(super) struct TargetColumns {
-    /// Lance row id -> position in `columns`' arrays.
-    index: FastMap<u64, u64>,
-    /// Schema index -> the column's values for every row.
-    columns: Vec<(usize, ArrayRef)>,
+    schema: SchemaRef,
+    /// Lance row id -> `(chunk index, row offset in chunk)`.
+    index: FastMap<u64, (u32, u32)>,
+    /// Schema index -> column chunks kept as read (no `concat` copy).
+    columns: Vec<(usize, Vec<ArrayRef>)>,
 }
 
 impl TargetColumns {
     /// Same contract as [`NodeRows::take`], for columns this read covers.
     pub(super) fn take(&self, positions: &[u64], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        if positions.is_empty() {
+            return Ok(columns
+                .iter()
+                .map(|&c| new_empty_array(self.schema.field(c).data_type()))
+                .collect());
+        }
+        let single_chunk = self
+            .columns
+            .first()
+            .is_some_and(|(_, chunks)| chunks.len() == 1);
+        if single_chunk {
+            let indices = positions
+                .iter()
+                .map(|p| self.index.get(p).map(|&(_, local)| u64::from(local)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| exec_error("Node row missing from its own snapshot".into()))?;
+            let indices = UInt64Array::from(indices);
+            return columns
+                .iter()
+                .map(|c| {
+                    let (_, chunks) = self
+                        .columns
+                        .iter()
+                        .find(|(column, _)| column == c)
+                        .ok_or_else(|| exec_error("Target column was not read".into()))?;
+                    take(chunks[0].as_ref(), &indices, None)
+                        .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
+                })
+                .collect();
+        }
         let indices = positions
             .iter()
-            .map(|p| self.index.get(p).copied())
+            .map(|p| {
+                self.index
+                    .get(p)
+                    .map(|&(chunk, local)| (chunk as usize, local as usize))
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| exec_error("Node row missing from its own snapshot".into()))?;
-        let indices = UInt64Array::from(indices);
         columns
             .iter()
             .map(|c| {
-                let (_, array) = self
+                let (_, chunks) = self
                     .columns
                     .iter()
                     .find(|(column, _)| column == c)
                     .ok_or_else(|| exec_error("Target column was not read".into()))?;
-                take(array.as_ref(), &indices, None)
+                let refs: Vec<&dyn Array> = chunks.iter().map(|a| a.as_ref()).collect();
+                interleave(&refs, &indices)
                     .map_err(|e| exec_error(format!("Failed to take rows: {}", e)))
             })
             .collect()
@@ -404,7 +539,15 @@ impl EdgeRows {
     pub fn from_batch(batch: RecordBatch) -> Self {
         Self {
             schema: batch.schema(),
-            data: TableData::Memory(batch),
+            data: TableData::Memory(MemoryTable::from_batch(batch)),
+        }
+    }
+
+    /// Rows of an in-memory table split across batches without concatenating them.
+    pub fn from_batches(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+        Self {
+            schema,
+            data: TableData::Memory(MemoryTable::from_batches(batches)),
         }
     }
 }
@@ -423,12 +566,18 @@ impl EdgeRows {
     /// name each edge the same way.
     pub(crate) async fn read_all(&self) -> Result<RecordBatch> {
         let (batch, addresses): (RecordBatch, ArrayRef) = match &self.data {
-            TableData::Memory(batch) => (
-                batch.clone(),
-                Arc::new(arrow::array::UInt64Array::from_iter_values(
+            TableData::Memory(table) => {
+                let batch = match table.batches.as_slice() {
+                    [] => RecordBatch::new_empty(self.schema.clone()),
+                    [single] => single.clone(),
+                    many => arrow::compute::concat_batches(&self.schema, many)
+                        .map_err(|e| exec_error(e.to_string()))?,
+                };
+                let addresses = Arc::new(arrow::array::UInt64Array::from_iter_values(
                     0..batch.num_rows() as u64,
-                )),
-            ),
+                ));
+                (batch, addresses)
+            }
             TableData::Lance(dataset) => {
                 let scan_error =
                     |e: lance::Error| exec_error(format!("Failed to scan edges: {}", e));
@@ -489,15 +638,17 @@ impl EdgeRows {
         let mut mask = EdgeMask::default();
         let df_error = |e: datafusion::common::DataFusionError| exec_error(e.to_string());
         match &self.data {
-            TableData::Memory(batch) => {
-                let columns = filter.columns.iter().map(|&c| batch.column(c).clone());
-                let keep = filter.keep(columns.collect()).map_err(df_error)?;
-                mask.extend(
-                    keep.iter()
-                        .enumerate()
-                        .filter(|(_, &k)| k)
-                        .map(|(i, _)| i as u64),
-                );
+            TableData::Memory(table) => {
+                for (batch, &start) in table.batches.iter().zip(&table.starts) {
+                    let columns = filter.columns.iter().map(|&c| batch.column(c).clone());
+                    let keep = filter.keep(columns.collect()).map_err(df_error)?;
+                    mask.extend(
+                        keep.iter()
+                            .enumerate()
+                            .filter(|(_, &k)| k)
+                            .map(|(i, _)| start + i as u64),
+                    );
+                }
             }
             TableData::Lance(dataset) => {
                 let scan_error =

@@ -105,6 +105,29 @@ pub(super) fn wants_bitmap(keys: &[i64]) -> bool {
     }
 }
 
+/// Reusable build workspace shared across [`Adjacency::build_with_scratch`] calls.
+///
+/// Reusing these buffers across relationship tables avoids repeated geometric `Vec`
+/// doubling and large-allocation allocator churn during engine startup.
+#[derive(Default)]
+pub(crate) struct AdjacencyScratch {
+    edges: Vec<(i64, u64, u64)>,
+    keys: Vec<i64>,
+    sources: Vec<(u64, usize)>,
+    offsets: Vec<u64>,
+    rows: Vec<u64>,
+}
+
+impl AdjacencyScratch {
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.keys.clear();
+        self.sources.clear();
+        self.offsets.clear();
+        self.rows.clear();
+    }
+}
+
 impl CsrBase {
     /// `keys` are the source keys in vertex position order. `None` if a key repeats.
     fn new(keys: &[i64], csr: CsrIndex) -> Option<Self> {
@@ -118,10 +141,28 @@ impl CsrBase {
     /// read made lookups up to 1.6 times slower than `Ranges` on synthetic keys.
     pub(super) fn with_layout(keys: &[i64], csr: CsrIndex, bitmap: bool) -> Option<Self> {
         let (offsets, neighbors, edge_rows) = csr.packed();
+        Self::from_slices(
+            keys,
+            offsets,
+            neighbors.clone(),
+            edge_rows.clone(),
+            bitmap,
+            Some(offsets),
+        )
+    }
+
+    fn from_slices(
+        keys: &[i64],
+        offsets: &[u64],
+        neighbors: ScalarBuffer<u64>,
+        edge_rows: PackedU64,
+        bitmap: bool,
+        wide_offsets: Option<&ScalarBuffer<u64>>,
+    ) -> Option<Self> {
         if keys.len() + 1 != offsets.len() {
             return None;
         }
-        let compact = csr.num_edges() <= u64::from(u32::MAX);
+        let compact = neighbors.len() <= u32::MAX as usize;
         let allowed =
             || keys.windows(2).all(|w| w[0] < w[1]) && offsets.windows(2).all(|w| w[1] - w[0] == 1);
         let sources = if bitmap && compact && allowed() {
@@ -146,15 +187,17 @@ impl CsrBase {
             } else {
                 Sources::Wide {
                     positions,
-                    offsets: offsets.clone(),
+                    offsets: wide_offsets
+                        .cloned()
+                        .unwrap_or_else(|| offsets.to_vec().into()),
                 }
             }
         };
         let max_degree = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0) as usize;
         Some(Self {
             sources,
-            neighbors: neighbors.clone(),
-            edge_rows: edge_rows.clone(),
+            neighbors,
+            edge_rows,
             max_degree,
         })
     }
@@ -235,12 +278,30 @@ impl Adjacency {
 
     /// Use stream positions for in-memory input, even if a user column is named `_rowaddr`.
     pub(crate) async fn build_with_address_column<E: fmt::Display>(
-        mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
         from: &str,
         to: &str,
         address_column: Option<&str>,
     ) -> Result<Self> {
-        let mut edges: Vec<(i64, u64, u64)> = Vec::new();
+        let mut scratch = AdjacencyScratch::default();
+        Self::build_with_scratch(stream, from, to, address_column, None, &mut scratch).await
+    }
+
+    /// Build using reusable temporary buffers and an optional row-count hint.
+    pub(crate) async fn build_with_scratch<E: fmt::Display>(
+        mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+        address_column: Option<&str>,
+        expected_edges: Option<usize>,
+        scratch: &mut AdjacencyScratch,
+    ) -> Result<Self> {
+        scratch.clear();
+        if let Some(expected) = expected_edges {
+            if scratch.edges.capacity() < expected {
+                scratch.edges.reserve_exact(expected - scratch.edges.len());
+            }
+        }
         let mut position = 0u64;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|e| exec_error(format!("Failed to read edges: {}", e)))?;
@@ -256,11 +317,13 @@ impl Adjacency {
                 let row = addresses
                     .as_ref()
                     .map_or(position + i as u64, |a| a.value(i));
-                edges.push((from_col.value(i), to_col.value(i) as u64, row));
+                scratch
+                    .edges
+                    .push((from_col.value(i), to_col.value(i) as u64, row));
             }
             position += batch.num_rows() as u64;
         }
-        Ok(Self::from_edges(edges))
+        Ok(Self::from_scratch(scratch))
     }
 
     /// Consume a relationship stream once and build both `(from -> to, to -> from)`
@@ -271,8 +334,8 @@ impl Adjacency {
         to: &str,
         address_column: Option<&str>,
     ) -> Result<(Self, Self)> {
-        let mut forward: Vec<(i64, u64, u64)> = Vec::new();
-        let mut reverse: Vec<(i64, u64, u64)> = Vec::new();
+        let mut forward = AdjacencyScratch::default();
+        let mut reverse = AdjacencyScratch::default();
         let mut position = 0u64;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|e| exec_error(format!("Failed to read edges: {}", e)))?;
@@ -290,53 +353,73 @@ impl Adjacency {
                     .map_or(position + i as u64, |a| a.value(i));
                 let src = from_col.value(i);
                 let dst = to_col.value(i);
-                forward.push((src, dst as u64, row));
-                reverse.push((dst, src as u64, row));
+                forward.edges.push((src, dst as u64, row));
+                reverse.edges.push((dst, src as u64, row));
             }
             position += batch.num_rows() as u64;
         }
-        Ok((Self::from_edges(forward), Self::from_edges(reverse)))
+        let out = Self::from_scratch(&mut forward);
+        drop(forward);
+        let inc = Self::from_scratch(&mut reverse);
+        Ok((out, inc))
     }
 
-    fn from_edges(mut edges: Vec<(i64, u64, u64)>) -> Self {
+    fn from_scratch(scratch: &mut AdjacencyScratch) -> Self {
+        let edges = &mut scratch.edges;
         // Grouped by source, each source's edges in table order.
         edges.sort_unstable_by_key(|&(key, _, row)| (key, row));
         // Each source's first row and where its edges start, in key order.
-        let (mut keys, mut sources) = (Vec::new(), Vec::new());
+        scratch.keys.clear();
+        scratch.sources.clear();
         for (i, &(key, _, row)) in edges.iter().enumerate() {
-            if keys.last() != Some(&key) {
-                keys.push(key);
-                sources.push((row, i));
+            if scratch.keys.last() != Some(&key) {
+                scratch.keys.push(key);
+                scratch.sources.push((row, i));
             }
         }
         // `Sources::Bitmap` needs sources numbered in key order. Any other base numbers
         // them in the order the table first lists them: a scan of the source nodes
         // usually follows that order and then reads the neighbours in sequence. Key
         // order made a whole-relationship scan of 4M random ids 28% slower.
-        let bitmap =
-            keys.len() == edges.len() && u32::try_from(edges.len()).is_ok() && wants_bitmap(&keys);
+        let bitmap = scratch.keys.len() == edges.len()
+            && u32::try_from(edges.len()).is_ok()
+            && wants_bitmap(&scratch.keys);
         if !bitmap {
-            sources.sort_unstable_by_key(|&(first_row, _)| first_row);
+            scratch
+                .sources
+                .sort_unstable_by_key(|&(first_row, _)| first_row);
         }
-        let mut offsets = Vec::with_capacity(sources.len() + 1);
+        let needed_offsets = scratch.sources.len() + 1;
+        scratch.offsets.clear();
+        if scratch.offsets.capacity() < needed_offsets {
+            scratch.offsets.reserve_exact(needed_offsets);
+        }
         let mut neighbors: Vec<u64> = Vec::with_capacity(edges.len());
-        let mut rows: Vec<u64> = Vec::with_capacity(edges.len());
-        for (slot, &(_, start)) in sources.iter().enumerate() {
+        scratch.rows.clear();
+        if scratch.rows.capacity() < edges.len() {
+            scratch.rows.reserve_exact(edges.len());
+        }
+        for (slot, &(_, start)) in scratch.sources.iter().enumerate() {
             let key = edges[start].0;
-            keys[slot] = key;
-            offsets.push(neighbors.len() as u64);
+            scratch.keys[slot] = key;
+            scratch.offsets.push(neighbors.len() as u64);
             for &(_, to, row) in edges[start..].iter().take_while(|e| e.0 == key) {
                 neighbors.push(to);
-                rows.push(row);
+                scratch.rows.push(row);
             }
         }
-        offsets.push(neighbors.len() as u64);
-        drop(sources);
-        // Freed before packing, so the peak holds the unpacked rows or the edges, not both.
-        drop(edges);
-        let csr = CsrIndex::from_packed(offsets.into(), neighbors.into(), PackedU64::pack(&rows))
-            .expect("offsets built from the sorted edges");
-        Self::from_base(&keys, csr).expect("keys are distinct")
+        scratch.offsets.push(neighbors.len() as u64);
+        let edge_rows = PackedU64::pack(&scratch.rows);
+        let base = CsrBase::from_slices(
+            &scratch.keys,
+            &scratch.offsets,
+            neighbors.into(),
+            edge_rows,
+            bitmap,
+            None,
+        )
+        .expect("keys are distinct");
+        Self::over(base)
     }
 
     /// A new adjacency sharing this base, with `removed` edge rows tombstoned and

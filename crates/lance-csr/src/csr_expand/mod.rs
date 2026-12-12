@@ -56,7 +56,9 @@ mod trail_walk;
 pub use adjacency::{
     edge_changes, Adjacency, AdjacencyCatalog, EdgeChanges, Neighbors, RemovedRows,
 };
-pub(crate) use adjacency::{edge_changes_since, endpoint_fields, EndpointFields, NeighborPosition};
+pub(crate) use adjacency::{
+    edge_changes_since, endpoint_fields, AdjacencyScratch, EndpointFields, NeighborPosition,
+};
 #[cfg(test)]
 use adjacency::{wants_bitmap, CsrBase, Sources, BITMAP_MIN_SOURCES};
 use expand_exec::SCAN_CLOSING_UP_TO;
