@@ -168,7 +168,14 @@ pub async fn cypher_query_execute_with_vector_rerank(
             let position = inputs.iter().position(|(name, _)| *name == label);
             let (_, dataset) = inputs.swap_remove(position.expect("label was found"));
             let nearest = lance_nearest(dataset, &search).await?;
-            inputs.push((label, Dataset::Arrow(nearest)));
+            let schema = nearest.schema();
+            inputs.push((
+                label,
+                Dataset::Arrow {
+                    schema,
+                    batches: vec![nearest],
+                },
+            ));
             let result = query
                 .execute(batches(inputs).await?, None)
                 .await

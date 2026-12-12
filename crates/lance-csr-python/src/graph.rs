@@ -777,6 +777,11 @@ fn normalize_schema(schema: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+fn normalize_record_batch(batch: RecordBatch) -> PyResult<RecordBatch> {
+    let schema = normalize_schema(&batch.schema());
+    normalize_record_batch_with_schema(batch, &schema)
+}
+
 fn normalize_record_batch_with_schema(
     batch: RecordBatch,
     schema: &SchemaRef,
@@ -799,6 +804,18 @@ fn is_lance_dataset(value: &Bound<'_, PyAny>) -> PyResult<bool> {
         Ok(lance) => value.is_instance(&lance.getattr("LanceDataset")?),
         Err(_) => Ok(false),
     }
+}
+
+fn python_any_to_record_batch(value: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
+    let (schema, batches) = python_any_to_batches(value)?;
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
+    if batches.len() == 1 {
+        return Ok(batches.into_iter().next().expect("checked len == 1"));
+    }
+    arrow::compute::concat_batches(&schema, &batches)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to concatenate batches: {}", e)))
 }
 
 fn python_any_to_batches(value: &Bound<'_, PyAny>) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
