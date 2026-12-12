@@ -65,7 +65,10 @@ fn layouts(keys: &[i64], offsets: &[u64], neighbours: &[u64]) -> Vec<Adjacency> 
         .unwrap()
     };
     let ranges = CsrBase::with_layout(keys, csr(), false).unwrap();
-    assert!(matches!(ranges.sources, Sources::Ranges(_)));
+    assert!(matches!(
+        ranges.sources,
+        Sources::Ranges(_) | Sources::Direct { .. }
+    ));
     // The layout for over four billion edges, without allocating them.
     let wide = CsrBase {
         sources: Sources::Wide {
@@ -76,7 +79,7 @@ fn layouts(keys: &[i64], offsets: &[u64], neighbours: &[u64]) -> Vec<Adjacency> 
                 .collect(),
             offsets: offsets.to_vec().into(),
         },
-        neighbors: neighbours.to_vec().into(),
+        neighbors: Targets::Wide(neighbours.to_vec().into()),
         edge_rows: rows.clone(),
         max_degree: 0,
     };
@@ -200,6 +203,33 @@ fn bitmaps_are_chosen_only_for_many_clustered_keys() {
     assert!(matches!(adjacency.base.sources, Sources::Ranges(_)));
 }
 
+#[tokio::test]
+async fn compact_targets_and_direct_sources_preserve_boundaries_and_deltas() {
+    let end = i64::from(u32::MAX) - 2;
+    let stream = edge_stream(
+        vec![Some(-2), Some(-4), Some(-2)],
+        vec![Some(end), Some(-2), Some(end)],
+    );
+    let base = Adjacency::build(stream, "src", "dst").await.unwrap();
+    assert!(matches!(base.base.sources, Sources::Direct { .. }));
+    assert!(matches!(base.base.neighbors, Targets::Narrow { .. }));
+    let (keys, packed) = base.base_parts();
+    assert_eq!(keys, [-4, -2]);
+    let restored = Adjacency::from_base(&keys, packed).unwrap();
+    assert_eq!(restored.num_sources(), 2);
+    for k in [-5, -3, -1, i64::MIN, i64::MAX] {
+        assert!(neighbors(&restored, k).is_empty());
+    }
+    let updated = restored.with_changes(&[(-3, i64::MAX, 4), (-2, i64::MIN, 5)], &rows([0]));
+    assert_eq!(neighbors(&updated, -4), [-2]);
+    assert_eq!(neighbors(&updated, -3), [i64::MAX]);
+    assert_eq!(neighbors(&updated, -2), [i64::MIN, end]);
+    assert_eq!(neighbors(&restored, -2), [end, end]);
+    let wide_stream = edge_stream(vec![Some(0), Some(1)], vec![Some(end + 1), Some(-2)]);
+    let wide = Adjacency::build(wide_stream, "src", "dst").await.unwrap();
+    assert!(matches!(wide.base.neighbors, Targets::Wide(_)));
+}
+
 #[test]
 fn packed_ranges_preserve_the_full_u32_boundary() {
     let end = u64::from(u32::MAX);
@@ -209,7 +239,7 @@ fn packed_ranges_preserve_the_full_u32_boundary() {
                 .into_iter()
                 .collect(),
         ),
-        neighbors: Vec::new().into(),
+        neighbors: Targets::Wide(Vec::new().into()),
         edge_rows: PackedU64::pack(&[]),
         max_degree: 0,
     };

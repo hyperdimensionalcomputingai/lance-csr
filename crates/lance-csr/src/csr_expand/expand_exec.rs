@@ -30,9 +30,10 @@ use futures::StreamExt;
 
 use super::{
     cooperative_yield, necessary_input_columns, placeholders, plan_error, read_once_after,
-    replace_placeholders, take_target, CompiledFilter, EdgeFilterState, EdgeLookup, EdgeMask,
-    EdgeScanState, FastMap, NeighborPosition, Neighbors, PushCsrTargetFilters, TargetColumns,
-    TargetLookup, TargetScanState, TrailCursor, TrailWalk, EDGE_MASK_FRACTION,
+    replace_placeholders, take_target, CompiledFilter, CsrBase, EdgeFilterState, EdgeLookup,
+    EdgeMask, EdgeScanState, FastMap, NeighborPosition, Neighbors, PushCsrTargetFilters, Sources,
+    TargetColumns, TargetLookup, TargetScanState, Targets, TrailCursor, TrailWalk,
+    EDGE_MASK_FRACTION,
 };
 use crate::error::Result;
 
@@ -794,6 +795,13 @@ impl BatchExpansion {
             None
         };
         let limit = batch_size.max(1);
+        if !ROWS && back.is_none() {
+            if let Some(base) = adjacency.directed_base() {
+                if let Some(paused) = self.fill_chunk_base::<CLOSING>(base, target, limit, chunk) {
+                    return paused;
+                }
+            }
+        }
         let edge_mask = if ROWS {
             self.edge_mask.as_deref()
         } else {
@@ -897,6 +905,184 @@ impl BatchExpansion {
         }
         self.row = row;
         self.position = position;
+        work == 1024
+    }
+
+    /// Fast path for directed, delta-free hops without edge rows: hoist `Sources`,
+    /// `Targets`, and `Positions` layout dispatch out of the per-row inner loop.
+    fn fill_chunk_base<const CLOSING: bool>(
+        &mut self,
+        base: &CsrBase,
+        target: Option<&TargetLookup>,
+        limit: usize,
+        chunk: &mut ExpandedRows,
+    ) -> Option<bool> {
+        let start_len = chunk.rows.len();
+        let paused = match (&base.sources, &base.neighbors) {
+            (Sources::Direct { min, offsets, .. }, Targets::Wide(vals)) => {
+                let (min, offsets, vals) = (*min, offsets.as_slice(), vals.as_ref());
+                self.expand_base_slice::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        if key < min {
+                            return 0..0;
+                        }
+                        let i = key.abs_diff(min);
+                        if i >= (offsets.len() - 1) as u64 {
+                            return 0..0;
+                        }
+                        let i = i as usize;
+                        offsets[i] as usize..offsets[i + 1] as usize
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Direct { min, offsets, .. }, Targets::Narrow { min: tmin, deltas }) => {
+                let (min, offsets, tbase, deltas) =
+                    (*min, offsets.as_slice(), *tmin as u64, deltas.as_slice());
+                self.expand_base_slice::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        if key < min {
+                            return 0..0;
+                        }
+                        let i = key.abs_diff(min);
+                        if i >= (offsets.len() - 1) as u64 {
+                            return 0..0;
+                        }
+                        let i = i as usize;
+                        offsets[i] as usize..offsets[i + 1] as usize
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Ranges(ranges), Targets::Wide(vals)) => {
+                let vals = vals.as_ref();
+                self.expand_base_slice::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        ranges
+                            .get(&key)
+                            .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize)
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Ranges(ranges), Targets::Narrow { min: tmin, deltas }) => {
+                let (tbase, deltas) = (*tmin as u64, deltas.as_slice());
+                self.expand_base_slice::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        ranges
+                            .get(&key)
+                            .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize)
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Bitmap(bitmaps), Targets::Wide(vals)) => {
+                let vals = vals.as_ref();
+                self.expand_base_slice::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                            return 0..0;
+                        };
+                        let bit = 1u64 << (key & 63);
+                        let pos = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                        pos..pos + usize::from(bits & bit != 0)
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Bitmap(bitmaps), Targets::Narrow { min: tmin, deltas }) => {
+                let (tbase, deltas) = (*tmin as u64, deltas.as_slice());
+                self.expand_base_slice::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                            return 0..0;
+                        };
+                        let bit = 1u64 << (key & 63);
+                        let pos = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                        pos..pos + usize::from(bits & bit != 0)
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Wide { .. }, _) => return None,
+        };
+        if let Some(target) = target {
+            target.rows.resolve_chunk(
+                &mut chunk.rows,
+                &mut chunk.neighbor_values,
+                &mut chunk.target_positions,
+                start_len,
+            );
+        }
+        Some(paused)
+    }
+
+    #[inline(always)]
+    fn expand_base_slice<const CLOSING: bool>(
+        &mut self,
+        limit: usize,
+        chunk: &mut ExpandedRows,
+        mut range_of: impl FnMut(i64) -> std::ops::Range<usize>,
+        mut target_at: impl FnMut(usize) -> i64,
+    ) -> bool {
+        let mut row = self.row;
+        let mut offset = self.position.forward;
+        let mut work = 0usize;
+        let keys = &self.keys;
+        let bound = self.bound.as_ref();
+        'rows: while row < keys.len() {
+            let i = row;
+            let previous_work = work;
+            if keys.is_valid(i) && bound.is_none_or(|b| b.is_valid(i)) {
+                let key = keys.value(i);
+                let wanted = if CLOSING {
+                    bound.map(|b| b.value(i))
+                } else {
+                    None
+                };
+                let base = range_of(key);
+                let start = base.start + offset.min(base.len());
+                let step = (base.end - start).min(1024 - work);
+                for pos in start..start + step {
+                    work += 1;
+                    offset += 1;
+                    let neighbor = target_at(pos);
+                    if CLOSING && wanted.is_some_and(|w| w != neighbor) {
+                        continue;
+                    }
+                    chunk.rows.push(i as u32);
+                    chunk.neighbor_values.push(neighbor);
+                    if chunk.rows.len() == limit {
+                        break 'rows;
+                    }
+                }
+                if work == 1024 {
+                    break;
+                }
+            }
+            if work == previous_work {
+                work += 1;
+            }
+            row += 1;
+            offset = 0;
+            if work == 1024 {
+                break;
+            }
+        }
+        self.row = row;
+        self.position.forward = offset;
         work == 1024
     }
 

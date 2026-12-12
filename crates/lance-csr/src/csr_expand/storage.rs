@@ -27,10 +27,122 @@ use super::{
 use crate::case_insensitive::qualify_column;
 use crate::error::{GraphError, Result};
 
+/// Estimated allocated bytes of a `FastMap<i64, u64>` (`hashbrown` buckets × 17 B).
+fn map_bytes(entries: usize) -> usize {
+    let min_buckets = entries.saturating_mul(8).div_ceil(7).max(8);
+    let buckets = min_buckets
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    buckets.saturating_mul(17)
+}
+
+/// Dense key span when a `Vec<u32>` slot array is no larger than `FastMap<i64, u64>`.
+fn slots_span(min: i64, max: i64, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let span = usize::try_from(max.abs_diff(min)).ok()?.checked_add(1)?;
+    let bytes = span.checked_mul(std::mem::size_of::<u32>())?;
+    (bytes <= map_bytes(count)).then_some(span)
+}
+
+/// Node id -> Lance row id (or in-memory row index).
+enum Positions {
+    Map(FastMap<i64, u64>),
+    /// Dense array indexed by `id - min`; `u32::MAX` marks an absent id.
+    Slots {
+        min: i64,
+        rows: Vec<u32>,
+    },
+}
+
+impl Positions {
+    fn from_pairs(pairs: &[(i64, u64)]) -> Option<Self> {
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        let mut narrow = true;
+        for &(key, row) in pairs {
+            min = min.min(key);
+            max = max.max(key);
+            narrow &= row < u64::from(u32::MAX);
+        }
+        if narrow {
+            if let Some(span) = slots_span(min, max, pairs.len()) {
+                let mut rows = vec![u32::MAX; span];
+                for &(key, row) in pairs {
+                    let slot = &mut rows[key.abs_diff(min) as usize];
+                    if *slot != u32::MAX {
+                        return None;
+                    }
+                    *slot = row as u32;
+                }
+                return Some(Self::Slots { min, rows });
+            }
+        }
+        let mut map = FastMap::with_capacity_and_hasher(pairs.len(), Default::default());
+        for &(key, row) in pairs {
+            if map.insert(key, row).is_some() {
+                return None;
+            }
+        }
+        Some(Self::Map(map))
+    }
+
+    #[inline(always)]
+    fn get(&self, key: i64) -> Option<u64> {
+        match self {
+            Self::Map(map) => map.get(&key).copied(),
+            Self::Slots { min, rows } => {
+                if key < *min {
+                    return None;
+                }
+                let i = usize::try_from(key.abs_diff(*min)).ok()?;
+                let row = *rows.get(i)?;
+                (row != u32::MAX).then_some(u64::from(row))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::Positions;
+
+    #[test]
+    fn slots_and_map_handle_holes_duplicates_and_wide_boundaries() {
+        let dense = Positions::from_pairs(&[(-3, 10), (0, 20), (2, 30)]).unwrap();
+        assert!(matches!(dense, Positions::Slots { .. }));
+        assert_eq!(dense.get(-4), None);
+        assert_eq!(dense.get(-3), Some(10));
+        assert_eq!(dense.get(-1), None);
+        assert_eq!(dense.get(2), Some(30));
+        assert_eq!(dense.get(3), None);
+        assert_eq!(dense.get(i64::MIN), None);
+        assert_eq!(dense.get(i64::MAX), None);
+
+        // Duplicate keys reject in both Slots and Map layouts.
+        assert!(Positions::from_pairs(&[(1, 0), (1, 1)]).is_none());
+        assert!(Positions::from_pairs(&[(i64::MIN, 0), (i64::MAX, 1), (i64::MAX, 2)]).is_none());
+
+        // Row positions >= u32::MAX stay in Map so u32::MAX remains an unambiguous empty sentinel.
+        for row in [u64::from(u32::MAX), u64::MAX] {
+            let wide = Positions::from_pairs(&[(-1, row)]).unwrap();
+            assert!(matches!(wide, Positions::Map(_)));
+            assert_eq!(wide.get(-1), Some(row));
+        }
+
+        // Sparse keys stay in Map.
+        let sparse = Positions::from_pairs(&[(i64::MIN, 1), (i64::MAX, 2)]).unwrap();
+        assert!(matches!(sparse, Positions::Map(_)));
+        assert_eq!(sparse.get(i64::MIN), Some(1));
+        assert_eq!(sparse.get(i64::MAX), Some(2));
+    }
+}
+
 /// Rows of one node table, addressable by node id, for the fused target lookup.
 pub struct NodeRows {
     /// Node id -> Lance row id, or row index into the in-memory batch.
-    positions: FastMap<i64, u64>,
+    positions: Positions,
+    count: usize,
     data: TableData,
     pub(super) schema: SchemaRef,
     /// Index of the id column in `schema`; its values are reconstructed, never fetched.
@@ -182,6 +294,16 @@ impl NodeRows {
     /// Returns `None` when ids are not integers or are not unique: a duplicate id
     /// matches several rows in the join, which a single position cannot reproduce.
     pub async fn from_lance(dataset: Arc<Dataset>, id_column: &str) -> Result<Option<Self>> {
+        let mut scratch = Vec::new();
+        Self::from_lance_with_scratch(dataset, id_column, &mut scratch).await
+    }
+
+    /// Like [`Self::from_lance`], reusing `pairs` across node labels to avoid allocator churn.
+    pub(crate) async fn from_lance_with_scratch(
+        dataset: Arc<Dataset>,
+        id_column: &str,
+        pairs: &mut Vec<(i64, u64)>,
+    ) -> Result<Option<Self>> {
         let schema: SchemaRef = Arc::new(Schema::from(dataset.schema()));
         let Some((id_index, id_name)) = supported_id_column(&schema, id_column) else {
             return Ok(None);
@@ -192,21 +314,30 @@ impl NodeRows {
         scanner.with_row_id();
         let expected = dataset.count_rows(None).await.unwrap_or(0);
         let mut stream = scanner.try_into_stream().await.map_err(lance_err)?;
-        let mut positions = FastMap::with_capacity_and_hasher(expected, Default::default());
+        pairs.clear();
+        if pairs.capacity() < expected {
+            pairs.reserve_exact(expected - pairs.len());
+        }
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(lance_err)?;
             let ids = int64_column(&batch, &id_name)?;
             let row_ids = batch
                 .column_by_name(lance::dataset::ROW_ID)
                 .ok_or_else(|| exec_error("Node scan returned no row ids".to_string()))?
-                .as_primitive::<arrow::datatypes::UInt64Type>()
-                .clone();
-            if !insert_unique(&mut positions, &ids, |i| row_ids.value(i)) {
-                return Ok(None);
+                .as_primitive::<arrow::datatypes::UInt64Type>();
+            for i in 0..ids.len() {
+                if ids.is_valid(i) {
+                    pairs.push((ids.value(i), row_ids.value(i)));
+                }
             }
         }
+        let count = pairs.len();
+        let Some(positions) = Positions::from_pairs(pairs) else {
+            return Ok(None);
+        };
         Ok(Some(Self {
             positions,
+            count,
             data: TableData::Lance(dataset),
             schema,
             id_index,
@@ -231,17 +362,65 @@ impl NodeRows {
             return Ok(None);
         };
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        let mut positions = FastMap::with_capacity_and_hasher(total_rows, Default::default());
-        let mut offset = 0u64;
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        let mut count = 0usize;
         for batch in &batches {
             let ids = int64_column(batch, &id_name)?;
-            if !insert_unique(&mut positions, &ids, |i| offset + i as u64) {
-                return Ok(None);
+            for i in 0..ids.len() {
+                if ids.is_valid(i) {
+                    let id = ids.value(i);
+                    min = min.min(id);
+                    max = max.max(id);
+                    count += 1;
+                }
             }
-            offset += batch.num_rows() as u64;
         }
+        let narrow = (total_rows as u64) < u64::from(u32::MAX);
+        let positions = if narrow {
+            if let Some(span) = slots_span(min, max, count) {
+                let mut rows = vec![u32::MAX; span];
+                let mut offset = 0u64;
+                for batch in &batches {
+                    let ids = int64_column(batch, &id_name)?;
+                    for i in 0..ids.len() {
+                        if ids.is_valid(i) {
+                            let slot = &mut rows[ids.value(i).abs_diff(min) as usize];
+                            if *slot != u32::MAX {
+                                return Ok(None);
+                            }
+                            *slot = (offset + i as u64) as u32;
+                        }
+                    }
+                    offset += batch.num_rows() as u64;
+                }
+                Positions::Slots { min, rows }
+            } else {
+                let mut map = FastMap::with_capacity_and_hasher(count, Default::default());
+                let mut offset = 0u64;
+                for batch in &batches {
+                    let ids = int64_column(batch, &id_name)?;
+                    if !insert_unique(&mut map, &ids, |i| offset + i as u64) {
+                        return Ok(None);
+                    }
+                    offset += batch.num_rows() as u64;
+                }
+                Positions::Map(map)
+            }
+        } else {
+            let mut map = FastMap::with_capacity_and_hasher(count, Default::default());
+            let mut offset = 0u64;
+            for batch in &batches {
+                let ids = int64_column(batch, &id_name)?;
+                if !insert_unique(&mut map, &ids, |i| offset + i as u64) {
+                    return Ok(None);
+                }
+                offset += batch.num_rows() as u64;
+            }
+            Positions::Map(map)
+        };
         Ok(Some(Self {
             positions,
+            count,
             schema,
             data: TableData::Memory(MemoryTable::from_batches(batches)),
             id_index,
@@ -251,7 +430,7 @@ impl NodeRows {
     }
 
     pub fn num_rows(&self) -> usize {
-        self.positions.len()
+        self.count
     }
 
     pub(crate) fn schema(&self) -> &SchemaRef {
@@ -262,8 +441,63 @@ impl NodeRows {
         matches!(self.data, TableData::Memory(_))
     }
 
+    #[inline(always)]
     pub(crate) fn position(&self, id: i64) -> Option<u64> {
-        self.positions.get(&id).copied()
+        self.positions.get(id)
+    }
+
+    /// Resolve target positions for `neighbors[start..]`, compacting `rows` and
+    /// `neighbors` in place if any neighbor is absent from this node table.
+    ///
+    /// Dispatches on [`Positions`] once per chunk rather than per edge.
+    pub(super) fn resolve_chunk(
+        &self,
+        rows: &mut Vec<u32>,
+        neighbors: &mut Vec<i64>,
+        target_positions: &mut Vec<u64>,
+        start: usize,
+    ) {
+        let len = neighbors.len();
+        target_positions.reserve(len - start);
+        let mut write = start;
+        match &self.positions {
+            Positions::Map(map) => {
+                for read in start..len {
+                    let id = neighbors[read];
+                    if let Some(&pos) = map.get(&id) {
+                        if write != read {
+                            rows[write] = rows[read];
+                            neighbors[write] = id;
+                        }
+                        target_positions.push(pos);
+                        write += 1;
+                    }
+                }
+            }
+            Positions::Slots { min, rows: slots } => {
+                let min = *min;
+                let max_idx = slots.len() as u64;
+                for read in start..len {
+                    let id = neighbors[read];
+                    if id >= min {
+                        let idx = id.abs_diff(min);
+                        if idx < max_idx {
+                            let pos = slots[idx as usize];
+                            if pos != u32::MAX {
+                                if write != read {
+                                    rows[write] = rows[read];
+                                    neighbors[write] = id;
+                                }
+                                target_positions.push(u64::from(pos));
+                                write += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rows.truncate(write);
+        neighbors.truncate(write);
     }
 
     /// Fetch `columns` (ascending schema indices) of the rows at `positions`, in
@@ -489,7 +723,7 @@ pub(super) async fn take_target(
 impl fmt::Debug for NodeRows {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("NodeRows")
-            .field("rows", &self.positions.len())
+            .field("rows", &self.count)
             .finish()
     }
 }

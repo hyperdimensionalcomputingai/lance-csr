@@ -1033,6 +1033,7 @@ async fn build_node_index(
     previous: Option<&EngineState>,
 ) -> Result<HashMap<String, NodeIndexEntry>> {
     let mut entries = HashMap::new();
+    let mut pairs = Vec::new();
     for (_, mapping) in config.iter_node_mappings() {
         let label = &mapping.label;
         let Some(source) = sources
@@ -1051,7 +1052,8 @@ async fn build_node_index(
         let started = std::time::Instant::now();
         let rows = match source {
             EngineSource::Lance { dataset, .. } => {
-                NodeRows::from_lance(dataset.clone(), &mapping.id_field).await?
+                NodeRows::from_lance_with_scratch(dataset.clone(), &mapping.id_field, &mut pairs)
+                    .await?
             }
             EngineSource::Arrow(batch) => NodeRows::from_batch(batch.clone(), &mapping.id_field)?,
             EngineSource::ArrowBatches { schema, batches } => {

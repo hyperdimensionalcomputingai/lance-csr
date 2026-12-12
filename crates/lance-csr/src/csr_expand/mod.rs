@@ -60,7 +60,8 @@ pub(crate) use adjacency::{
     edge_changes_since, endpoint_fields, AdjacencyScratch, EndpointFields, NeighborPosition,
 };
 #[cfg(test)]
-use adjacency::{wants_bitmap, CsrBase, Sources, BITMAP_MIN_SOURCES};
+use adjacency::{wants_bitmap, BITMAP_MIN_SOURCES};
+use adjacency::{CsrBase, Sources, Targets};
 use expand_exec::SCAN_CLOSING_UP_TO;
 #[cfg(test)]
 use expand_exec::{assemble_fetched_columns, materialize, BatchExpansion, ExpandedRows};
