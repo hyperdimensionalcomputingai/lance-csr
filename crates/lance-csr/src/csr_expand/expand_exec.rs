@@ -920,7 +920,7 @@ impl BatchExpansion {
         let start_len = chunk.rows.len();
         let paused = match (&base.sources, &base.neighbors) {
             (Sources::Direct { min, offsets, .. }, Targets::Wide(vals)) => {
-                let (min, offsets, vals) = (*min, offsets.as_slice(), vals.as_ref());
+                let (min, offsets, vals) = (*min, offsets.as_ref(), vals.as_ref());
                 self.expand_base_slice::<CLOSING>(
                     limit,
                     chunk,
@@ -940,7 +940,7 @@ impl BatchExpansion {
             }
             (Sources::Direct { min, offsets, .. }, Targets::Narrow { min: tmin, deltas }) => {
                 let (min, offsets, tbase, deltas) =
-                    (*min, offsets.as_slice(), *tmin as u64, deltas.as_slice());
+                    (*min, offsets.as_ref(), *tmin as u64, deltas.as_ref());
                 self.expand_base_slice::<CLOSING>(
                     limit,
                     chunk,
@@ -972,7 +972,7 @@ impl BatchExpansion {
                 )
             }
             (Sources::Ranges(ranges), Targets::Narrow { min: tmin, deltas }) => {
-                let (tbase, deltas) = (*tmin as u64, deltas.as_slice());
+                let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
                 self.expand_base_slice::<CLOSING>(
                     limit,
                     chunk,
@@ -1001,7 +1001,7 @@ impl BatchExpansion {
                 )
             }
             (Sources::Bitmap(bitmaps), Targets::Narrow { min: tmin, deltas }) => {
-                let (tbase, deltas) = (*tmin as u64, deltas.as_slice());
+                let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
                 self.expand_base_slice::<CLOSING>(
                     limit,
                     chunk,

@@ -57,7 +57,8 @@ pub use adjacency::{
     edge_changes, Adjacency, AdjacencyCatalog, EdgeChanges, Neighbors, RemovedRows,
 };
 pub(crate) use adjacency::{
-    edge_changes_since, endpoint_fields, AdjacencyScratch, EndpointFields, NeighborPosition,
+    edge_changes_since, endpoint_fields, AdjacencyScratch, DirectionLayout, EndpointFields,
+    NeighborPosition, PersistedArray, PersistedDirection, PersistedSources,
 };
 #[cfg(test)]
 use adjacency::{wants_bitmap, BITMAP_MIN_SOURCES};

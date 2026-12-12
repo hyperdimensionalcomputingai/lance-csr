@@ -14,7 +14,9 @@ use lance::dataset::Dataset;
 use lance_table::format::Fragment;
 
 use super::{exec_error, int64_column, lance_error, EdgeRows, FastMap, NodeRows, ROW_ADDR};
-use crate::csr_index::{CsrIndex, PackedU64};
+#[cfg(test)]
+use crate::csr_index::CsrIndex;
+use crate::csr_index::PackedU64;
 use crate::error::Result;
 
 /// Neighbour lookup for one relationship type in one direction.
@@ -75,21 +77,25 @@ pub(super) struct CsrBase {
 /// direction's target range fits in `u32`, else full 64-bit values.
 pub(super) enum Targets {
     Wide(ScalarBuffer<u64>),
-    Narrow { min: i64, deltas: Vec<u32> },
+    Narrow { min: i64, deltas: ScalarBuffer<u32> },
 }
 
 impl Targets {
+    #[cfg(test)]
     fn from_wide(values: ScalarBuffer<u64>) -> Self {
         let Some((min, max)) = target_bounds(values.iter().copied()) else {
             return Self::Wide(values);
         };
         if max.abs_diff(min) <= u64::from(u32::MAX) {
             let base = min as u64;
-            let deltas = values
+            let deltas: Vec<u32> = values
                 .iter()
                 .map(|&v| v.wrapping_sub(base) as u32)
                 .collect();
-            return Self::Narrow { min, deltas };
+            return Self::Narrow {
+                min,
+                deltas: deltas.into(),
+            };
         }
         Self::Wide(values)
     }
@@ -109,6 +115,7 @@ impl Targets {
         }
     }
 
+    #[cfg(test)]
     fn unpack(&self) -> ScalarBuffer<u64> {
         match self {
             Self::Wide(values) => values.clone(),
@@ -162,7 +169,7 @@ pub(super) enum Sources {
     /// Direct offset array for dense ascending source keys; holes have equal adjacent offsets.
     Direct {
         min: i64,
-        offsets: Vec<u32>,
+        offsets: ScalarBuffer<u32>,
         count: usize,
     },
     /// One entry per source: the start and end, 32 bits each.
@@ -197,6 +204,55 @@ pub(super) fn wants_bitmap(keys: &[i64]) -> bool {
     }
 }
 
+fn wants_bitmap_u64(keys: &[u64]) -> bool {
+    keys.len() >= BITMAP_MIN_SOURCES && {
+        let runs = 1 + keys
+            .windows(2)
+            .filter(|w| (w[0] as i64) >> 6 != (w[1] as i64) >> 6)
+            .count();
+        keys.len() >= BITMAP_MIN_FILL * runs
+    }
+}
+
+/// How a persisted direction's source index is stored in a Format 4 CSR file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PersistedSources {
+    /// Dense direct sources: `source_a` holds per-slot `u32` degrees (`span` entries,
+    /// zero at holes), `source_b` is empty.
+    Direct { min: i64, count: usize },
+    /// One edge per source in position order: `source_a` holds `keys` (`u64`), `source_b` is empty.
+    Unit,
+    /// General sources with `<= u32::MAX` edges: `source_a` holds `keys` (`u64`),
+    /// `source_b` holds per-source `u32` degrees.
+    Compact,
+    /// General sources with `> u32::MAX` edges: `source_a` holds `keys` (`u64`),
+    /// `source_b` holds `offsets` (`u64`).
+    Wide,
+}
+
+/// Metadata describing one persisted direction's compact arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirectionLayout {
+    pub sources: PersistedSources,
+    /// Minimum target key when targets are stored as `u32` deltas; `None` for wide `u64` targets.
+    pub target_min: Option<i64>,
+    pub edges: usize,
+}
+
+/// One persisted array before IPC serialization, sharing the in-memory CSR buffer when possible.
+pub(crate) enum PersistedArray {
+    U32(ScalarBuffer<u32>),
+    U64(ScalarBuffer<u64>),
+}
+
+/// All compact arrays for one persisted direction.
+pub(crate) struct PersistedDirection {
+    pub source_a: PersistedArray,
+    pub source_b: PersistedArray,
+    pub targets: PersistedArray,
+    pub edge_rows: [ScalarBuffer<u64>; 3],
+}
+
 /// Reusable build workspace shared across [`Adjacency::build_with_scratch`] calls.
 ///
 /// Reusing these buffers across relationship tables avoids repeated geometric `Vec`
@@ -222,6 +278,7 @@ impl AdjacencyScratch {
 
 impl CsrBase {
     /// `keys` are the source keys in vertex position order. `None` if a key repeats.
+    #[cfg(test)]
     fn new(keys: &[i64], csr: CsrIndex) -> Option<Self> {
         let ascending = keys.windows(2).all(|w| w[0] < w[1]);
         Self::with_layout(keys, csr, ascending && wants_bitmap(keys))
@@ -231,6 +288,7 @@ impl CsrBase {
     /// allows it: ascending keys, one edge per source, and positions that fit in 32
     /// bits. Sources with several edges would need an offset each, and that second
     /// read made lookups up to 1.6 times slower than `Ranges` on synthetic keys.
+    #[cfg(test)]
     pub(super) fn with_layout(keys: &[i64], csr: CsrIndex, bitmap: bool) -> Option<Self> {
         let (offsets, neighbors, edge_rows) = csr.packed();
         Self::from_slices(
@@ -275,7 +333,7 @@ impl CsrBase {
             starts.push(neighbors.len() as u32);
             Sources::Direct {
                 min,
-                offsets: starts,
+                offsets: starts.into(),
                 count: keys.len(),
             }
         } else {
@@ -539,7 +597,10 @@ impl Adjacency {
                 }
             }
             scratch.offsets.push(deltas.len() as u64);
-            Targets::Narrow { min, deltas }
+            Targets::Narrow {
+                min,
+                deltas: deltas.into(),
+            }
         } else {
             let mut wide: Vec<u64> = Vec::with_capacity(edges.len());
             for (slot, &(_, start)) in scratch.sources.iter().enumerate() {
@@ -631,6 +692,7 @@ impl Adjacency {
     /// An adjacency with no delta over a stored base: `keys` are the source keys in
     /// CSR position order, as [`Self::base_parts`] returns them. `None` if a key
     /// repeats.
+    #[cfg(test)]
     pub(crate) fn from_base(keys: &[i64], csr: CsrIndex) -> Option<Self> {
         CsrBase::new(keys, csr).map(Self::over)
     }
@@ -646,8 +708,244 @@ impl Adjacency {
         }
     }
 
+    /// Layout metadata for Format 4 persistence without materializing any arrays.
+    pub(crate) fn persist_layout(&self) -> DirectionLayout {
+        let sources = match &self.base.sources {
+            Sources::Direct { min, count, .. } => PersistedSources::Direct {
+                min: *min,
+                count: *count,
+            },
+            Sources::Bitmap(_) => PersistedSources::Unit,
+            Sources::Ranges(_) => PersistedSources::Compact,
+            Sources::Wide { .. } => PersistedSources::Wide,
+        };
+        let target_min = match &self.base.neighbors {
+            Targets::Narrow { min, .. } => Some(*min),
+            Targets::Wide(_) => None,
+        };
+        DirectionLayout {
+            sources,
+            target_min,
+            edges: self.base.neighbors.len(),
+        }
+    }
+
+    /// Compact base arrays for Format 4 persistence, sharing in-memory `Narrow`,
+    /// `Wide` offset, and `PackedU64` buffers without copying or unpacking them.
+    /// `Direct` and `Compact` store per-source `u32` degrees instead of cumulative
+    /// offsets because degrees compress 3–6x better under zstd.
+    pub(crate) fn persist_parts(&self) -> PersistedDirection {
+        let edges = self.base.neighbors.len();
+        let empty_u32 = || PersistedArray::U32(ScalarBuffer::from(Vec::<u32>::new()));
+        let (source_a, source_b) = match &self.base.sources {
+            Sources::Direct { offsets, .. } => {
+                let degrees: Vec<u32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+                (PersistedArray::U32(degrees.into()), empty_u32())
+            }
+            Sources::Bitmap(bitmaps) => {
+                let mut keys = vec![0u64; edges];
+                for (&block, &(bits, first)) in bitmaps {
+                    let mut remaining = bits;
+                    let mut pos = first as usize;
+                    while remaining != 0 {
+                        let bit = remaining.trailing_zeros() as i64;
+                        keys[pos] = ((block << 6) | bit) as u64;
+                        pos += 1;
+                        remaining &= remaining - 1;
+                    }
+                }
+                (PersistedArray::U64(keys.into()), empty_u32())
+            }
+            Sources::Ranges(ranges) => {
+                let mut entries: Vec<(u32, u32, i64)> = ranges
+                    .iter()
+                    .map(|(&key, &v)| ((v >> 32) as u32, v as u32, key))
+                    .collect();
+                entries.sort_unstable();
+                let mut keys = Vec::with_capacity(entries.len());
+                let mut degrees = Vec::with_capacity(entries.len());
+                for (start, end, key) in entries {
+                    keys.push(key as u64);
+                    degrees.push(end - start);
+                }
+                (
+                    PersistedArray::U64(keys.into()),
+                    PersistedArray::U32(degrees.into()),
+                )
+            }
+            Sources::Wide { positions, offsets } => {
+                let mut keys = vec![0u64; positions.len()];
+                for (&key, &pos) in positions {
+                    keys[pos as usize] = key as u64;
+                }
+                (
+                    PersistedArray::U64(keys.into()),
+                    PersistedArray::U64(offsets.clone()),
+                )
+            }
+        };
+        let targets = match &self.base.neighbors {
+            Targets::Narrow { deltas, .. } => PersistedArray::U32(deltas.clone()),
+            Targets::Wide(values) => PersistedArray::U64(values.clone()),
+        };
+        PersistedDirection {
+            source_a,
+            source_b,
+            targets,
+            edge_rows: self.base.edge_rows.parts(),
+        }
+    }
+
+    /// Reconstruct an adjacency directly from validated Format 4 persisted buffers.
+    pub(crate) fn from_persisted_parts(
+        layout: DirectionLayout,
+        source_a: PersistedArray,
+        source_b: PersistedArray,
+        targets: PersistedArray,
+        edge_rows: [ScalarBuffer<u64>; 3],
+    ) -> Option<Self> {
+        let neighbors = match (layout.target_min, targets) {
+            (Some(min), PersistedArray::U32(deltas)) if deltas.len() == layout.edges => {
+                Targets::Narrow { min, deltas }
+            }
+            (None, PersistedArray::U64(values)) if values.len() == layout.edges => {
+                Targets::Wide(values)
+            }
+            _ => return None,
+        };
+        let edge_rows = PackedU64::from_parts(layout.edges, edge_rows)?;
+        let (sources, max_degree) = match (layout.sources, source_a, source_b) {
+            (
+                PersistedSources::Direct { min, count },
+                PersistedArray::U32(degrees),
+                PersistedArray::U32(unused),
+            ) => {
+                if !unused.is_empty()
+                    || count == 0
+                    || degrees.is_empty()
+                    || layout.edges > u32::MAX as usize
+                    || degrees[0] == 0
+                    || *degrees.last()? == 0
+                    || i64::MAX.abs_diff(min) < (degrees.len() - 1) as u64
+                {
+                    return None;
+                }
+                let mut offsets = Vec::with_capacity(degrees.len() + 1);
+                offsets.push(0u32);
+                let mut acc = 0u32;
+                let mut non_empty = 0usize;
+                let mut max_degree = 0usize;
+                for &deg in degrees.iter() {
+                    acc = acc.checked_add(deg)?;
+                    offsets.push(acc);
+                    if deg > 0 {
+                        non_empty += 1;
+                        max_degree = max_degree.max(deg as usize);
+                    }
+                }
+                if acc as usize != layout.edges || non_empty != count {
+                    return None;
+                }
+                (
+                    Sources::Direct {
+                        min,
+                        offsets: offsets.into(),
+                        count,
+                    },
+                    max_degree,
+                )
+            }
+            (PersistedSources::Unit, PersistedArray::U64(keys), PersistedArray::U32(unused)) => {
+                if !unused.is_empty()
+                    || keys.len() != layout.edges
+                    || layout.edges > u32::MAX as usize
+                {
+                    return None;
+                }
+                let max_degree = usize::from(!keys.is_empty());
+                let ascending = keys.windows(2).all(|w| (w[0] as i64) < (w[1] as i64));
+                let sources = if ascending && wants_bitmap_u64(&keys) {
+                    let mut bitmaps: FastMap<i64, (u64, u32)> = FastMap::default();
+                    for (position, &raw) in keys.iter().enumerate() {
+                        let key = raw as i64;
+                        bitmaps.entry(key >> 6).or_insert((0, position as u32)).0 |=
+                            1 << (key & 63);
+                    }
+                    bitmaps.shrink_to_fit();
+                    Sources::Bitmap(bitmaps)
+                } else {
+                    let mut ranges =
+                        FastMap::with_capacity_and_hasher(keys.len(), Default::default());
+                    for (i, &raw) in keys.iter().enumerate() {
+                        let start = i as u64;
+                        ranges.insert(raw as i64, (start << 32) | (start + 1));
+                    }
+                    if ranges.len() != keys.len() {
+                        return None;
+                    }
+                    Sources::Ranges(ranges)
+                };
+                (sources, max_degree)
+            }
+            (
+                PersistedSources::Compact,
+                PersistedArray::U64(keys),
+                PersistedArray::U32(degrees),
+            ) => {
+                if layout.edges > u32::MAX as usize || keys.len() != degrees.len() {
+                    return None;
+                }
+                let mut acc = 0u32;
+                let mut max_degree = 0usize;
+                let mut ranges = FastMap::with_capacity_and_hasher(keys.len(), Default::default());
+                for (&raw, &deg) in keys.iter().zip(degrees.iter()) {
+                    let end = acc.checked_add(deg)?;
+                    ranges.insert(raw as i64, (u64::from(acc) << 32) | u64::from(end));
+                    acc = end;
+                    max_degree = max_degree.max(deg as usize);
+                }
+                if acc as usize != layout.edges || ranges.len() != keys.len() {
+                    return None;
+                }
+                (Sources::Ranges(ranges), max_degree)
+            }
+            (PersistedSources::Wide, PersistedArray::U64(keys), PersistedArray::U64(offsets)) => {
+                if keys.len() + 1 != offsets.len()
+                    || offsets[0] != 0
+                    || *offsets.last()? != layout.edges as u64
+                {
+                    return None;
+                }
+                let mut max_degree = 0usize;
+                for w in offsets.windows(2) {
+                    if w[0] > w[1] {
+                        return None;
+                    }
+                    max_degree = max_degree.max((w[1] - w[0]) as usize);
+                }
+                let mut positions =
+                    FastMap::with_capacity_and_hasher(keys.len(), Default::default());
+                for (i, &raw) in keys.iter().enumerate() {
+                    positions.insert(raw as i64, i as u64);
+                }
+                if positions.len() != keys.len() {
+                    return None;
+                }
+                (Sources::Wide { positions, offsets }, max_degree)
+            }
+            _ => return None,
+        };
+        Some(Self::over(CsrBase {
+            sources,
+            neighbors,
+            edge_rows,
+            max_degree,
+        }))
+    }
+
     /// The base CSR: its source keys in CSR position order, and the index over them.
     /// The delta is not included. The offsets are rebuilt, as the base doesn't keep them.
+    #[cfg(test)]
     pub(crate) fn base_parts(&self) -> (Vec<i64>, CsrIndex) {
         // Position order: by start, an empty range before the one that starts where
         // it does, and equal ranges by key, as `Sources::Bitmap` numbers them.
