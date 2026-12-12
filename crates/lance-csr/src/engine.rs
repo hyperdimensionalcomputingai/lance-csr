@@ -3012,6 +3012,266 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn restore_restores_deleted_edges_on_checkout_and_stored_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let people_uri = dir.path().join("person.lance").display().to_string();
+        let knows_uri = dir.path().join("knows.lance").display().to_string();
+        write_people(&people_uri, (0..40).collect(), WriteMode::Create).await;
+
+        // 5 fragments of 40 edges each, with unique `since` property and parallel edges.
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("src", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("dst", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("since", arrow_schema::DataType::Int64, false),
+        ]));
+        let mut src_vals: Vec<i64> = (0..190).map(|i| i % 40).collect();
+        let mut dst_vals: Vec<i64> = (0..190).map(|i| (i * 7 + 1) % 40).collect();
+        // Duplicate edges in fragment 4 (since 190..200) and duplicate (3, 4) in fragment 0.
+        src_vals[3] = 3;
+        dst_vals[3] = 4;
+        src_vals[4] = 3;
+        dst_vals[4] = 4;
+        src_vals.extend(0..10);
+        dst_vals.extend(1..11);
+        let since_vals: Vec<i64> = (0..200).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(src_vals)),
+                Arc::new(arrow_array::Int64Array::from(dst_vals)),
+                Arc::new(arrow_array::Int64Array::from(since_vals)),
+            ],
+        )
+        .unwrap();
+        let reader = arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema);
+        Dataset::write(
+            reader,
+            &knows_uri,
+            Some(lance::dataset::WriteParams {
+                mode: WriteMode::Create,
+                max_rows_per_file: 40,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        async fn open_engine(
+            config: &GraphConfig,
+            people_uri: &str,
+            knows_uri: &str,
+            use_csr: bool,
+            persist_csr: PersistCsr,
+        ) -> CypherEngine {
+            let people = EngineSource::open_lance(people_uri, None, HashMap::new())
+                .await
+                .unwrap();
+            let knows = EngineSource::open_lance(knows_uri, None, HashMap::new())
+                .await
+                .unwrap();
+            CypherEngine::with_options(
+                config.clone(),
+                HashMap::from([("Person".to_string(), people), ("KNOWS".to_string(), knows)]),
+                EngineOptions {
+                    use_csr,
+                    persist_csr,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+        async fn query_rows(engine: &CypherEngine, cypher: &str) -> Vec<(i64, i64, i64)> {
+            let batch = engine.execute(cypher, HashMap::new()).await.unwrap();
+            let a = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            let b = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            let s = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            let mut out: Vec<(i64, i64, i64)> = (0..batch.num_rows())
+                .map(|i| (a.value(i), b.value(i), s.value(i)))
+                .collect();
+            out.sort_unstable();
+            out
+        }
+        async fn assert_matches_fresh(
+            engine: &CypherEngine,
+            config: &GraphConfig,
+            people_uri: &str,
+            knows_uri: &str,
+        ) {
+            let join = open_engine(config, people_uri, knows_uri, false, PersistCsr::Off).await;
+            let fresh = open_engine(config, people_uri, knows_uri, true, PersistCsr::Off).await;
+            for q in [
+                "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN a.id, b.id, r.since",
+                "MATCH (a:Person)<-[r:KNOWS]-(b:Person) RETURN a.id, b.id, r.since",
+            ] {
+                let expected = query_rows(&join, q).await;
+                assert_eq!(query_rows(engine, q).await, expected, "{q}");
+                assert_eq!(query_rows(&fresh, q).await, expected, "{q}");
+            }
+        }
+
+        let live = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Off).await;
+
+        // v2: delete one of the parallel edges in fragment 0.
+        let mut ds = Dataset::open(&knows_uri).await.unwrap();
+        ds.delete("since = 3").await.unwrap();
+        live.checkout_latest().await.unwrap();
+        assert_eq!(live.csr_stats()["KNOWS"].update, "delta");
+        assert_eq!(live.csr_stats()["KNOWS"].delta_edges, 0);
+        assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
+
+        // v3: second incremental delete in fragment 0 (must stay cheap tombstone delta).
+        ds.delete("since = 5").await.unwrap();
+        live.checkout_latest().await.unwrap();
+        let s = &live.csr_stats()["KNOWS"];
+        assert_eq!((s.update, s.delta_edges, s.tombstones), ("delta", 0, 2));
+        assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
+
+        // Save stored CSR at v3 (two rows deleted in fragment 0).
+        let _saved_v3 = open_engine(
+            &config,
+            &people_uri,
+            &knows_uri,
+            true,
+            PersistCsr::LoadAndStore,
+        )
+        .await;
+
+        // v4: restore v2 (deletion vector shrinks from {3, 5} to {3}).
+        let mut v2 = Dataset::open(&knows_uri)
+            .await
+            .unwrap()
+            .checkout_version(2)
+            .await
+            .unwrap();
+        v2.restore().await.unwrap();
+        live.checkout_latest().await.unwrap();
+        assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
+        let loaded_v4 = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
+        assert_matches_fresh(&loaded_v4, &config, &people_uri, &knows_uri).await;
+
+        // v5: restore v1 (deletion file disappears completely).
+        let mut v1 = Dataset::open(&knows_uri)
+            .await
+            .unwrap()
+            .checkout_version(1)
+            .await
+            .unwrap();
+        v1.restore().await.unwrap();
+        live.checkout_latest().await.unwrap();
+        assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
+        let loaded_v5 = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
+        assert_matches_fresh(&loaded_v5, &config, &people_uri, &knows_uri).await;
+
+        // v6: delete since = 7 (1 row deleted in frag 0), then save stored CSR at v6.
+        let mut ds = Dataset::open(&knows_uri).await.unwrap();
+        ds.delete("since = 7").await.unwrap();
+        live.checkout_latest().await.unwrap();
+        assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
+        let _saved_v6 = open_engine(
+            &config,
+            &people_uri,
+            &knows_uri,
+            true,
+            PersistCsr::LoadAndStore,
+        )
+        .await;
+
+        // v7: restore v1, v8: delete since = 9 (same cardinality 1 as v6, different member!).
+        let mut v1 = Dataset::open(&knows_uri)
+            .await
+            .unwrap()
+            .checkout_version(1)
+            .await
+            .unwrap();
+        v1.restore().await.unwrap();
+        let mut ds = Dataset::open(&knows_uri).await.unwrap();
+        ds.delete("since = 9").await.unwrap();
+        live.checkout_latest().await.unwrap();
+        assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
+        let loaded_v8 = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
+        assert_matches_fresh(&loaded_v8, &config, &people_uri, &knows_uri).await;
+
+        // Cleanup old versions so v6's deletion file is removed, then reload from v6 stored CSR.
+        let ds = Dataset::open(&knows_uri).await.unwrap();
+        ds.cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+            .await
+            .unwrap();
+        let loaded_after_cleanup =
+            open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
+        assert_matches_fresh(&loaded_after_cleanup, &config, &people_uri, &knows_uri).await;
+
+        // Single-fragment reproducer from #297: v1 (10 edges) -> v2 delete -> v3 restore v1.
+        let single_uri = dir.path().join("single_knows.lance").display().to_string();
+        let single_edges: Vec<(i64, i64)> = (0..10).map(|i| (i, i + 1)).collect();
+        write_knows(&single_uri, &single_edges, WriteMode::Create).await;
+        let single_live =
+            open_engine(&config, &people_uri, &single_uri, true, PersistCsr::Off).await;
+        Dataset::open(&single_uri)
+            .await
+            .unwrap()
+            .delete("src = 3")
+            .await
+            .unwrap();
+        single_live.checkout_latest().await.unwrap();
+        assert_eq!(single_live.csr_stats()["KNOWS"].edges, 9);
+        let _saved_single_v2 = open_engine(
+            &config,
+            &people_uri,
+            &single_uri,
+            true,
+            PersistCsr::LoadAndStore,
+        )
+        .await;
+        Dataset::open(&single_uri)
+            .await
+            .unwrap()
+            .checkout_version(1)
+            .await
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        single_live.checkout_latest().await.unwrap();
+        let single_loaded =
+            open_engine(&config, &people_uri, &single_uri, true, PersistCsr::Load).await;
+        let count_q = "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.id, b.id";
+        assert_eq!(
+            single_live
+                .execute(count_q, HashMap::new())
+                .await
+                .unwrap()
+                .num_rows(),
+            10
+        );
+        assert_eq!(
+            single_loaded
+                .execute(count_q, HashMap::new())
+                .await
+                .unwrap()
+                .num_rows(),
+            10
+        );
+    }
+
     /// An engine over Lance `Person(id)` and `KNOWS(src, dst)` datasets in `dir`.
     async fn lance_graph_engine(dir: &std::path::Path, use_csr: bool) -> CypherEngine {
         let (people, knows) = (

@@ -116,13 +116,15 @@ manifests:
 | Only in the new version | Its rows are added |
 | Only in the old version | Its rows are removed |
 | Endpoint data files or overlays differ (a rewrite or an in-place column update) | Its old rows are removed and its new rows added |
-| Only the deletion file differs | The rows in the new deletion vector are removed |
+| Only the deletion file differs | Newly deleted rows are removed when the old deletions are a subset of the new ones; if deletions disappeared, shrank, changed membership (for example after a Lance restore), or the old deletion file is no longer readable, the fragment's old rows are removed and its live rows are added |
 | Endpoint data and deletions unchanged | Skipped, so schema changes to other columns cost nothing |
 
-Removals are row addresses, matched against the edge rows the adjacency already stores, so nothing is read from the
-old version beyond its manifest. That is why compaction and `cleanup_old_versions()` don't force a rebuild. If an
-endpoint column was dropped, recreated or retyped, the diff isn't meaningful and the adjacency is rebuilt.
-[Keeping the CSR current](../csr.md#keeping-the-csr-current) shows the full decision, including the 25% rebuild
+Removals are row addresses, matched against the edge rows the adjacency already stores, so compaction and
+`cleanup_old_versions()` don't force a rebuild for fragments without an older deletion file to compare against. When a
+fragment has deletion files in both versions, `checkout_latest()` reads the older deletion file to confirm the deleted
+set only grew; if `cleanup_old_versions()` already removed it, the diff falls back to replacing that fragment from the
+new version. If an endpoint column was dropped, recreated or retyped, the diff isn't meaningful and the adjacency is
+rebuilt. [Keeping the CSR current](../csr.md#keeping-the-csr-current) shows the full decision, including the 25% rebuild
 threshold.
 
 ## The delta
