@@ -12,9 +12,31 @@
 //! follows the paths from that start node: no edge inventory is built. It appends the id
 //! of each segment's end node that is not already known.
 
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
+use arrow::compute::take;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties,
+};
+use futures::StreamExt;
+
 use super::*;
 use crate::ast::RelationshipDirection;
 use crate::case_insensitive::EqIgnoreCase;
+use crate::error::Result;
 
 /// A segment end that must equal a value known before the walk reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -337,11 +359,13 @@ impl TrailCursor {
 
     /// Emit final endpoints with the same preceding boundaries as a group. Read a
     /// contiguous run of final-hop candidates without rebuilding its CSR iterator or
-    /// pushing a stack frame for every row. At most `limit` ends per group.
+    /// pushing a stack frame for every row. At most `limit` ends per group. When
+    /// `required_end` is set, only final-segment endpoints equal to it are emitted.
     pub(crate) async fn next_group(
         &mut self,
         walk: &TrailWalk,
         bound: &[i64],
+        required_end: Option<i64>,
         limit: usize,
         ends: &mut Vec<i64>,
     ) -> bool {
@@ -367,12 +391,14 @@ impl TrailCursor {
                 (frame.segment, frame.depth, frame.label, frame.key, emit)
             };
             let segment = &walk.segments[s];
+            let is_last = s + 1 == walk.segments.len();
             if emit
                 && depth >= segment.min
                 && label == segment.end
                 && self.bound_end(segment.tie, bound).is_none_or(|v| v == key)
+                && (!is_last || required_end.is_none_or(|v| v == key))
             {
-                if s + 1 == walk.segments.len() {
+                if is_last {
                     ends.push(key);
                     if !single || ends.len() == limit {
                         return true;
@@ -390,35 +416,48 @@ impl TrailCursor {
                 self.stack.pop();
                 continue;
             }
-            let final_hop = s + 1 == walk.segments.len() && depth + 1 == segment.max;
+            let final_hop = is_last && depth + 1 == segment.max;
             let tied = self.bound_end(segment.tie, bound);
             let (frame, ancestors) = self.stack.split_last_mut().expect("nonempty stack");
             let step = &segment.steps[frame.step];
             if final_hop {
-                let chunk = (limit - ends.len()).min(256);
+                let has_bound = tied.is_some() || required_end.is_some();
+                let scan = if has_bound {
+                    256
+                } else {
+                    (limit - ends.len()).min(256)
+                };
                 let mut visited = 0;
+                let mut exhausted = true;
                 if step.from == label && step.to == segment.end {
                     for candidate in step
                         .neighbors
                         .candidates_from::<true>(key, &mut frame.position)
-                        .take(chunk)
                     {
                         visited += 1;
-                        let Some((next, row)) = candidate else {
-                            continue;
-                        };
-                        let next = next as i64;
-                        let edge = Some((step.rel, row));
-                        if frame.edge != edge
-                            && !ancestors.iter().any(|f| f.edge == edge)
-                            && tied.is_none_or(|v| v == next)
-                            && walk.nodes[step.to].position(next).is_some()
-                        {
-                            ends.push(next);
+                        if let Some((next, row)) = candidate {
+                            let next = next as i64;
+                            let edge = Some((step.rel, row));
+                            if tied.is_none_or(|v| v == next)
+                                && required_end.is_none_or(|v| v == next)
+                                && frame.edge != edge
+                                && !ancestors.iter().any(|f| f.edge == edge)
+                                && walk.nodes[step.to].position(next).is_some()
+                            {
+                                ends.push(next);
+                                if ends.len() == limit {
+                                    exhausted = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if visited == scan {
+                            exhausted = false;
+                            break;
                         }
                     }
                 }
-                if visited < chunk {
+                if exhausted {
                     frame.step += 1;
                     frame.position = NeighborPosition::default();
                 }
@@ -672,7 +711,13 @@ impl WalkBatch {
                     .cursor
                     .get_or_insert_with(|| TrailCursor::new(walk, key));
                 while cursor
-                    .next_group(walk, &bound, batch_size.max(1) - rows.len(), &mut ends)
+                    .next_group(
+                        walk,
+                        &bound,
+                        None,
+                        batch_size.max(1) - rows.len(),
+                        &mut ends,
+                    )
                     .await
                 {
                     rows.resize(rows.len() + ends.len(), i as u32);
@@ -922,7 +967,7 @@ mod tests {
         let mut cursor = TrailCursor::new(walk, start);
         let mut ends = Vec::new();
         let mut out = Vec::new();
-        while cursor.next_group(walk, bound, 2, &mut ends).await {
+        while cursor.next_group(walk, bound, None, 2, &mut ends).await {
             for end in &ends {
                 let mut row = cursor.boundaries[1..].to_vec();
                 row.push(*end);
@@ -1093,7 +1138,7 @@ mod tests {
     async fn next_end(cursor: &mut TrailCursor, walk: &TrailWalk) -> Option<i64> {
         let mut ends = Vec::new();
         cursor
-            .next_group(walk, &[], 1, &mut ends)
+            .next_group(walk, &[], None, 1, &mut ends)
             .await
             .then(|| ends[0])
     }
@@ -1218,9 +1263,9 @@ mod tests {
         .unwrap();
         let mut cursor = TrailCursor::new(&walk, 1);
         let mut ends = Vec::new();
-        assert!(cursor.next_group(&walk, &[], 8, &mut ends).await);
+        assert!(cursor.next_group(&walk, &[], None, 8, &mut ends).await);
         assert_eq!(ends, vec![1, 1]);
-        assert!(!cursor.next_group(&walk, &[], 8, &mut ends).await);
+        assert!(!cursor.next_group(&walk, &[], None, 8, &mut ends).await);
     }
 
     #[tokio::test]
@@ -1239,17 +1284,17 @@ mod tests {
         .unwrap();
         let mut cursor = TrailCursor::new(&walk, 1);
         let mut ends = Vec::new();
-        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert!(cursor.next_group(&walk, &[], None, 2, &mut ends).await);
         assert_eq!(ends, [1, 2]);
-        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert!(cursor.next_group(&walk, &[], None, 2, &mut ends).await);
         assert_eq!(ends, [3, 1]);
-        assert!(!cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert!(!cursor.next_group(&walk, &[], None, 2, &mut ends).await);
         cursor.restart(&walk, 2);
-        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert!(cursor.next_group(&walk, &[], None, 2, &mut ends).await);
         assert_eq!(ends, [2, 3]);
-        assert!(cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert!(cursor.next_group(&walk, &[], None, 2, &mut ends).await);
         assert_eq!(ends, [1, 2]);
-        assert!(!cursor.next_group(&walk, &[], 2, &mut ends).await);
+        assert!(!cursor.next_group(&walk, &[], None, 2, &mut ends).await);
 
         // Exact zero-hop case returns only the starting node once.
         let zero = TrailWalk::single_segment(
@@ -1292,5 +1337,75 @@ mod tests {
         assert!(futures::poll!(&mut pending).is_pending());
         drop(pending);
         assert!(cursor.depth() <= 3);
+    }
+
+    #[tokio::test]
+    async fn single_segment_filters_bound_end_before_emitting() {
+        let (config, mut catalog) = typed_graph().await;
+        // Cycle 1 -> 2 -> 3 -> 1: compare required_end filtering against filtering unbound ends.
+        let walk = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Class",
+            "Class",
+            0,
+            3,
+        )
+        .unwrap();
+        let mut all = Vec::new();
+        let mut cursor = TrailCursor::new(&walk, 1);
+        let mut ends = Vec::new();
+        while cursor.next_group(&walk, &[], None, 8, &mut ends).await {
+            all.extend_from_slice(&ends);
+        }
+        for target in [1, 2, 3, 99] {
+            let expected: Vec<i64> = all.iter().copied().filter(|&v| v == target).collect();
+            let mut got = Vec::new();
+            cursor.restart(&walk, 1);
+            while cursor
+                .next_group(&walk, &[], Some(target), 1, &mut ends)
+                .await
+            {
+                assert!(ends.iter().all(|&v| v == target));
+                got.extend_from_slice(&ends);
+            }
+            assert_eq!(got, expected, "target={target}");
+        }
+
+        // Hub with many non-matching final-hop neighbors before two matching ones, plus an
+        // unreachable target that still yields cooperatively.
+        let mut edges: Vec<(i64, i64, u64)> = (0..2048).map(|row| (1, 2, row)).collect();
+        edges.push((1, 3, 2048));
+        edges.push((1, 3, 2049));
+        let adjacency = catalog
+            .get("isSubclass", true)
+            .unwrap()
+            .with_changes(&edges, &Default::default());
+        catalog.insert("isSubclass", true, Arc::new(adjacency));
+        let hub = TrailWalk::single_segment(
+            &config,
+            &catalog,
+            &["isSubclass".into()],
+            &RelationshipDirection::Outgoing,
+            "Class",
+            "Class",
+            1,
+            1,
+        )
+        .unwrap();
+        let mut cursor = TrailCursor::new(&hub, 1);
+        assert!(cursor.next_group(&hub, &[], Some(3), 1, &mut ends).await);
+        assert_eq!(ends, [3]);
+        assert!(cursor.next_group(&hub, &[], Some(3), 1, &mut ends).await);
+        assert_eq!(ends, [3]);
+        assert!(!cursor.next_group(&hub, &[], Some(3), 1, &mut ends).await);
+
+        cursor.restart(&hub, 1);
+        let mut pending = Box::pin(cursor.next_group(&hub, &[], Some(99), 1, &mut ends));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(!pending.await);
+        assert!(ends.is_empty());
     }
 }

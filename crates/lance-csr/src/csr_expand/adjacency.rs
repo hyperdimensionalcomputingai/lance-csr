@@ -1,0 +1,957 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! CSR adjacency structures, incremental delta diffs, and catalog lookups.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::buffer::ScalarBuffer;
+use futures::StreamExt;
+use lance::dataset::Dataset;
+use lance_table::format::Fragment;
+
+use super::{exec_error, int64_column, lance_error, EdgeRows, FastMap, NodeRows, ROW_ADDR};
+use crate::csr_index::{CsrIndex, PackedU64};
+use crate::error::Result;
+
+/// Neighbour lookup for one relationship type in one direction.
+///
+/// An immutable CSR base, shared between snapshots via `Arc`, plus one delta applied
+/// by [`Adjacency::with_changes`]: appended edges per source key, and tombstones as
+/// sorted offsets into each source's base-plus-appended neighbours. Offsets let
+/// readers skip deleted occurrences without copying per-source deletion state.
+/// Identical edges remain distinct occurrences. Each neighbour carries the row its
+/// edge came from (a Lance row address, or a row index for in-memory input), so
+/// relationship columns can be fetched by row, and deleted edges are found by row
+/// without reading the old dataset version. Edge rows are packed (see
+/// [`crate::csr_index::PackedU64`]), so the base holds about 10 bytes per edge, not 16.
+///
+/// # Design note for future changes (read before "optimizing" the delta)
+///
+/// `with_changes` copies the whole delta (not the base) on every `checkout_latest()`,
+/// so its cost grows with the delta accumulated since the last full build, not just with
+/// the new commit. This is deliberate. Snapshots must stay immutable because
+/// in-flight queries keep using the previous one, so the delta cannot be mutated in
+/// place. The copy is bounded: the engine rebuilds once the delta exceeds
+/// `CSR_REBUILD_FRACTION` (25%) of the base.
+/// Deletions additionally scan each affected source's neighbours once to resolve
+/// occurrence offsets; queries can then resume without allocating deletion maps.
+///
+/// Measured at 10M edges (`python/benchmarks/csr_delta_accumulated.py`, 20 × 1%
+/// appends): `checkout_latest()` grows from about 11 ms to about 80 ms as the delta reaches 20%,
+/// against 1.2–1.6 s for a full rebuild. Two alternatives were tried or assessed
+/// and rejected:
+/// - shared, immutable delta layers merged like a binary counter: median
+///   `checkout_latest()` 74 → 32 ms, but merge cascades spiked to 298 ms, lookups got 5–25% slower, and
+///   the code was about 60 lines larger;
+/// - a persistent hash map (`imbl`): no spikes and one lookup, but about five new
+///   crates and `unsafe` code to trust.
+///
+/// Revisit if calls to `checkout_latest()` become frequent on graphs far larger than 10M edges, or if
+/// the rebuild threshold is raised.
+pub struct Adjacency {
+    pub(super) base: Arc<CsrBase>,
+    /// Appended `(neighbour, edge row)` pairs per source key.
+    added: FastMap<i64, Vec<(u64, u64)>>,
+    removed: FastMap<i64, Vec<usize>>,
+    added_count: u64,
+    removed_count: u64,
+    /// Tombstones that remove appended edges rather than base ones.
+    removed_added_count: u64,
+}
+
+pub(super) struct CsrBase {
+    pub(super) sources: Sources,
+    pub(super) neighbors: ScalarBuffer<u64>,
+    pub(super) edge_rows: PackedU64,
+    /// The most edges any source has.
+    pub(super) max_degree: usize,
+}
+
+/// Source key -> its neighbours' positions in the base.
+pub(super) enum Sources {
+    /// One entry per source: the start and end, 32 bits each.
+    Ranges(FastMap<i64, u64>),
+    /// One entry per source: its vertex position. For bases too large for `Ranges`.
+    Wide {
+        positions: FastMap<i64, u64>,
+        offsets: ScalarBuffer<u64>,
+    },
+    /// One entry per run of 64 consecutive key values that holds a source
+    /// (`key >> 6`): a 64-bit bitmap with one bit per key in the run, set for each
+    /// source, and the vertex position of the first source. A key's position is
+    /// that plus the number of set bits below the key's own, so
+    /// positions must follow key order. Only for bases where every source has
+    /// exactly one edge: a source's position is then its neighbour's.
+    Bitmap(FastMap<i64, (u64, u32)>),
+}
+
+/// `Bitmap` is chosen from this many sources. Below it the per-source map fits in
+/// cache and was 1.1 to 1.4 times faster in lookups (SF1 keys, 8K to 440K sources).
+pub(super) const BITMAP_MIN_SOURCES: usize = 1_000_000;
+/// `Bitmap` needs this many sources per occupied run of 64. At one (random or
+/// timestamp keys) it is larger than `Ranges` and slower; from four it was under half
+/// the size and about as fast or faster on synthetic keys at 1M and 4M sources.
+const BITMAP_MIN_FILL: usize = 4;
+
+/// Whether `keys`, ascending, are numerous and clustered enough for [`Sources::Bitmap`].
+pub(super) fn wants_bitmap(keys: &[i64]) -> bool {
+    keys.len() >= BITMAP_MIN_SOURCES && {
+        let runs = 1 + keys.windows(2).filter(|w| w[0] >> 6 != w[1] >> 6).count();
+        keys.len() >= BITMAP_MIN_FILL * runs
+    }
+}
+
+impl CsrBase {
+    /// `keys` are the source keys in vertex position order. `None` if a key repeats.
+    fn new(keys: &[i64], csr: CsrIndex) -> Option<Self> {
+        let ascending = keys.windows(2).all(|w| w[0] < w[1]);
+        Self::with_layout(keys, csr, ascending && wants_bitmap(keys))
+    }
+
+    /// As [`Self::new`], with `bitmap` asking for [`Sources::Bitmap`] where the base
+    /// allows it: ascending keys, one edge per source, and positions that fit in 32
+    /// bits. Sources with several edges would need an offset each, and that second
+    /// read made lookups up to 1.6 times slower than `Ranges` on synthetic keys.
+    pub(super) fn with_layout(keys: &[i64], csr: CsrIndex, bitmap: bool) -> Option<Self> {
+        let (offsets, neighbors, edge_rows) = csr.packed();
+        if keys.len() + 1 != offsets.len() {
+            return None;
+        }
+        let compact = csr.num_edges() <= u64::from(u32::MAX);
+        let allowed =
+            || keys.windows(2).all(|w| w[0] < w[1]) && offsets.windows(2).all(|w| w[1] - w[0] == 1);
+        let sources = if bitmap && compact && allowed() {
+            let mut bitmaps: FastMap<i64, (u64, u32)> = FastMap::default();
+            for (position, &key) in keys.iter().enumerate() {
+                bitmaps.entry(key >> 6).or_insert((0, position as u32)).0 |= 1 << (key & 63);
+            }
+            bitmaps.shrink_to_fit();
+            Sources::Bitmap(bitmaps)
+        } else {
+            let mut positions = FastMap::with_capacity_and_hasher(keys.len(), Default::default());
+            positions.extend(keys.iter().enumerate().map(|(i, &k)| (k, i as u64)));
+            if positions.len() != keys.len() {
+                return None;
+            }
+            if compact {
+                for position in positions.values_mut() {
+                    let v = *position as usize;
+                    *position = (offsets[v] << 32) | offsets[v + 1];
+                }
+                Sources::Ranges(positions)
+            } else {
+                Sources::Wide {
+                    positions,
+                    offsets: offsets.clone(),
+                }
+            }
+        };
+        let max_degree = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0) as usize;
+        Some(Self {
+            sources,
+            neighbors: neighbors.clone(),
+            edge_rows: edge_rows.clone(),
+            max_degree,
+        })
+    }
+
+    /// Positions of `key`'s neighbours; empty if it has none.
+    #[inline(always)]
+    pub(super) fn range(&self, key: i64) -> std::ops::Range<usize> {
+        match &self.sources {
+            Sources::Ranges(ranges) => ranges
+                .get(&key)
+                .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize),
+            Sources::Wide { positions, offsets } => positions.get(&key).map_or(0..0, |&v| {
+                offsets[v as usize] as usize..offsets[v as usize + 1] as usize
+            }),
+            Sources::Bitmap(bitmaps) => {
+                let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                    return 0..0;
+                };
+                let bit = 1u64 << (key & 63);
+                let position = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                // No branch on whether the key exists: a missing key gets an empty
+                // range at a position that is still in bounds.
+                position..position + usize::from(bits & bit != 0)
+            }
+        }
+    }
+
+    fn num_sources(&self) -> usize {
+        match &self.sources {
+            Sources::Ranges(map) | Sources::Wide { positions: map, .. } => map.len(),
+            Sources::Bitmap(_) => self.neighbors.len(),
+        }
+    }
+
+    /// Every source key with its neighbours' positions, in no particular order.
+    fn entries(&self) -> Box<dyn Iterator<Item = (i64, std::ops::Range<usize>)> + '_> {
+        match &self.sources {
+            Sources::Ranges(ranges) => Box::new(
+                ranges
+                    .iter()
+                    .map(|(&k, &v)| (k, (v >> 32) as usize..(v as u32) as usize)),
+            ),
+            Sources::Wide { positions, offsets } => Box::new(positions.iter().map(|(&k, &v)| {
+                (
+                    k,
+                    offsets[v as usize] as usize..offsets[v as usize + 1] as usize,
+                )
+            })),
+            Sources::Bitmap(bitmaps) => {
+                Box::new(bitmaps.iter().flat_map(|(&block, &(bits, first))| {
+                    (0..64)
+                        .filter(move |i| (bits >> i) & 1 == 1)
+                        .enumerate()
+                        .map(move |(nth, i)| {
+                            let position = first as usize + nth;
+                            ((block << 6) | i, position..position + 1)
+                        })
+                }))
+            }
+        }
+    }
+}
+
+impl Adjacency {
+    /// Build from a stream of relationship batches, reading edges `from -> to`.
+    ///
+    /// Column names match case-insensitively. Edges with a null endpoint are
+    /// skipped: they can never satisfy the equality join they replace. Each edge's
+    /// row is read from a `_rowaddr` column when the stream has one (a Lance scan);
+    /// otherwise rows are numbered by their position in the stream.
+    pub async fn build<E: fmt::Display>(
+        stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+    ) -> Result<Self> {
+        Self::build_with_address_column(stream, from, to, Some(ROW_ADDR)).await
+    }
+
+    /// Use stream positions for in-memory input, even if a user column is named `_rowaddr`.
+    pub(crate) async fn build_with_address_column<E: fmt::Display>(
+        mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+        address_column: Option<&str>,
+    ) -> Result<Self> {
+        let mut edges: Vec<(i64, u64, u64)> = Vec::new();
+        let mut position = 0u64;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| exec_error(format!("Failed to read edges: {}", e)))?;
+            let from_col = int64_column(&batch, from)?;
+            let to_col = int64_column(&batch, to)?;
+            let addresses = address_column
+                .and_then(|name| batch.column_by_name(name))
+                .map(|c| c.as_primitive::<arrow::datatypes::UInt64Type>().clone());
+            for i in 0..batch.num_rows() {
+                if from_col.is_null(i) || to_col.is_null(i) {
+                    continue;
+                }
+                let row = addresses
+                    .as_ref()
+                    .map_or(position + i as u64, |a| a.value(i));
+                edges.push((from_col.value(i), to_col.value(i) as u64, row));
+            }
+            position += batch.num_rows() as u64;
+        }
+        Ok(Self::from_edges(edges))
+    }
+
+    /// Consume a relationship stream once and build both `(from -> to, to -> from)`
+    /// adjacencies from the same endpoint pairs.
+    pub(crate) async fn build_pair_with_address_column<E: fmt::Display>(
+        mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+        address_column: Option<&str>,
+    ) -> Result<(Self, Self)> {
+        let mut forward: Vec<(i64, u64, u64)> = Vec::new();
+        let mut reverse: Vec<(i64, u64, u64)> = Vec::new();
+        let mut position = 0u64;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| exec_error(format!("Failed to read edges: {}", e)))?;
+            let from_col = int64_column(&batch, from)?;
+            let to_col = int64_column(&batch, to)?;
+            let addresses = address_column
+                .and_then(|name| batch.column_by_name(name))
+                .map(|c| c.as_primitive::<arrow::datatypes::UInt64Type>().clone());
+            for i in 0..batch.num_rows() {
+                if from_col.is_null(i) || to_col.is_null(i) {
+                    continue;
+                }
+                let row = addresses
+                    .as_ref()
+                    .map_or(position + i as u64, |a| a.value(i));
+                let src = from_col.value(i);
+                let dst = to_col.value(i);
+                forward.push((src, dst as u64, row));
+                reverse.push((dst, src as u64, row));
+            }
+            position += batch.num_rows() as u64;
+        }
+        Ok((Self::from_edges(forward), Self::from_edges(reverse)))
+    }
+
+    fn from_edges(mut edges: Vec<(i64, u64, u64)>) -> Self {
+        // Grouped by source, each source's edges in table order.
+        edges.sort_unstable_by_key(|&(key, _, row)| (key, row));
+        // Each source's first row and where its edges start, in key order.
+        let (mut keys, mut sources) = (Vec::new(), Vec::new());
+        for (i, &(key, _, row)) in edges.iter().enumerate() {
+            if keys.last() != Some(&key) {
+                keys.push(key);
+                sources.push((row, i));
+            }
+        }
+        // `Sources::Bitmap` needs sources numbered in key order. Any other base numbers
+        // them in the order the table first lists them: a scan of the source nodes
+        // usually follows that order and then reads the neighbours in sequence. Key
+        // order made a whole-relationship scan of 4M random ids 28% slower.
+        let bitmap =
+            keys.len() == edges.len() && u32::try_from(edges.len()).is_ok() && wants_bitmap(&keys);
+        if !bitmap {
+            sources.sort_unstable_by_key(|&(first_row, _)| first_row);
+        }
+        let mut offsets = Vec::with_capacity(sources.len() + 1);
+        let mut neighbors: Vec<u64> = Vec::with_capacity(edges.len());
+        let mut rows: Vec<u64> = Vec::with_capacity(edges.len());
+        for (slot, &(_, start)) in sources.iter().enumerate() {
+            let key = edges[start].0;
+            keys[slot] = key;
+            offsets.push(neighbors.len() as u64);
+            for &(_, to, row) in edges[start..].iter().take_while(|e| e.0 == key) {
+                neighbors.push(to);
+                rows.push(row);
+            }
+        }
+        offsets.push(neighbors.len() as u64);
+        drop(sources);
+        // Freed before packing, so the peak holds the unpacked rows or the edges, not both.
+        drop(edges);
+        let csr = CsrIndex::from_packed(offsets.into(), neighbors.into(), PackedU64::pack(&rows))
+            .expect("offsets built from the sorted edges");
+        Self::from_base(&keys, csr).expect("keys are distinct")
+    }
+
+    /// A new adjacency sharing this base, with `removed` edge rows tombstoned and
+    /// `added` edges (`(from, to, row)` in this adjacency's direction) appended, on
+    /// top of the existing delta.
+    ///
+    /// Removals apply to the edges present before this call, so a rewritten fragment
+    /// can drop its old rows and add new ones under the same fragment id. `self` is
+    /// unchanged, so snapshots still using it keep their answers. The base is never copied.
+    // shortcut: copies the accumulated delta on each `checkout_latest()`; bounded by the engine's 25% rebuild threshold. Upgrade to a persistent map if `checkout_latest()` gets frequent on much larger graphs.
+    pub fn with_changes(&self, added: &[(i64, i64, u64)], removed: &RemovedRows) -> Self {
+        let mut next = Self {
+            base: self.base.clone(),
+            added: self.added.clone(),
+            removed: self.removed.clone(),
+            added_count: self.added_count + added.len() as u64,
+            removed_count: self.removed_count,
+            removed_added_count: self.removed_added_count,
+        };
+        if !removed.is_empty() {
+            // A row doesn't say which source holds it, so every live slot is checked.
+            // A source with no base edges has nothing to remove unless edges were
+            // appended to it.
+            let base = self.base.entries().filter(|(_, range)| !range.is_empty());
+            let added_only = self
+                .added
+                .keys()
+                .filter(|&&k| self.base.range(k).is_empty())
+                .map(|&k| (k, 0..0));
+            for (key, base_range) in base.chain(added_only) {
+                let base_len = base_range.len();
+                let added_rows = self.added.get(&key).map_or(&[][..], Vec::as_slice);
+                let prior = self.removed.get(&key).map_or(&[][..], Vec::as_slice);
+                let mut prior = prior.iter().copied().peekable();
+                let mut positions = Vec::new();
+                let rows = self
+                    .base
+                    .edge_rows
+                    .iter(base_range)
+                    .chain(added_rows.iter().map(|&(_, r)| r));
+                for (position, row) in rows.enumerate() {
+                    if prior.peek() == Some(&position) {
+                        prior.next();
+                    } else if removed.contains(row) {
+                        positions.push(position);
+                    }
+                }
+                if !positions.is_empty() {
+                    next.removed_count += positions.len() as u64;
+                    next.removed_added_count +=
+                        positions.iter().filter(|&&p| p >= base_len).count() as u64;
+                    let tombstones = next.removed.entry(key).or_default();
+                    tombstones.extend(positions);
+                    tombstones.sort_unstable();
+                }
+            }
+        }
+        for &(from, to, row) in added {
+            next.added.entry(from).or_default().push((to as u64, row));
+        }
+        next
+    }
+
+    /// An adjacency with no delta over a stored base: `keys` are the source keys in
+    /// CSR position order, as [`Self::base_parts`] returns them. `None` if a key
+    /// repeats.
+    pub(crate) fn from_base(keys: &[i64], csr: CsrIndex) -> Option<Self> {
+        CsrBase::new(keys, csr).map(Self::over)
+    }
+
+    pub(super) fn over(base: CsrBase) -> Self {
+        Self {
+            base: Arc::new(base),
+            added: FastMap::default(),
+            removed: FastMap::default(),
+            added_count: 0,
+            removed_count: 0,
+            removed_added_count: 0,
+        }
+    }
+
+    /// The base CSR: its source keys in CSR position order, and the index over them.
+    /// The delta is not included. The offsets are rebuilt, as the base doesn't keep them.
+    pub(crate) fn base_parts(&self) -> (Vec<i64>, CsrIndex) {
+        // Position order: by start, an empty range before the one that starts where
+        // it does, and equal ranges by key, as `Sources::Bitmap` numbers them.
+        let mut entries: Vec<_> = self
+            .base
+            .entries()
+            .map(|(key, range)| (range.start, range.end, key))
+            .collect();
+        entries.sort_unstable();
+        let offsets: Vec<u64> = entries
+            .iter()
+            .map(|&(start, _, _)| start as u64)
+            .chain(std::iter::once(self.base.neighbors.len() as u64))
+            .collect();
+        let keys = entries.into_iter().map(|(_, _, key)| key).collect();
+        let csr = CsrIndex::from_packed(
+            offsets.into(),
+            self.base.neighbors.clone(),
+            self.base.edge_rows.clone(),
+        )
+        .expect("base ranges partition the neighbour array");
+        (keys, csr)
+    }
+
+    /// Call `f` for each target endpoint value reachable from `key`, duplicates included.
+    pub fn for_each_neighbor(&self, key: i64, f: impl FnMut(u64)) {
+        self.neighbors_from(key, &mut 0).for_each(f);
+    }
+
+    /// Positions of `key`'s neighbours in the base.
+    #[inline(always)]
+    pub(super) fn base_range(&self, key: i64) -> std::ops::Range<usize> {
+        self.base.range(key)
+    }
+
+    /// `key`'s edges, counting removed ones: an upper bound that costs two lookups.
+    pub(super) fn degree_bound(&self, key: i64) -> usize {
+        self.base_range(key).len() + self.added.get(&key).map_or(0, Vec::len)
+    }
+
+    /// An upper bound on any source's edges, or `usize::MAX` once edges were appended.
+    pub(super) fn max_degree_bound(&self) -> usize {
+        if self.added_count == 0 {
+            self.base.max_degree
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Resume at an occurrence offset, borrowing all neighbour and deletion storage.
+    #[inline(always)]
+    pub(super) fn neighbors_from<'a>(
+        &'a self,
+        key: i64,
+        offset: &'a mut usize,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.candidates_from::<false>(key, offset)
+            .flatten()
+            .map(|(n, _)| n)
+    }
+
+    /// `(neighbour, edge row)` per occurrence, `None` for a tombstone: tombstones stay
+    /// visible to cancellation without repeating lookups for every edge. Without
+    /// `ROWS` the edge row is 0 and never loaded, so plain hops pay nothing for it.
+    #[inline(always)]
+    pub(super) fn candidates_from<'a, const ROWS: bool>(
+        &'a self,
+        key: i64,
+        offset: &'a mut usize,
+    ) -> impl Iterator<Item = Option<(u64, u64)>> + 'a {
+        let base = self.base_range(key);
+        let added = self.added.get(&key).map_or(&[][..], Vec::as_slice);
+        let removed = self.removed.get(&key).map_or(&[][..], Vec::as_slice);
+        let mut removed = &removed[removed.partition_point(|&position| position < *offset)..];
+        let added_offset = offset.saturating_sub(base.len());
+        let rest = base.start + (*offset).min(base.len())..base.end;
+        let base = &self.base;
+        // Never advanced without `ROWS`, so plain hops don't unpack edge rows.
+        let mut base_rows = base.edge_rows.iter(if ROWS { rest.clone() } else { 0..0 });
+        base.neighbors[rest]
+            .iter()
+            .map(move |&n| {
+                (
+                    n,
+                    if ROWS {
+                        base_rows.next().unwrap_or(0)
+                    } else {
+                        0
+                    },
+                )
+            })
+            .chain(
+                added
+                    .get(added_offset..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|&(n, row)| (n, if ROWS { row } else { 0 })),
+            )
+            .map(move |slot| {
+                let position = *offset;
+                *offset += 1;
+                if removed.first() == Some(&position) {
+                    removed = &removed[1..];
+                    None
+                } else {
+                    Some(slot)
+                }
+            })
+    }
+
+    /// Live edges: base + appended - removed.
+    pub fn num_edges(&self) -> u64 {
+        self.base_edges() + self.added_count - self.removed_count
+    }
+
+    pub fn base_edges(&self) -> u64 {
+        self.base.neighbors.len() as u64
+    }
+
+    /// Distinct source endpoints in the base (deltas excluded): an estimate for planning.
+    pub fn num_sources(&self) -> usize {
+        self.base.num_sources()
+    }
+
+    /// Appended edges held outside the base.
+    pub fn delta_edges(&self) -> u64 {
+        self.added_count
+    }
+
+    /// Removed edges recorded as tombstones.
+    pub fn tombstones(&self) -> u64 {
+        self.removed_count
+    }
+
+    /// Live edges outside the base: appended and not since removed.
+    pub fn unindexed_edges(&self) -> u64 {
+        self.added_count - self.removed_added_count
+    }
+}
+
+// Summary only: DataFusion formats extension nodes with `{:?}` during physical
+// planning, so a derived Debug would print every edge on every query.
+impl fmt::Debug for Adjacency {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Adjacency")
+            .field("sources", &self.base.num_sources())
+            .field("edges", &self.num_edges())
+            .field("delta_edges", &self.added_count)
+            .field("tombstones", &self.removed_count)
+            .finish()
+    }
+}
+
+/// Edge rows gone since an adjacency was built, by row address: fragment id in the
+/// high 32 bits, offset in the low 32 (row index for in-memory input, fragment 0).
+#[derive(Debug, Default, PartialEq)]
+pub struct RemovedRows {
+    /// Fragment id -> newly deleted offsets, or `None` when the whole fragment is gone.
+    fragments: FastMap<u32, Option<HashSet<u32>>>,
+}
+
+impl RemovedRows {
+    /// Every row of fragment `id`.
+    pub fn fragment(&mut self, id: u32) {
+        self.fragments.insert(id, None);
+    }
+
+    /// Rows `offsets` of fragment `id`.
+    pub fn rows(&mut self, id: u32, offsets: impl IntoIterator<Item = u32>) {
+        if let Some(rows) = self
+            .fragments
+            .entry(id)
+            .or_insert_with(|| Some(HashSet::new()))
+        {
+            rows.extend(offsets);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, row: u64) -> bool {
+        match self.fragments.get(&((row >> 32) as u32)) {
+            None => false,
+            Some(None) => true,
+            Some(Some(offsets)) => offsets.contains(&(row as u32)),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fragments.is_empty()
+    }
+}
+
+/// Edges added and rows removed between two versions of a relationship table.
+/// `added` holds `(source, target, row address)` in table orientation, skipping
+/// null endpoints.
+#[derive(Debug, Default, PartialEq)]
+pub struct EdgeChanges {
+    pub added: Vec<(i64, i64, u64)>,
+    pub removed: RemovedRows,
+}
+
+impl EdgeChanges {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Diff two versions of a relationship table by fragment, reading only what changed.
+///
+/// Per fragment id: only in `new` -> its rows are added; only in `old` -> its rows
+/// are removed; endpoint data files or overlays differ (rewrite, in-place column
+/// update) -> its old rows are removed and its new rows added; only the deletion
+/// file differs -> the rows in `new`'s deletion vector are removed. Fragments whose
+/// endpoint data and deletions are unchanged are skipped, so non-endpoint schema
+/// changes cost nothing.
+///
+/// Removals are row addresses, matched against the rows an adjacency stores, so
+/// nothing is read from `old` beyond its manifest: the diff still works after
+/// `old`'s files are cleaned up.
+///
+/// Returns `None` when a diff is not meaningful (an endpoint column was dropped,
+/// re-created or retyped); the caller should rebuild, as it should on errors.
+pub async fn edge_changes(
+    old: &Dataset,
+    new: &Dataset,
+    src: &str,
+    dst: &str,
+) -> Result<Option<EdgeChanges>> {
+    let Some(old_fields) = endpoint_fields(old, src, dst) else {
+        return Ok(None);
+    };
+    let old_frags: Vec<Fragment> = old
+        .get_fragments()
+        .into_iter()
+        .map(|f| f.metadata().clone())
+        .collect();
+    edge_changes_since(&old_frags, &old_fields, new, src, dst).await
+}
+
+/// Lance field id and type of a relationship table's two endpoint columns.
+pub(crate) type EndpointFields = [(i32, String); 2];
+
+pub(crate) fn endpoint_fields(ds: &Dataset, src: &str, dst: &str) -> Option<EndpointFields> {
+    let field = |name: &str| {
+        ds.schema()
+            .field(name)
+            .map(|f| (f.id, f.data_type().to_string()))
+    };
+    Some([field(src)?, field(dst)?])
+}
+
+/// [`edge_changes`] from a version known only by its fragments and endpoint fields,
+/// as a stored CSR records them.
+pub(crate) async fn edge_changes_since(
+    old_fragments: &[Fragment],
+    old_fields: &EndpointFields,
+    new: &Dataset,
+    src: &str,
+    dst: &str,
+) -> Result<Option<EdgeChanges>> {
+    if endpoint_fields(new, src, dst).as_ref() != Some(old_fields) {
+        return Ok(None);
+    }
+    let fields: Vec<i32> = old_fields.iter().map(|(id, _)| *id).collect();
+    let touches = |f: &[i32]| f.iter().any(|id| fields.contains(id));
+    // The parts of a fragment that determine its endpoint values.
+    let endpoint_data = |frag: &Fragment| {
+        let files: Vec<_> = frag.files.iter().filter(|d| touches(&d.fields)).collect();
+        let overlays: Vec<_> = frag
+            .overlays
+            .iter()
+            .filter(|o| touches(&o.data_file.fields))
+            .collect();
+        format!("{:?}{:?}", files, overlays)
+    };
+
+    let old_frags: HashMap<u64, Fragment> =
+        old_fragments.iter().map(|f| (f.id, f.clone())).collect();
+    let new_frags: HashMap<u64, Fragment> = new
+        .get_fragments()
+        .into_iter()
+        .map(|f| (f.id() as u64, f.metadata().clone()))
+        .collect();
+
+    let mut changes = EdgeChanges::default();
+    let mut added_whole = Vec::new();
+    for (&id, old_frag) in &old_frags {
+        let Some(new_frag) = new_frags.get(&id) else {
+            changes.removed.fragment(id as u32);
+            continue;
+        };
+        if endpoint_data(old_frag) != endpoint_data(new_frag) {
+            changes.removed.fragment(id as u32);
+            added_whole.push(new_frag.clone());
+        } else if old_frag.deletion_file != new_frag.deletion_file {
+            // Rows deleted before `old` are not in the adjacency, so the whole vector will do.
+            let deleted = match new.get_fragment(id as usize) {
+                Some(frag) => frag.get_deletion_vector().await.map_err(lance_error)?,
+                None => None,
+            };
+            if let Some(dv) = deleted {
+                changes.removed.rows(id as u32, dv.to_sorted_iter());
+            }
+        }
+    }
+    for (id, new_frag) in &new_frags {
+        if !old_frags.contains_key(id) {
+            added_whole.push(new_frag.clone());
+        }
+    }
+    if !added_whole.is_empty() {
+        changes.added = scan_edges(new, added_whole, src, dst).await?;
+    }
+    Ok(Some(changes))
+}
+
+/// Live `(src, dst, row address)` rows of `fragments` in `ds`. Null endpoints are skipped.
+async fn scan_edges(
+    ds: &Dataset,
+    fragments: Vec<Fragment>,
+    src: &str,
+    dst: &str,
+) -> Result<Vec<(i64, i64, u64)>> {
+    let mut scanner = ds.scan();
+    scanner.with_fragments(fragments);
+    scanner.project(&[src, dst]).map_err(lance_error)?;
+    scanner.with_row_address();
+    let mut stream = scanner.try_into_stream().await.map_err(lance_error)?;
+    let mut out = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.map_err(lance_error)?;
+        let (s, d) = (int64_column(&batch, src)?, int64_column(&batch, dst)?);
+        let addrs = batch
+            .column_by_name(ROW_ADDR)
+            .ok_or_else(|| exec_error("Edge scan returned no row addresses".into()))?
+            .as_primitive::<arrow::datatypes::UInt64Type>();
+        for i in 0..batch.num_rows() {
+            if s.is_valid(i) && d.is_valid(i) {
+                out.push((s.value(i), d.value(i), addrs.value(i)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Adjacencies and node indexes available to the planner.
+///
+/// Adjacencies are keyed by direction and lowercase relationship table name
+/// ([`crate::RelationshipMapping::table_name`]); node indexes by lowercase node label.
+#[derive(Debug, Clone, Default)]
+pub struct AdjacencyCatalog {
+    entries: HashMap<(String, bool), Arc<Adjacency>>,
+    nodes: HashMap<String, Arc<NodeRows>>,
+    edges: HashMap<String, Arc<EdgeRows>>,
+}
+
+impl AdjacencyCatalog {
+    /// Rows of `table`, matching the edge rows of its adjacencies.
+    pub fn insert_edges(&mut self, table: &str, rows: Arc<EdgeRows>) {
+        self.edges.insert(table.to_lowercase(), rows);
+    }
+
+    pub fn edges(&self, table: &str) -> Option<&Arc<EdgeRows>> {
+        self.edges.get(&table.to_lowercase())
+    }
+
+    pub fn insert(&mut self, table: &str, outgoing: bool, adjacency: Arc<Adjacency>) {
+        self.entries
+            .insert((table.to_lowercase(), outgoing), adjacency);
+    }
+
+    pub fn get(&self, table: &str, outgoing: bool) -> Option<&Arc<Adjacency>> {
+        self.entries.get(&(table.to_lowercase(), outgoing))
+    }
+
+    pub fn insert_nodes(&mut self, label: &str, rows: Arc<NodeRows>) {
+        self.nodes.insert(label.to_lowercase(), rows);
+    }
+
+    pub fn nodes(&self, label: &str) -> Option<&Arc<NodeRows>> {
+        self.nodes.get(&label.to_lowercase())
+    }
+
+    /// Resolve a relationship table's CSR adjacency for `direction`, attaching the
+    /// opposite direction on directed hops so closing edges can read the shorter end.
+    pub(crate) fn neighbors(
+        &self,
+        table: &str,
+        direction: &crate::ast::RelationshipDirection,
+    ) -> Option<Neighbors> {
+        let directed = |outgoing: bool| {
+            self.get(table, outgoing)
+                .cloned()
+                .map(|a| Neighbors::directed(a).with_back(self.get(table, !outgoing).cloned()))
+        };
+        match direction {
+            crate::ast::RelationshipDirection::Outgoing => directed(true),
+            crate::ast::RelationshipDirection::Incoming => directed(false),
+            crate::ast::RelationshipDirection::Undirected => self
+                .get(table, true)
+                .zip(self.get(table, false))
+                .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
+        }
+    }
+}
+
+/// The neighbours one expansion follows: one adjacency for a directed pattern, or
+/// the outgoing and incoming adjacencies of the same relationship type for an
+/// undirected one. Undirected expansion visits outgoing neighbours, then incoming
+/// ones, skipping self-loops the second time so each edge matches once from each
+/// end and a self-loop once: the same rows as the join path's reversed-edge scan.
+#[derive(Debug, Clone)]
+pub struct Neighbors {
+    forward: Arc<Adjacency>,
+    reverse: Option<Arc<Adjacency>>,
+    /// A directed hop's edges keyed by their other end (see [`Self::flipped`]).
+    back: Option<Arc<Adjacency>>,
+}
+
+/// Occurrence offsets are sufficient to pause even a high-degree source row.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NeighborPosition {
+    pub(super) forward: usize,
+    pub(super) reverse: usize,
+}
+
+impl Neighbors {
+    pub fn directed(adjacency: Arc<Adjacency>) -> Self {
+        Self {
+            forward: adjacency,
+            reverse: None,
+            back: None,
+        }
+    }
+
+    pub fn undirected(outgoing: Arc<Adjacency>, incoming: Arc<Adjacency>) -> Self {
+        Self {
+            forward: outgoing,
+            reverse: Some(incoming),
+            back: None,
+        }
+    }
+
+    /// The same directed hop, with `back` (the adjacency of the other direction) kept
+    /// for closing edges.
+    pub(crate) fn with_back(mut self, back: Option<Arc<Adjacency>>) -> Self {
+        self.back = back;
+        self
+    }
+
+    /// These edges listed from their other end, with the same edge rows: for a closing
+    /// edge, whose two ends are both bound, either end's list holds its edges.
+    pub(super) fn flipped(&self) -> Option<Neighbors> {
+        match &self.reverse {
+            // Undirected: each end's outgoing and incoming lists cover the same edges.
+            Some(_) => Some(self.clone()),
+            None => self.back.clone().map(Neighbors::directed),
+        }
+    }
+
+    pub fn for_each_neighbor(&self, key: i64, f: impl FnMut(u64)) {
+        self.neighbors_from(key, &mut NeighborPosition::default())
+            .for_each(f);
+    }
+
+    #[inline(always)]
+    pub(crate) fn neighbors_from<'a>(
+        &'a self,
+        key: i64,
+        position: &'a mut NeighborPosition,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.candidates_from::<false>(key, position)
+            .flatten()
+            .map(|(n, _)| n)
+    }
+
+    /// `(neighbour, edge row)` candidates, with edge rows only when `ROWS`. Borrow each
+    /// adjacency once while exposing tombstones and suppressed self-loops as work.
+    #[inline(always)]
+    pub(crate) fn candidates_from<'a, const ROWS: bool>(
+        &'a self,
+        key: i64,
+        position: &'a mut NeighborPosition,
+    ) -> impl Iterator<Item = Option<(u64, u64)>> + 'a {
+        let forward = self
+            .forward
+            .candidates_from::<ROWS>(key, &mut position.forward);
+        let reverse = self
+            .reverse
+            .as_ref()
+            .map(|r| r.candidates_from::<ROWS>(key, &mut position.reverse));
+        forward.chain(
+            reverse
+                .into_iter()
+                .flatten()
+                .map(move |candidate| candidate.filter(|&(n, _)| n as i64 != key)),
+        )
+    }
+
+    /// An upper bound on the edges a hop from `key` visits.
+    pub(super) fn degree_bound(&self, key: i64) -> usize {
+        let reverse = self.reverse.as_ref().map_or(0, |r| r.degree_bound(key));
+        self.forward.degree_bound(key) + reverse
+    }
+
+    /// An upper bound on the edges a hop from any key visits.
+    pub(super) fn max_degree_bound(&self) -> usize {
+        let reverse = self.reverse.as_ref().map_or(0, |r| r.max_degree_bound());
+        self.forward.max_degree_bound().saturating_add(reverse)
+    }
+
+    /// Edges visited over all keys (self-loops count once per direction in this estimate).
+    pub fn num_edges(&self) -> u64 {
+        self.forward.num_edges() + self.reverse.as_ref().map_or(0, |r| r.num_edges())
+    }
+
+    pub(super) fn is_undirected(&self) -> bool {
+        self.reverse.is_some()
+    }
+
+    /// Mean neighbours per source key over the base CSRs: a planning estimate.
+    pub(super) fn mean_degree(&self) -> f64 {
+        let degree = |a: &Adjacency| a.base_edges() as f64 / a.num_sources().max(1) as f64;
+        degree(&self.forward) + self.reverse.as_deref().map_or(0.0, degree)
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.forward, &other.forward)
+            && match (&self.reverse, &other.reverse) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}

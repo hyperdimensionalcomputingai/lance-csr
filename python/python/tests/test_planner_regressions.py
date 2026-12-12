@@ -97,3 +97,53 @@ def test_multi_pair_projected_comprehension(use_csr: bool) -> None:
     assert parsed.relationship_types() == ["CITED_IN"]
     assert parsed.execute(TABLES).to_pylist() == [{"kind": "CITED_IN", "v": True}]
     assert parsed.relationship_types() == ["CITED_IN"]
+
+
+def test_pruning_reaches_through_shortest_path_and_path_match() -> None:
+    csr = CypherEngine(CONFIG, DATA, use_csr=True)
+    join = CypherEngine(CONFIG, DATA, use_csr=False)
+
+    # Hop below shortestPath should drop b__name when only length(p) is returned.
+    sp_query = (
+        "MATCH (a:P {id: 0})-[:R]->(b:P), (c:P {id: 3}) "
+        "MATCH p = shortestPath((b)-[:R*1..3]->(c)) "
+        "RETURN length(p) AS len"
+    )
+    sp_plan = csr.explain(sp_query)
+    sp_physical = sp_plan.split("physical_plan", 1)[1]
+    assert "ShortestPathExec" in sp_physical
+    assert "b__name" not in sp_physical
+    assert "a__name" not in sp_physical
+
+    # Hop below PathMatch should drop b__name when only length(p) is returned.
+    pm_query = (
+        "MATCH (a:P {id: 0})-[:R]->(b:P) "
+        "MATCH p = (b)-[:R*1..2]->(c:P) "
+        "RETURN length(p) AS len"
+    )
+    pm_plan = csr.explain(pm_query)
+    pm_physical = pm_plan.split("physical_plan", 1)[1]
+    assert "PathMatchExec" in pm_physical
+    assert "b__name" not in pm_physical
+    assert "a__name" not in pm_physical
+
+    for query, expected in (
+        (sp_query, Counter({1: 3, 2: 2})),
+        (pm_query, Counter({1: 18, 2: 61})),
+    ):
+        for engine in (csr, join):
+            lengths = engine.execute(query).column("len").to_pylist()
+            assert Counter(lengths) == expected
+
+
+def test_closing_variable_length_csr_hop_matches_join() -> None:
+    csr = CypherEngine(CONFIG, DATA, use_csr=True)
+    join = CypherEngine(CONFIG, DATA, use_csr=False)
+    for query in (
+        "MATCH (a:P {id: 0}), (b:P {id: 3}) "
+        "MATCH (a)-[:R*1..3]->(b) RETURN count(*) AS n",
+        "MATCH (a:P {id: 1}), (b:P {id: 1}) "
+        "MATCH (a)-[:R*0..3]->(b) RETURN count(*) AS n",
+        "MATCH (a:P {id: 0})-[:R]->(b:P) MATCH (a)-[:R*1..3]->(b) RETURN count(*) AS n",
+    ):
+        assert csr.execute(query).to_pylist() == join.execute(query).to_pylist(), query
