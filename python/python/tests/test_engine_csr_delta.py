@@ -273,3 +273,61 @@ def test_stable_row_ids_with_deletes_and_appends(graph):
     engine.checkout_latest()
     assert stats(engine)["update"] == "delta"
     check(engine, uri)
+
+
+def test_restore_deletion_vectors_and_stored_csr(graph):
+    """Restored rows reappear on checkout_latest() and persist_csr='load' (#297)."""
+    engine, uri = graph()
+    person_uri = uri.parent / "person.lance"
+
+    def load_engine(persist):
+        return CypherEngine(
+            CONFIG,
+            {"Person": lance.dataset(person_uri), "KNOWS": lance.dataset(uri)},
+            use_csr=True,
+            persist_csr=persist,
+        )
+
+    # v2 -> v3: two incremental deletes in the same fragment stay tombstone-only.
+    lance.dataset(uri).delete("since = 192")  # one copy of duplicate edge 2 -> 3
+    engine.checkout_latest()
+    assert stats(engine)["update"] == "delta" and stats(engine)["delta_edges"] == 0
+    check(engine, uri)
+
+    lance.dataset(uri).delete("since = 195")
+    engine.checkout_latest()
+    s = stats(engine)
+    assert (s["update"], s["delta_edges"], s["tombstones"]) == ("delta", 0, 2)
+    check(engine, uri)
+
+    # Save a persisted CSR at v3 (two deleted rows in fragment 4).
+    load_engine(True)
+
+    # v4: restore v2 (deletion vector shrinks from {192, 195} to {192}).
+    lance.dataset(uri, version=2).restore()
+    engine.checkout_latest()
+    check(engine, uri)
+    check(load_engine("load"), uri)
+
+    # v5: restore v1 (deletion file disappears completely).
+    lance.dataset(uri, version=1).restore()
+    engine.checkout_latest()
+    check(engine, uri)
+    check(load_engine("load"), uri)
+
+    # v6: delete since = 192 and persist; v7 restore v1; v8 delete since = 196
+    # (same deletion cardinality as v6, different row membership).
+    lance.dataset(uri).delete("since = 192")
+    engine.checkout_latest()
+    load_engine(True)
+    lance.dataset(uri, version=1).restore()
+    lance.dataset(uri).delete("since = 196")
+    engine.checkout_latest()
+    check(engine, uri)
+    check(load_engine("load"), uri)
+
+    # Removing old deletion files still recovers cleanly when loading the v6 CSR.
+    lance.dataset(uri).cleanup_old_versions(
+        older_than=timedelta(0), delete_unverified=True
+    )
+    check(load_engine("load"), uri)

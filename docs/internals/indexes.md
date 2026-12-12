@@ -116,7 +116,7 @@ manifests:
 | Only in the new version | Its rows are added |
 | Only in the old version | Its rows are removed |
 | Endpoint data files or overlays differ (a rewrite or an in-place column update) | Its old rows are removed and its new rows added |
-| Only the deletion file differs | The rows in the new deletion vector are removed |
+| Only the deletion file differs | Newly deleted rows are removed when the old deletions are a subset of the new ones; if deletions disappeared, shrank, changed membership (for example after a Lance restore), or the old deletion file is no longer readable, the fragment's old rows are removed and its live rows are added |
 | Endpoint data and deletions unchanged | Skipped, so schema changes to other columns cost nothing |
 
 Removals are row addresses, matched against the edge rows the adjacency already stores, so nothing is read from the

@@ -1131,12 +1131,16 @@ impl RemovedRows {
 
     /// Rows `offsets` of fragment `id`.
     pub fn rows(&mut self, id: u32, offsets: impl IntoIterator<Item = u32>) {
+        let mut iter = offsets.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
         if let Some(rows) = self
             .fragments
             .entry(id)
             .or_insert_with(|| Some(HashSet::new()))
         {
-            rows.extend(offsets);
+            rows.extend(iter);
         }
     }
 
@@ -1174,13 +1178,16 @@ impl EdgeChanges {
 /// Per fragment id: only in `new` -> its rows are added; only in `old` -> its rows
 /// are removed; endpoint data files or overlays differ (rewrite, in-place column
 /// update) -> its old rows are removed and its new rows added; only the deletion
-/// file differs -> the rows in `new`'s deletion vector are removed. Fragments whose
-/// endpoint data and deletions are unchanged are skipped, so non-endpoint schema
-/// changes cost nothing.
+/// file differs -> newly deleted rows are removed when `old`'s deletions are a
+/// subset of `new`'s, otherwise (e.g. a Lance restore cleared, shrank, or changed
+/// deleted rows, or `old`'s deletion file was cleaned up) the fragment's old rows
+/// are removed and its live rows in `new` are added. Fragments whose endpoint data
+/// and deletions are unchanged are skipped, so non-endpoint schema changes cost
+/// nothing.
 ///
 /// Removals are row addresses, matched against the rows an adjacency stores, so
-/// nothing is read from `old` beyond its manifest: the diff still works after
-/// `old`'s files are cleaned up.
+/// the diff still works after `old`'s files are cleaned up (falling back to
+/// replacing a fragment whose old deletion file is no longer readable).
 ///
 /// Returns `None` when a diff is not meaningful (an endpoint column was dropped,
 /// re-created or retyped); the caller should rebuild, as it should on errors.
@@ -1257,13 +1264,64 @@ pub(crate) async fn edge_changes_since(
             changes.removed.fragment(id as u32);
             added_whole.push(new_frag.clone());
         } else if old_frag.deletion_file != new_frag.deletion_file {
-            // Rows deleted before `old` are not in the adjacency, so the whole vector will do.
-            let deleted = match new.get_fragment(id as usize) {
-                Some(frag) => frag.get_deletion_vector().await.map_err(lance_error)?,
-                None => None,
-            };
-            if let Some(dv) = deleted {
-                changes.removed.rows(id as u32, dv.to_sorted_iter());
+            match (&old_frag.deletion_file, &new_frag.deletion_file) {
+                // First deletions on this fragment: no previously deleted row can reappear.
+                (None, Some(_)) => {
+                    let deleted = match new.get_fragment(id as usize) {
+                        Some(frag) => frag.get_deletion_vector().await.map_err(lance_error)?,
+                        None => None,
+                    };
+                    if let Some(dv) = deleted {
+                        changes.removed.rows(id as u32, dv.to_sorted_iter());
+                    }
+                }
+                // Deletion file disappeared (for example after a Lance restore): rows became
+                // visible again, so replace the fragment from `new`.
+                (Some(_), None) => {
+                    changes.removed.fragment(id as u32);
+                    added_whole.push(new_frag.clone());
+                }
+                // Both versions have deletion files. Ordinary incremental deletes only grow
+                // the set (`old ⊆ new`), whereas a restore can shrink or change membership.
+                (Some(old_df), Some(new_df)) => {
+                    let shrinks = matches!(
+                        (old_df.num_deleted_rows, new_df.num_deleted_rows),
+                        (Some(old_n), Some(new_n)) if old_n > new_n
+                    );
+                    if shrinks {
+                        changes.removed.fragment(id as u32);
+                        added_whole.push(new_frag.clone());
+                    } else {
+                        let new_dv = match new.get_fragment(id as usize) {
+                            Some(frag) => frag.get_deletion_vector().await.map_err(lance_error)?,
+                            None => None,
+                        };
+                        // `old`'s deletion file may have been removed by cleanup_old_versions();
+                        // only take the incremental path when we can prove `old ⊆ new`.
+                        let old_result = lance::dataset::fragment::FileFragment::new(
+                            Arc::new(new.clone()),
+                            old_frag.clone(),
+                        )
+                        .get_deletion_vector()
+                        .await;
+                        match (old_result, new_dv) {
+                            (Ok(Some(old_dv)), Some(new_dv))
+                                if old_dv.len() <= new_dv.len()
+                                    && old_dv.to_sorted_iter().all(|row| new_dv.contains(row)) =>
+                            {
+                                changes.removed.rows(
+                                    id as u32,
+                                    new_dv.to_sorted_iter().filter(|row| !old_dv.contains(*row)),
+                                );
+                            }
+                            _ => {
+                                changes.removed.fragment(id as u32);
+                                added_whole.push(new_frag.clone());
+                            }
+                        }
+                    }
+                }
+                (None, None) => {}
             }
         }
     }
