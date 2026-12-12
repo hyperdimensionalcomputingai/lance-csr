@@ -61,7 +61,7 @@ pub(crate) use adjacency::{edge_changes_since, endpoint_fields, EndpointFields, 
 use adjacency::{wants_bitmap, CsrBase, Sources, BITMAP_MIN_SOURCES};
 use expand_exec::SCAN_CLOSING_UP_TO;
 #[cfg(test)]
-use expand_exec::{materialize, BatchExpansion, ExpandedRows};
+use expand_exec::{assemble_fetched_columns, materialize, BatchExpansion, ExpandedRows};
 pub use expand_exec::{CsrExpandExec, CsrExpandNode};
 pub use node_lookup::NodeLookupNode;
 pub(crate) use path_exists::PathExistsExec;

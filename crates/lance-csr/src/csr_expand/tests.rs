@@ -1421,3 +1421,186 @@ async fn build_pair_matches_separate_builds_with_row_addresses() {
         assert_eq!(p_inc, s_inc, "reverse key={key}");
     }
 }
+
+#[tokio::test]
+async fn csr_expand_node_rejects_invalid_input_counts() {
+    use datafusion::common::{DFSchema, DataFusionError};
+    use datafusion::logical_expr::{EmptyRelation, LogicalPlan, UserDefinedLogicalNodeCore};
+
+    let input_schema = Arc::new(
+        DFSchema::try_from(Schema::new(vec![Field::new(
+            "a__id",
+            DataType::Int64,
+            false,
+        )]))
+        .unwrap(),
+    );
+    let input = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: input_schema,
+    });
+    let adj = Neighbors::directed(Arc::new(
+        Adjacency::build(edge_stream(vec![Some(1)], vec![Some(2)]), "src", "dst")
+            .await
+            .unwrap(),
+    ));
+    let node = CsrExpandNode::try_new(
+        input.clone(),
+        "a__id".to_string(),
+        Field::new("r__src", DataType::Int64, false),
+        Field::new("r__dst", DataType::Int64, false),
+        adj,
+        None,
+        None,
+    )
+    .unwrap();
+
+    for (count, inputs) in [(0, vec![]), (2, vec![input.clone(), input.clone()])] {
+        let err =
+            UserDefinedLogicalNodeCore::with_exprs_and_inputs(&node, vec![], inputs).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::Internal(_)),
+            "expected Internal error for {count} inputs, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(&format!("got {count}")),
+            "unexpected error message: {err}"
+        );
+    }
+    assert!(UserDefinedLogicalNodeCore::with_exprs_and_inputs(&node, vec![], vec![input]).is_ok());
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn csr_expand_exec_rejects_invalid_child_counts() {
+    use datafusion::common::DataFusionError;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::ExecutionPlan;
+
+    let input_schema = Arc::new(Schema::new(vec![Field::new(
+        "a__id",
+        DataType::Int64,
+        false,
+    )]));
+    let output_schema = Arc::new(Schema::new(vec![
+        Field::new("a__id", DataType::Int64, false),
+        Field::new("r__src", DataType::Int64, false),
+        Field::new("r__dst", DataType::Int64, false),
+    ]));
+    let child: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(input_schema));
+    let adj = Neighbors::directed(Arc::new(
+        Adjacency::build(edge_stream(vec![Some(1)], vec![Some(2)]), "src", "dst")
+            .await
+            .unwrap(),
+    ));
+    let exec = Arc::new(CsrExpandExec::new(
+        child.clone(),
+        "a__id".to_string(),
+        [true, true],
+        adj,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        output_schema,
+    ));
+
+    for (count, children) in [(0, vec![]), (2, vec![child.clone(), child.clone()])] {
+        let err = exec.clone().with_new_children(children).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::Internal(_)),
+            "expected Internal error for {count} children, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(&format!("got {count}")),
+            "unexpected error message: {err}"
+        );
+    }
+    assert!(exec.with_new_children(vec![child]).is_ok());
+}
+
+#[test]
+fn assemble_fetched_columns_reports_mismatches() {
+    use datafusion::common::DataFusionError;
+
+    let neighbor_values = Int64Array::from(vec![10, 20]);
+    let cast_id = |dt: &DataType| arrow::compute::cast(&neighbor_values, dt);
+    let reused_name: ArrayRef = Arc::new(arrow::array::StringArray::from(vec!["x", "y"]));
+    let fetched_score: ArrayRef = Arc::new(Int64Array::from(vec![100, 200]));
+    let fields = vec![
+        Field::new("b__id", DataType::Int64, false),
+        Field::new("b__name", DataType::Utf8, true),
+        Field::new("b__score", DataType::Int64, true),
+    ];
+
+    let ok = assemble_fetched_columns(
+        "target lookup",
+        "b",
+        &[0, 1, 2],
+        &fields,
+        Some((0, &cast_id)),
+        &[(1, reused_name.clone())],
+        vec![fetched_score.clone()],
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 3);
+    assert_eq!(
+        ok[0].as_primitive::<arrow::datatypes::Int64Type>().values(),
+        &[10, 20]
+    );
+    assert_eq!(
+        ok[2].as_primitive::<arrow::datatypes::Int64Type>().values(),
+        &[100, 200]
+    );
+
+    // Missing fetched column returns Internal with operation, variable, column name and index.
+    let err = assemble_fetched_columns(
+        "target lookup",
+        "b",
+        &[0, 1, 2],
+        &fields,
+        Some((0, &cast_id)),
+        &[(1, reused_name.clone())],
+        vec![],
+    )
+    .unwrap_err();
+    assert!(matches!(err, DataFusionError::Internal(_)));
+    let msg = err.to_string();
+    assert!(msg.contains("target lookup"), "unexpected error: {msg}");
+    assert!(msg.contains("'b'"), "unexpected error: {msg}");
+    assert!(msg.contains("'b__score'"), "unexpected error: {msg}");
+    assert!(msg.contains("index 2"), "unexpected error: {msg}");
+
+    // Extra fetched column returns Internal.
+    let err = assemble_fetched_columns(
+        "edge lookup",
+        "r",
+        &[1],
+        &fields[1..2],
+        None,
+        &[],
+        vec![reused_name.clone(), fetched_score.clone()],
+    )
+    .unwrap_err();
+    assert!(matches!(err, DataFusionError::Internal(_)));
+    let msg = err.to_string();
+    assert!(msg.contains("edge lookup"), "unexpected error: {msg}");
+    assert!(msg.contains("expected 1, got 2"), "unexpected error: {msg}");
+
+    // Column/field count mismatch returns Internal.
+    let err = assemble_fetched_columns(
+        "target filter",
+        "b",
+        &[0, 1],
+        &fields,
+        Some((0, &cast_id)),
+        &[],
+        vec![],
+    )
+    .unwrap_err();
+    assert!(matches!(err, DataFusionError::Internal(_)));
+}

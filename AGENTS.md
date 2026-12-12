@@ -25,6 +25,24 @@
 - Use 4-space indentation in Python; maintain snake_case modules, CamelCase classes, and type-annotated public APIs.
 - Apply `ruff format python/` before committing; `ruff check` and `pyright` enforce import hygiene and typing.
 
+## Rust Anti-Patterns to Avoid
+
+### Error handling and panics
+
+- Avoid `unwrap()` in production code. Prefer `?`, `ok_or_else`, `let ... else`, `if let` or `match`, as appropriate.
+- Never use `unwrap()` or `expect()` on user-controlled input, query parameters, external data, storage results or fallible I/O.
+- When handling DataFusion planner and execution interfaces, propagate malformed inputs, unexpected schemas and invalid child counts as descriptive errors rather than panicking.
+- Prefer existing `snafu` error patterns and DataFusion error types. Preserve the original error and its context where possible.
+- Use `expect()` only for internal invariants that are established locally and are straightforward to verify. The message should explain why the invariant must hold.
+- Use `unreachable!()` only for genuinely impossible states. Prefer exhaustive pattern matching when practical.
+- Do not silently discard errors using `.ok()`, `let _ = ...`, `unwrap_or_default()` or similar constructs unless the fallback is intentional and its semantics are clear.
+- Do not use `catch_unwind()` as a substitute for ordinary error propagation.
+- `unwrap()` and `expect()` are acceptable in tests, benchmarks and test fixtures where failure should terminate the test.
+
+### Before submitting a Rust change
+
+Review the added lines in the diff for `unwrap()`, `expect()`, `panic!()`, `unreachable!()` and silently discarded errors. Verify that each production occurrence is justified by the conventions above.
+
 ## Testing Guidelines
 - Add Rust unit tests alongside implementations via `#[cfg(test)]`; prefer focused scenarios over broad integration.
 - Python tests belong in `python/python/tests/`; name files `test_*.py` and use markers (`gpu`, `cuda`, `integration`, `slow`) consistently.

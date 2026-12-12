@@ -977,15 +977,15 @@ impl PendingSearch {
         let mut searches = FastMap::default();
         let mut forward = Vec::new();
         for (&source, targets) in &by_source {
-            match reverse_adjacency.filter(|_| targets.len() == 1) {
-                Some(reverse) => {
-                    let target = *targets.iter().next().unwrap();
+            let mut iter = targets.iter();
+            match (reverse_adjacency, iter.next(), iter.next()) {
+                (Some(reverse), Some(&target), None) => {
                     let result =
                         search_bidirectional(adjacency, reverse, source, target, spec.max_hops)
                             .await;
                     searches.insert(source, result);
                 }
-                None => forward.push((source, targets)),
+                _ => forward.push((source, targets)),
             }
         }
         for sources in forward.chunks(LANES) {

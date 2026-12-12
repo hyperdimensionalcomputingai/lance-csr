@@ -3,6 +3,7 @@
 
 //! Logical and physical CSR hop expansion operator (`CsrExpandNode` and `CsrExpandExec`).
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
@@ -507,7 +508,12 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
         exprs: Vec<Expr>,
         inputs: Vec<LogicalPlan>,
     ) -> datafusion::common::Result<Self> {
-        let input = inputs.into_iter().next().expect("CsrExpand has one input");
+        let [input]: [LogicalPlan; 1] = inputs.try_into().map_err(|inputs: Vec<LogicalPlan>| {
+            datafusion::common::DataFusionError::Internal(format!(
+                "CsrExpandNode expected exactly 1 input, got {}",
+                inputs.len()
+            ))
+        })?;
         let mut node = self
             .rebuilt(
                 input,
@@ -1075,19 +1081,18 @@ pub(super) async fn materialize(
             .copied()
             .filter(|&c| c != id_index && !reused.iter().any(|(column, _)| *column == c))
             .collect();
-        let mut fetched = take_target(target, scanned, &target_positions, &fetch)
-            .await?
-            .into_iter();
-        for (&c, field) in target.columns.iter().zip(&target.fields) {
-            // The target id equals the neighbour value, so it is never fetched.
-            columns.push(if c == id_index {
-                cast(&neighbor_values, field.data_type())?
-            } else if let Some((_, array)) = reused.iter().find(|(column, _)| *column == c) {
-                array.clone()
-            } else {
-                fetched.next().expect("one fetched array per non-id column")
-            });
-        }
+        let fetched = take_target(target, scanned, &target_positions, &fetch).await?;
+        // The target id equals the neighbour value, so it is never fetched.
+        let cast_id = |dt: &DataType| cast(&neighbor_values, dt);
+        columns.extend(assemble_fetched_columns(
+            "target lookup",
+            &target.variable,
+            &target.columns,
+            &target.fields,
+            Some((id_index, &cast_id)),
+            &reused,
+            fetched,
+        )?);
     }
     if let Some(edge) = edge {
         // Counted here, after the filters, so only edges that are fetched count.
@@ -1106,29 +1111,78 @@ pub(super) async fn materialize(
                     .copied()
                     .filter(|&c| !reused_edge.iter().any(|(column, _)| *column == c))
                     .collect();
-                let mut fetched = if fetch.is_empty() {
+                let fetched = if fetch.is_empty() {
                     Vec::new()
                 } else {
                     edge.rows
                         .take(&edge_rows, &fetch)
                         .await
                         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?
-                }
-                .into_iter();
-                for &c in &edge.columns {
-                    columns.push(
-                        if let Some((_, array)) = reused_edge.iter().find(|(col, _)| *col == c) {
-                            array.clone()
-                        } else {
-                            fetched.next().expect("one fetched array per edge column")
-                        },
-                    );
-                }
+                };
+                columns.extend(assemble_fetched_columns(
+                    "edge lookup",
+                    &edge.variable,
+                    &edge.columns,
+                    &edge.fields,
+                    None,
+                    &reused_edge,
+                    fetched,
+                )?);
             }
             Err(e) => return Err(datafusion::common::DataFusionError::External(Box::new(e))),
         }
     }
     Ok(RecordBatch::try_new(schema.clone(), columns)?)
+}
+
+type IdArrayBuilder<'a> = &'a dyn Fn(&DataType) -> arrow::error::Result<ArrayRef>;
+
+/// Assemble output or filter arrays from synthesized id columns, already-fetched reused
+/// columns, and freshly fetched column arrays, returning an internal error on count mismatch.
+pub(super) fn assemble_fetched_columns<F: Borrow<Field>>(
+    operation: &str,
+    variable: &str,
+    columns: &[usize],
+    fields: &[F],
+    id_column: Option<(usize, IdArrayBuilder<'_>)>,
+    reused: &[(usize, ArrayRef)],
+    fetched: Vec<ArrayRef>,
+) -> datafusion::common::Result<Vec<ArrayRef>> {
+    if columns.len() != fields.len() {
+        return Err(datafusion::common::DataFusionError::Internal(format!(
+            "CsrExpand {operation} for '{variable}' column/field count mismatch: {} columns vs {} fields",
+            columns.len(),
+            fields.len(),
+        )));
+    }
+    let fetched_count = fetched.len();
+    let mut fetched = fetched.into_iter();
+    let mut out = Vec::with_capacity(columns.len());
+    let mut consumed = 0usize;
+    for (&c, field) in columns.iter().zip(fields) {
+        let field = field.borrow();
+        out.push(
+            if let Some((_, make_id)) = id_column.filter(|(id_index, _)| *id_index == c) {
+                make_id(field.data_type())?
+            } else if let Some((_, array)) = reused.iter().find(|(col, _)| *col == c) {
+                array.clone()
+            } else {
+                consumed += 1;
+                fetched.next().ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(format!(
+                        "CsrExpand {operation} for '{variable}' missing fetched array for column '{}' (index {c}): got {fetched_count}",
+                        field.name(),
+                    ))
+                })?
+            },
+        );
+    }
+    if fetched.next().is_some() {
+        return Err(datafusion::common::DataFusionError::Internal(format!(
+            "CsrExpand {operation} for '{variable}' received unexpected extra fetched arrays: expected {consumed}, got {fetched_count}",
+        )));
+    }
+    Ok(out)
 }
 
 /// Keep the rows of `expanded` whose target passes the moved target filter. Takes only
@@ -1147,26 +1201,17 @@ async fn filter_targets(
         .copied()
         .filter(|&c| c != target.rows.id_index)
         .collect();
-    let mut taken = take_target(target, scanned, &expanded.target_positions, &fetch)
-        .await?
-        .into_iter();
-    let arrays = filter
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            if c == target.rows.id_index {
-                cast(
-                    &Int64Array::from(expanded.neighbor_values.clone()),
-                    filter.schema.field(i).data_type(),
-                )
-            } else {
-                Ok(taken
-                    .next()
-                    .expect("one fetched array per non-id filter column"))
-            }
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let taken = take_target(target, scanned, &expanded.target_positions, &fetch).await?;
+    let cast_id = |dt: &DataType| cast(&Int64Array::from(expanded.neighbor_values.clone()), dt);
+    let arrays = assemble_fetched_columns(
+        "target filter",
+        &target.variable,
+        &filter.columns,
+        filter.schema.fields(),
+        Some((target.rows.id_index, &cast_id)),
+        &[],
+        taken,
+    )?;
     let candidates = RecordBatch::try_new(filter.schema.clone(), arrays)?;
     let mask = filter
         .predicate
@@ -1306,10 +1351,13 @@ impl ExecutionPlan for CsrExpandExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let input = children
-            .into_iter()
-            .next()
-            .expect("CsrExpandExec has one child");
+        let [input]: [Arc<dyn ExecutionPlan>; 1] =
+            children.try_into().map_err(|children: Vec<_>| {
+                datafusion::common::DataFusionError::Internal(format!(
+                    "CsrExpandExec expected exactly 1 child, got {}",
+                    children.len()
+                ))
+            })?;
         Ok(Arc::new(
             Self::new(
                 input,
