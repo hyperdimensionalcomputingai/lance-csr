@@ -3062,31 +3062,31 @@ mod tests {
             .rel_table("KNOWS", "Person", "Person", "src", "dst")
             .build()
             .unwrap();
-        let open_engine = |use_csr: bool, persist_csr: PersistCsr| {
-            let config = config.clone();
-            let people_uri = people_uri.clone();
-            let knows_uri = knows_uri.clone();
-            async move {
-                let people = EngineSource::open_lance(&people_uri, None, HashMap::new())
-                    .await
-                    .unwrap();
-                let knows = EngineSource::open_lance(&knows_uri, None, HashMap::new())
-                    .await
-                    .unwrap();
-                CypherEngine::with_options(
-                    config,
-                    HashMap::from([("Person".to_string(), people), ("KNOWS".to_string(), knows)]),
-                    EngineOptions {
-                        use_csr,
-                        persist_csr,
-                        ..Default::default()
-                    },
-                )
+        async fn open_engine(
+            config: &GraphConfig,
+            people_uri: &str,
+            knows_uri: &str,
+            use_csr: bool,
+            persist_csr: PersistCsr,
+        ) -> CypherEngine {
+            let people = EngineSource::open_lance(people_uri, None, HashMap::new())
                 .await
-                .unwrap()
-            }
-        };
-
+                .unwrap();
+            let knows = EngineSource::open_lance(knows_uri, None, HashMap::new())
+                .await
+                .unwrap();
+            CypherEngine::with_options(
+                config.clone(),
+                HashMap::from([("Person".to_string(), people), ("KNOWS".to_string(), knows)]),
+                EngineOptions {
+                    use_csr,
+                    persist_csr,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
         async fn query_rows(engine: &CypherEngine, cypher: &str) -> Vec<(i64, i64, i64)> {
             let batch = engine.execute(cypher, HashMap::new()).await.unwrap();
             let a = batch
@@ -3116,26 +3116,8 @@ mod tests {
             people_uri: &str,
             knows_uri: &str,
         ) {
-            let open = |use_csr: bool| async move {
-                let people = EngineSource::open_lance(people_uri, None, HashMap::new())
-                    .await
-                    .unwrap();
-                let knows = EngineSource::open_lance(knows_uri, None, HashMap::new())
-                    .await
-                    .unwrap();
-                CypherEngine::with_options(
-                    config.clone(),
-                    HashMap::from([("Person".to_string(), people), ("KNOWS".to_string(), knows)]),
-                    EngineOptions {
-                        use_csr,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-            };
-            let join = open(false).await;
-            let fresh = open(true).await;
+            let join = open_engine(config, people_uri, knows_uri, false, PersistCsr::Off).await;
+            let fresh = open_engine(config, people_uri, knows_uri, true, PersistCsr::Off).await;
             for q in [
                 "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN a.id, b.id, r.since",
                 "MATCH (a:Person)<-[r:KNOWS]-(b:Person) RETURN a.id, b.id, r.since",
@@ -3146,7 +3128,7 @@ mod tests {
             }
         }
 
-        let live = open_engine(true, PersistCsr::Off).await;
+        let live = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Off).await;
 
         // v2: delete one of the parallel edges in fragment 0.
         let mut ds = Dataset::open(&knows_uri).await.unwrap();
@@ -3164,7 +3146,14 @@ mod tests {
         assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
 
         // Save stored CSR at v3 (two rows deleted in fragment 0).
-        let _saved_v3 = open_engine(true, PersistCsr::LoadAndStore).await;
+        let _saved_v3 = open_engine(
+            &config,
+            &people_uri,
+            &knows_uri,
+            true,
+            PersistCsr::LoadAndStore,
+        )
+        .await;
 
         // v4: restore v2 (deletion vector shrinks from {3, 5} to {3}).
         let mut v2 = Dataset::open(&knows_uri)
@@ -3176,7 +3165,7 @@ mod tests {
         v2.restore().await.unwrap();
         live.checkout_latest().await.unwrap();
         assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
-        let loaded_v4 = open_engine(true, PersistCsr::Load).await;
+        let loaded_v4 = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
         assert_matches_fresh(&loaded_v4, &config, &people_uri, &knows_uri).await;
 
         // v5: restore v1 (deletion file disappears completely).
@@ -3189,7 +3178,7 @@ mod tests {
         v1.restore().await.unwrap();
         live.checkout_latest().await.unwrap();
         assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
-        let loaded_v5 = open_engine(true, PersistCsr::Load).await;
+        let loaded_v5 = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
         assert_matches_fresh(&loaded_v5, &config, &people_uri, &knows_uri).await;
 
         // v6: delete since = 7 (1 row deleted in frag 0), then save stored CSR at v6.
@@ -3197,7 +3186,14 @@ mod tests {
         ds.delete("since = 7").await.unwrap();
         live.checkout_latest().await.unwrap();
         assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
-        let _saved_v6 = open_engine(true, PersistCsr::LoadAndStore).await;
+        let _saved_v6 = open_engine(
+            &config,
+            &people_uri,
+            &knows_uri,
+            true,
+            PersistCsr::LoadAndStore,
+        )
+        .await;
 
         // v7: restore v1, v8: delete since = 9 (same cardinality 1 as v6, different member!).
         let mut v1 = Dataset::open(&knows_uri)
@@ -3211,7 +3207,7 @@ mod tests {
         ds.delete("since = 9").await.unwrap();
         live.checkout_latest().await.unwrap();
         assert_matches_fresh(&live, &config, &people_uri, &knows_uri).await;
-        let loaded_v8 = open_engine(true, PersistCsr::Load).await;
+        let loaded_v8 = open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
         assert_matches_fresh(&loaded_v8, &config, &people_uri, &knows_uri).await;
 
         // Cleanup old versions so v6's deletion file is removed, then reload from v6 stored CSR.
@@ -3219,38 +3215,16 @@ mod tests {
         ds.cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
             .await
             .unwrap();
-        let loaded_after_cleanup = open_engine(true, PersistCsr::Load).await;
+        let loaded_after_cleanup =
+            open_engine(&config, &people_uri, &knows_uri, true, PersistCsr::Load).await;
         assert_matches_fresh(&loaded_after_cleanup, &config, &people_uri, &knows_uri).await;
 
         // Single-fragment reproducer from #297: v1 (10 edges) -> v2 delete -> v3 restore v1.
         let single_uri = dir.path().join("single_knows.lance").display().to_string();
         let single_edges: Vec<(i64, i64)> = (0..10).map(|i| (i, i + 1)).collect();
         write_knows(&single_uri, &single_edges, WriteMode::Create).await;
-        let open_single = |persist_csr: PersistCsr| {
-            let config = config.clone();
-            let people_uri = people_uri.clone();
-            let single_uri = single_uri.clone();
-            async move {
-                let people = EngineSource::open_lance(&people_uri, None, HashMap::new())
-                    .await
-                    .unwrap();
-                let knows = EngineSource::open_lance(&single_uri, None, HashMap::new())
-                    .await
-                    .unwrap();
-                CypherEngine::with_options(
-                    config,
-                    HashMap::from([("Person".to_string(), people), ("KNOWS".to_string(), knows)]),
-                    EngineOptions {
-                        use_csr: true,
-                        persist_csr,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-            }
-        };
-        let single_live = open_single(PersistCsr::Off).await;
+        let single_live =
+            open_engine(&config, &people_uri, &single_uri, true, PersistCsr::Off).await;
         Dataset::open(&single_uri)
             .await
             .unwrap()
@@ -3259,7 +3233,14 @@ mod tests {
             .unwrap();
         single_live.checkout_latest().await.unwrap();
         assert_eq!(single_live.csr_stats()["KNOWS"].edges, 9);
-        let _saved_single_v2 = open_single(PersistCsr::LoadAndStore).await;
+        let _saved_single_v2 = open_engine(
+            &config,
+            &people_uri,
+            &single_uri,
+            true,
+            PersistCsr::LoadAndStore,
+        )
+        .await;
         Dataset::open(&single_uri)
             .await
             .unwrap()
@@ -3270,7 +3251,8 @@ mod tests {
             .await
             .unwrap();
         single_live.checkout_latest().await.unwrap();
-        let single_loaded = open_single(PersistCsr::Load).await;
+        let single_loaded =
+            open_engine(&config, &people_uri, &single_uri, true, PersistCsr::Load).await;
         let count_q = "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.id, b.id";
         assert_eq!(
             single_live

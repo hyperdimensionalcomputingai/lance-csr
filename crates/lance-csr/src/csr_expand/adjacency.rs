@@ -1255,6 +1255,7 @@ pub(crate) async fn edge_changes_since(
 
     let mut changes = EdgeChanges::default();
     let mut added_whole = Vec::new();
+    let mut new_arc: Option<Arc<Dataset>> = None;
     for (&id, old_frag) in &old_frags {
         let Some(new_frag) = new_frags.get(&id) else {
             changes.removed.fragment(id as u32);
@@ -1264,7 +1265,7 @@ pub(crate) async fn edge_changes_since(
             changes.removed.fragment(id as u32);
             added_whole.push(new_frag.clone());
         } else if old_frag.deletion_file != new_frag.deletion_file {
-            match (&old_frag.deletion_file, &new_frag.deletion_file) {
+            let incremental = match (&old_frag.deletion_file, &new_frag.deletion_file) {
                 // First deletions on this fragment: no previously deleted row can reappear.
                 (None, Some(_)) => {
                     let deleted = match new.get_fragment(id as usize) {
@@ -1272,56 +1273,50 @@ pub(crate) async fn edge_changes_since(
                         None => None,
                     };
                     if let Some(dv) = deleted {
-                        changes.removed.rows(id as u32, dv.to_sorted_iter());
+                        changes.removed.rows(id as u32, dv.iter());
                     }
+                    true
                 }
-                // Deletion file disappeared (for example after a Lance restore): rows became
-                // visible again, so replace the fragment from `new`.
-                (Some(_), None) => {
-                    changes.removed.fragment(id as u32);
-                    added_whole.push(new_frag.clone());
-                }
-                // Both versions have deletion files. Ordinary incremental deletes only grow
-                // the set (`old ⊆ new`), whereas a restore can shrink or change membership.
-                (Some(old_df), Some(new_df)) => {
-                    let shrinks = matches!(
+                // Both versions have deletion files: only take the incremental path when
+                // we can prove `old ⊆ new`.
+                (Some(old_df), Some(new_df))
+                    if !matches!(
                         (old_df.num_deleted_rows, new_df.num_deleted_rows),
                         (Some(old_n), Some(new_n)) if old_n > new_n
-                    );
-                    if shrinks {
-                        changes.removed.fragment(id as u32);
-                        added_whole.push(new_frag.clone());
-                    } else {
-                        let new_dv = match new.get_fragment(id as usize) {
-                            Some(frag) => frag.get_deletion_vector().await.map_err(lance_error)?,
-                            None => None,
-                        };
-                        // `old`'s deletion file may have been removed by cleanup_old_versions();
-                        // only take the incremental path when we can prove `old ⊆ new`.
-                        let old_result = lance::dataset::fragment::FileFragment::new(
-                            Arc::new(new.clone()),
-                            old_frag.clone(),
-                        )
-                        .get_deletion_vector()
-                        .await;
-                        match (old_result, new_dv) {
-                            (Ok(Some(old_dv)), Some(new_dv))
-                                if old_dv.len() <= new_dv.len()
-                                    && old_dv.to_sorted_iter().all(|row| new_dv.contains(row)) =>
-                            {
-                                changes.removed.rows(
-                                    id as u32,
-                                    new_dv.to_sorted_iter().filter(|row| !old_dv.contains(*row)),
-                                );
-                            }
-                            _ => {
-                                changes.removed.fragment(id as u32);
-                                added_whole.push(new_frag.clone());
-                            }
+                    ) =>
+                {
+                    let new_dv = match new.get_fragment(id as usize) {
+                        Some(frag) => frag.get_deletion_vector().await.map_err(lance_error)?,
+                        None => None,
+                    };
+                    // `old`'s deletion file may have been removed by cleanup_old_versions();
+                    // fall back to replacing the fragment if it cannot be read.
+                    let ds = new_arc.get_or_insert_with(|| Arc::new(new.clone())).clone();
+                    let old_result =
+                        lance::dataset::fragment::FileFragment::new(ds, old_frag.clone())
+                            .get_deletion_vector()
+                            .await;
+                    match (old_result, new_dv) {
+                        (Ok(Some(old_dv)), Some(new_dv))
+                            if old_dv.len() <= new_dv.len()
+                                && old_dv.iter().all(|row| new_dv.contains(row)) =>
+                        {
+                            changes.removed.rows(
+                                id as u32,
+                                new_dv.iter().filter(|row| !old_dv.contains(*row)),
+                            );
+                            true
                         }
+                        _ => false,
                     }
                 }
-                (None, None) => {}
+                // Deletion file disappeared (for example after a Lance restore) or shrank.
+                (Some(_), None) | (Some(_), Some(_)) => false,
+                (None, None) => true,
+            };
+            if !incremental {
+                changes.removed.fragment(id as u32);
+                added_whole.push(new_frag.clone());
             }
         }
     }
