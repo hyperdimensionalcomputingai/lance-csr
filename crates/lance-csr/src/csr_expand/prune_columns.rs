@@ -135,10 +135,9 @@ fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
         .collect();
     needed.sort_unstable();
     needed.dedup();
-    let pruned_input = prune(input.clone(), &needed)?.data;
     let mut plan = LogicalPlan::Sort(Sort {
         expr: keys,
-        input: Arc::new(pruned_input.clone()),
+        input: Arc::new(prune(input.clone(), &needed)?.data),
         fetch: sort.fetch,
     });
     // One lookup per node; a column still present is read below the sort.
@@ -157,13 +156,7 @@ fn late_lookup(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
         }
     }
     if lookups.is_empty() {
-        // Reuse the already-pruned input instead of discarding it and re-traversing.
-        let proj = Projection::try_new(projection.expr.clone(), Arc::new(pruned_input))?;
-        return Ok(Some(LogicalPlan::Sort(Sort {
-            expr: sort.expr.clone(),
-            input: Arc::new(LogicalPlan::Projection(proj)),
-            fetch: sort.fetch,
-        })));
+        return Ok(None);
     }
     for mut columns in lookups {
         columns.sort_unstable_by_key(|c| c.column);
@@ -656,7 +649,27 @@ mod tests {
             let plan = pruned(plan);
             assert!(lookups(&plan).is_empty());
             assert!(hop_columns(&plan).contains(&"b__name".to_string()));
+            // Re-running pruning on the already-pruned plan must report no transformation.
+            assert!(!prune_plan(plan).unwrap().transformed);
         }
+
+        // When no wide column moves and b__id is not read above the sort, b__id is dropped.
+        let filtered = LogicalPlanBuilder::from(hop_to_b().await)
+            .filter(col("b__name").eq(lit("a")))
+            .unwrap()
+            .project(vec![
+                col("b__name").alias("b.name"),
+                col("a__id").alias("a.id"),
+            ])
+            .unwrap()
+            .sort_with_limit(vec![ident("a.id").sort(true, false)], Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = pruned(filtered);
+        assert!(lookups(&plan).is_empty());
+        assert_eq!(hop_columns(&plan), ["b__name"]);
+        assert!(!prune_plan(plan).unwrap().transformed);
     }
 
     #[test]

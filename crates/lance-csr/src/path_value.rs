@@ -349,7 +349,6 @@ pub(crate) fn needs_values(
                 crate::ast::ExprRef::Boolean(
                     B::IsNull(V::Variable(n)) | B::IsNotNull(V::Variable(n)),
                 ) if names.contains(&n.to_lowercase()) => false,
-                crate::ast::ExprRef::Boolean(B::PatternExists { .. }) => false,
                 _ => true,
             }
         });
@@ -416,6 +415,18 @@ mod tests {
             ("RETURN relationships(p)", true),
             ("RETURN length(head(collect(p)))", true),
             ("WITH collect(p) AS ps UNWIND ps AS p RETURN nodes(p)", true),
+            (
+                "WHERE EXISTS { MATCH (b)-[:R]->(c:Person) WHERE length(p) = 1 } RETURN length(p)",
+                false,
+            ),
+            (
+                "WHERE EXISTS { MATCH (b)-[:R]->(c:Person) WHERE size(relationships(p)) = 1 } RETURN length(p)",
+                true,
+            ),
+            (
+                "RETURN EXISTS { MATCH (b)-[:R]->(c:Person) WHERE size(relationships(p)) = 1 } AS v",
+                true,
+            ),
         ] {
             let query = crate::parser::parse_cypher_query(&format!("{prefix}{suffix}")).unwrap();
             assert_eq!(needs_values(&query, &config), rich, "{suffix}");

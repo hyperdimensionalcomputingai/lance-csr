@@ -3001,6 +3001,38 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[RelationshipPattern]) -> b
         .collect();
     let mut bound = HashSet::new();
 
+    fn record_path(path: &PathPattern, bound: &mut HashSet<String>, kinds: &mut HashSet<String>) {
+        if let Some(v) = &path.variable {
+            let lower = v.to_lowercase();
+            bound.insert(lower.clone());
+            kinds.remove(&lower);
+        }
+        if let Some(v) = path.shortest.as_ref().and_then(|s| s.variable.as_ref()) {
+            let lower = v.to_lowercase();
+            bound.insert(lower.clone());
+            kinds.remove(&lower);
+        }
+        if let Some(v) = &path.start_node.variable {
+            let lower = v.to_lowercase();
+            bound.insert(lower.clone());
+            kinds.remove(&lower);
+        }
+        for seg in &path.segments {
+            if let Some(v) = &seg.relationship.variable {
+                let lower = v.to_lowercase();
+                bound.insert(lower.clone());
+                if seg.relationship.length.is_some() {
+                    kinds.remove(&lower);
+                }
+            }
+            if let Some(v) = &seg.end_node.variable {
+                let lower = v.to_lowercase();
+                bound.insert(lower.clone());
+                kinds.remove(&lower);
+            }
+        }
+    }
+
     fn record_patterns(
         patterns: &[GraphPattern],
         bound: &mut HashSet<String>,
@@ -3015,37 +3047,7 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[RelationshipPattern]) -> b
                         kinds.remove(&lower);
                     }
                 }
-                GraphPattern::Path(path) => {
-                    if let Some(v) = &path.variable {
-                        let lower = v.to_lowercase();
-                        bound.insert(lower.clone());
-                        kinds.remove(&lower);
-                    }
-                    if let Some(v) = path.shortest.as_ref().and_then(|s| s.variable.as_ref()) {
-                        let lower = v.to_lowercase();
-                        bound.insert(lower.clone());
-                        kinds.remove(&lower);
-                    }
-                    if let Some(v) = &path.start_node.variable {
-                        let lower = v.to_lowercase();
-                        bound.insert(lower.clone());
-                        kinds.remove(&lower);
-                    }
-                    for seg in &path.segments {
-                        if let Some(v) = &seg.relationship.variable {
-                            let lower = v.to_lowercase();
-                            bound.insert(lower.clone());
-                            if seg.relationship.length.is_some() {
-                                kinds.remove(&lower);
-                            }
-                        }
-                        if let Some(v) = &seg.end_node.variable {
-                            let lower = v.to_lowercase();
-                            bound.insert(lower.clone());
-                            kinds.remove(&lower);
-                        }
-                    }
-                }
+                GraphPattern::Path(path) => record_path(path, bound, kinds),
             }
         }
     }
@@ -3055,9 +3057,9 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[RelationshipPattern]) -> b
         bound: &mut HashSet<String>,
         kinds: &mut HashSet<String>,
     ) {
-        crate::ast::visit_value(expr, &mut |v| match v {
+        match expr {
             ValueExpression::PatternComprehension { pattern, .. } => {
-                record_patterns(&[GraphPattern::Path((**pattern).clone())], bound, kinds);
+                record_path(pattern, bound, kinds);
             }
             ValueExpression::ListComprehension { variable, .. }
             | ValueExpression::ListPredicate { variable, .. } => {
@@ -3072,7 +3074,7 @@ fn reads_entity_whole(query: &CypherQuery, untyped: &[RelationshipPattern]) -> b
                 kinds.remove(&variable.to_lowercase());
             }
             _ => {}
-        });
+        }
     }
 
     query.for_each_query(&mut |scope| {
@@ -3287,7 +3289,6 @@ fn all_relationships_condition(
         // Nothing from outside the predicate: no pattern, node, row or path variables.
         let mut outer = HashSet::new();
         crate::pattern_order::boolean_variables(&predicate, &mut outer);
-        crate::pattern_order::exists_variables(&predicate, &mut outer);
         let mut has_pattern = false;
         crate::ast::visit_booleans(&predicate, &mut |b| {
             has_pattern |= matches!(b, BooleanExpression::PatternExists { .. });

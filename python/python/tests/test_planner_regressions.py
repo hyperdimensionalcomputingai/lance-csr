@@ -147,3 +147,19 @@ def test_closing_variable_length_csr_hop_matches_join() -> None:
         "MATCH (a:P {id: 0})-[:R]->(b:P) MATCH (a)-[:R*1..3]->(b) RETURN count(*) AS n",
     ):
         assert csr.execute(query).to_pylist() == join.execute(query).to_pylist(), query
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_shortest_path_relationships_inside_exists(use_csr: bool) -> None:
+    engine = CypherEngine(CONFIG, DATA, use_csr=use_csr)
+    where_q = (
+        "MATCH p = shortestPath((a:P {id: 0})-[:R*1..3]->(b:P {id: 3})) "
+        "WHERE EXISTS { MATCH (b)-[:R]->(c:P) WHERE size(relationships(p)) = 2 } "
+        "RETURN length(p) AS n"
+    )
+    projected_q = (
+        "MATCH p = shortestPath((a:P {id: 0})-[:R*1..3]->(b:P {id: 3})) "
+        "RETURN EXISTS { MATCH (b)-[:R]->(c:P) WHERE size(relationships(p)) = 2 } AS v"
+    )
+    assert engine.execute(where_q).to_pylist() == [{"n": 2}]
+    assert engine.execute(projected_q).to_pylist() == [{"v": True}]
