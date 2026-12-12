@@ -12,6 +12,10 @@ from lance_csr import CypherEngine, GraphConfig
 
 @pytest.fixture(params=[False, True])
 def engine(request):
+    return make_engine(request.param)
+
+
+def make_engine(use_csr):
     config = (
         GraphConfig.builder()
         .node_table("Person", "id")
@@ -24,7 +28,7 @@ def engine(request):
             "Person": pa.table({"id": [1, 2, 3], "age": [20, 30, 40]}),
             "KNOWS": pa.table({"src": [1, 1, 2], "dst": [2, 3, 3]}),
         },
-        use_csr=request.param,
+        use_csr=use_csr,
     )
 
 
