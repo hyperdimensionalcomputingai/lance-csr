@@ -262,3 +262,56 @@ def test_all_relationships_predicate_filters_every_hop(use_csr, predicate, expec
         "RETURN b.id AS b ORDER BY b"
     )
     assert engine.execute(query, {"day": 5}).to_pydict() == {"b": expected}
+
+
+def test_shortest_path_distance_only_matches_materialized_and_preserves_multiplicity():
+    # Covers Cypher planner length-only pruning, parallel-edge multiplicity,
+    # zero-hop, unreachable / max_hops cutoff, and single- vs. multi-target parity.
+    config = (
+        GraphConfig.builder()
+        .node_table("N", "id")
+        .rel_table("R", "N", "N", "src", "dst")
+        .build()
+    )
+    nodes = pa.table({"id": [1, 2, 3, 4, 5, 9, 99]})
+    rels = pa.table(
+        {
+            "src": [1, 1, 1, 1, 2, 2, 3, 3, 4, 5],
+            "dst": [2, 2, 3, 9, 4, 4, 4, 4, 5, 5],
+        }
+    )
+    engine = CypherEngine(config, {"N": nodes, "R": rels}, use_csr=True)
+
+    # Parallel edge 1->2 twice: shortestPath returns 1 row; allShortestPaths returns 2.
+    q_one = (
+        "MATCH (a:N {id: 1}), (b:N {id: 2}) "
+        "MATCH p = shortestPath((a)-[:R*1..3]->(b)) RETURN length(p) AS l"
+    )
+    q_all = (
+        "MATCH (a:N {id: 1}), (b:N {id: 2}) "
+        "MATCH p = allShortestPaths((a)-[:R*1..3]->(b)) RETURN length(p) AS l"
+    )
+    assert "length only" in engine.explain(q_one)
+    assert engine.execute(q_one).to_pydict() == {"l": [1]}
+    assert engine.execute(q_all).to_pydict() == {"l": [1, 1]}
+
+    for query_base in [
+        "MATCH (a:N {id: 1}), (b:N) MATCH p = shortestPath((a)-[:R*0..3]->(b))",
+        "MATCH (a:N {id: 1}), (b:N {id: 5}) MATCH p = shortestPath((a)-[:R*1..3]->(b))",
+        "MATCH (a:N {id: 1}), (b:N {id: 5}) MATCH p = shortestPath((a)-[:R*1..2]->(b))",
+        "MATCH (a:N {id: 1}), (b:N {id: 1}) MATCH p = shortestPath((a)-[:R*0..2]->(b))",
+        (
+            "MATCH (a:N {id: 1}), (b:N) "
+            "OPTIONAL MATCH p = shortestPath((a)-[:R*1..3]->(b))"
+        ),
+    ]:
+        len_only = engine.execute(
+            f"{query_base} RETURN a.id AS a, b.id AS b, length(p) AS l ORDER BY a, b"
+        ).to_pylist()
+        materialized = engine.execute(
+            f"{query_base} "
+            "RETURN a.id AS a, b.id AS b, length(p) AS l, nodes(p) AS ns ORDER BY a, b"
+        ).to_pylist()
+        assert len_only == [
+            {"a": r["a"], "b": r["b"], "l": r["l"]} for r in materialized
+        ]
