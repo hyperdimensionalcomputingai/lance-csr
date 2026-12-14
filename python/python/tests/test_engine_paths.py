@@ -265,15 +265,14 @@ def test_all_relationships_predicate_filters_every_hop(use_csr, predicate, expec
 
 
 def test_shortest_path_distance_only_matches_materialized_and_preserves_multiplicity():
-    # Covers distance-only single-target (bidirectional), multi-target (>64 lanes),
-    # zero-hop, unreachable / max_hops cutoff, equal-length ties, and parallel edges.
+    # Covers Cypher planner length-only pruning, parallel-edge multiplicity,
+    # zero-hop, unreachable / max_hops cutoff, and single- vs. multi-target parity.
     config = (
         GraphConfig.builder()
         .node_table("N", "id")
         .rel_table("R", "N", "N", "src", "dst")
         .build()
     )
-    # 1. Parallel edges, multi-meeting-node ties, zero-hop, unreachable node 99.
     nodes = pa.table({"id": [1, 2, 3, 4, 5, 9, 99]})
     rels = pa.table(
         {
@@ -296,17 +295,11 @@ def test_shortest_path_distance_only_matches_materialized_and_preserves_multipli
     assert engine.execute(q_one).to_pydict() == {"l": [1]}
     assert engine.execute(q_all).to_pydict() == {"l": [1, 1]}
 
-    # Single-target (bidirectional) & multi-target: length-only matches materialized.
     for query_base in [
-        # Zero-hop allowed, ties, exact max_hops=3, unreachable node 99.
         "MATCH (a:N {id: 1}), (b:N) MATCH p = shortestPath((a)-[:R*0..3]->(b))",
-        # Single-target bidirectional with multiple meeting nodes at hop 3.
         "MATCH (a:N {id: 1}), (b:N {id: 5}) MATCH p = shortestPath((a)-[:R*1..3]->(b))",
-        # Single-target max_hops=2 cutoff (5 is at hop 3 -> empty).
         "MATCH (a:N {id: 1}), (b:N {id: 5}) MATCH p = shortestPath((a)-[:R*1..2]->(b))",
-        # Single-target zero-hop.
         "MATCH (a:N {id: 1}), (b:N {id: 1}) MATCH p = shortestPath((a)-[:R*0..2]->(b))",
-        # OPTIONAL MATCH keeps unreachable 99 with null length.
         (
             "MATCH (a:N {id: 1}), (b:N) "
             "OPTIONAL MATCH p = shortestPath((a)-[:R*1..3]->(b))"
@@ -322,25 +315,3 @@ def test_shortest_path_distance_only_matches_materialized_and_preserves_multipli
         assert len_only == [
             {"a": r["a"], "b": r["b"], "l": r["l"]} for r in materialized
         ]
-
-    # 2. > 64 distinct sources (130 across 3 LANES chunks) in search_sources_distance.
-    n = 130
-    ring_nodes = pa.table({"id": list(range(n))})
-    ring_src = [i for i in range(n) for _ in range(2)]
-    ring_dst = [t for i in range(n) for t in ((i + 1) % n, (i + 2) % n)]
-    ring_rels = pa.table({"src": ring_src, "dst": ring_dst})
-    ring_engine = CypherEngine(config, {"N": ring_nodes, "R": ring_rels}, use_csr=True)
-    ring_base = (
-        "MATCH (a:N), (b:N) "
-        "WHERE b.id = a.id OR b.id = (a.id + 3) % 130 OR b.id = (a.id + 5) % 130 "
-        "MATCH p = shortestPath((a)-[:R*0..3]->(b))"
-    )
-    ring_len = ring_engine.execute(
-        f"{ring_base} RETURN a.id AS a, b.id AS b, length(p) AS l ORDER BY a, b"
-    ).to_pylist()
-    ring_mat = ring_engine.execute(
-        f"{ring_base} "
-        "RETURN a.id AS a, b.id AS b, length(p) AS l, nodes(p) AS ns ORDER BY a, b"
-    ).to_pylist()
-    assert len(ring_len) == n * 3
-    assert ring_len == [{"a": r["a"], "b": r["b"], "l": r["l"]} for r in ring_mat]
