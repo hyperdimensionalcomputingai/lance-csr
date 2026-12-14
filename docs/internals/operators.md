@@ -251,7 +251,10 @@ not the product of the degrees along every path. A last hop to a bound node read
 gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from one pass of that
 scan once per query (building both directions from the same pass for undirected searches), shared by all partitions.
 When the query reads only the length, the operator skips constructing the
-list of node ids. With `allShortestPaths`, it still emits a row for each shortest path.
+list of node ids. For single-path `shortestPath` queries that do not materialize nodes, it takes a distance-only
+path: bidirectional searches track only visited sets and stop on the first meeting edge, and forward searches skip
+predecessor lists, backtracking, and final-level (`level == max_hops`) visited insertions. With `allShortestPaths`,
+predecessors are still recorded so it emits a row for each shortest path (including parallel edges).
 
 - A source with one target searches from both ends using the outgoing and incoming adjacency. It expands the smaller
   frontier and finishes each layer before joining paths, so it keeps every shortest alternative.

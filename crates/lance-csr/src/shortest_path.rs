@@ -44,6 +44,7 @@ use crate::csr_expand::{Adjacency, Neighbors};
 use crate::error::{GraphError, Result};
 
 type FastMap<K, V> = HashMap<K, V, ahash::RandomState>;
+type FastSet<K> = HashSet<K, ahash::RandomState>;
 
 /// One source's search: the depth of the nodes it reached, and their predecessors.
 type Search = (FastMap<i64, u32>, FastMap<i64, Vec<i64>>);
@@ -464,6 +465,8 @@ impl ExecutionPlan for ShortestPathExec {
                                     cached.insert(built)
                                 }
                             };
+                            let distance_only =
+                                !spec.all && schema.index_of(&spec.nodes_column).is_err();
                             pending = Some(
                                 PendingSearch::new(
                                     batch?,
@@ -475,6 +478,7 @@ impl ExecutionPlan for ShortestPathExec {
                                             .then_some(adjacency)
                                     }),
                                     &spec,
+                                    distance_only,
                                 )
                                 .await?,
                             );
@@ -709,6 +713,192 @@ async fn search_sources(
     results
 }
 
+/// Single-source distance-only BFS for `!all` queries without node output.
+/// Uses an 8-byte `FastSet<i64>` for visited nodes, skips `visited` insertions on
+/// `level == max_hops`, and returns immediately once every target is found.
+async fn search_single_source_distance(
+    adjacency: &Neighbors,
+    source: i64,
+    targets: &HashSet<i64>,
+    max_hops: u32,
+) -> FastMap<i64, u32> {
+    let mut depth: FastMap<i64, u32> = FastMap::default();
+    depth.insert(source, 0);
+    let mut remaining: FastSet<i64> = targets.iter().copied().filter(|&t| t != source).collect();
+    if remaining.is_empty() || max_hops == 0 {
+        return depth;
+    }
+    let mut visited: FastSet<i64> = FastSet::default();
+    visited.insert(source);
+    let mut frontier = vec![source];
+    let mut next = Vec::new();
+    let mut work = 0_usize;
+    for level in 1..=max_hops {
+        if frontier.is_empty() || remaining.is_empty() {
+            break;
+        }
+        let final_level = level == max_hops;
+        next.clear();
+        for &node in &frontier {
+            let previous_work = work;
+            let mut position = crate::csr_expand::NeighborPosition::default();
+            for candidate in adjacency.candidates_from::<false>(node, &mut position) {
+                work += 1;
+                if work.is_multiple_of(1024) {
+                    crate::csr_expand::cooperative_yield().await;
+                }
+                let Some((n, _)) = candidate else {
+                    continue;
+                };
+                let n = n as i64;
+                if !final_level && !visited.insert(n) {
+                    continue;
+                }
+                if remaining.remove(&n) {
+                    depth.insert(n, level);
+                    if remaining.is_empty() {
+                        return depth;
+                    }
+                }
+                if !final_level {
+                    next.push(n);
+                }
+            }
+            if work == previous_work {
+                work += 1;
+                if work.is_multiple_of(1024) {
+                    crate::csr_expand::cooperative_yield().await;
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next);
+    }
+    depth
+}
+
+/// Distance-only variant of [`search_sources`] for single-path (`!all`) queries that do not
+/// materialize path nodes. Skips predecessor lists and backtracking, and avoids inserting
+/// final-level (`level == max_hops`) nodes into `reached`.
+async fn search_sources_distance(
+    adjacency: &Neighbors,
+    requests: &[(i64, &HashSet<i64>)],
+    max_hops: u32,
+) -> Vec<Search> {
+    assert!(requests.len() <= LANES);
+    if let [(source, targets)] = requests {
+        let depth = search_single_source_distance(adjacency, *source, targets, max_hops).await;
+        return vec![(depth, FastMap::default())];
+    }
+    let mut results: Vec<Search> = requests.iter().map(|_| Default::default()).collect();
+    let mut remaining_count = [0_usize; LANES];
+    let mut target_lanes: FastMap<i64, u64> = FastMap::default();
+    let mut reached: FastMap<i64, (u64, u64)> = FastMap::default();
+    let mut frontier: Vec<(i64, u64)> = Vec::new();
+    let mut active = 0_u64;
+    for (i, (source, targets)) in requests.iter().enumerate() {
+        let bit = 1_u64 << i;
+        results[i].0.insert(*source, 0);
+        let seen = &mut reached.entry(*source).or_default().0;
+        debug_assert_eq!(*seen, 0, "sources are distinct");
+        *seen = bit;
+        let mut count = 0_usize;
+        for &target in *targets {
+            if target != *source {
+                *target_lanes.entry(target).or_default() |= bit;
+                count += 1;
+            }
+        }
+        remaining_count[i] = count;
+        if count > 0 {
+            active |= bit;
+            frontier.push((*source, bit));
+        }
+    }
+    let mut work = 0_usize;
+    let mut touched = Vec::new();
+    for level in 1..=max_hops {
+        if frontier.is_empty() || active == 0 {
+            break;
+        }
+        let final_level = level == max_hops;
+        touched.clear();
+        for &(node, raw_mask) in &frontier {
+            let mut mask = raw_mask & active;
+            if mask == 0 {
+                continue;
+            }
+            let previous_work = work;
+            let mut position = crate::csr_expand::NeighborPosition::default();
+            for candidate in adjacency.candidates_from::<false>(node, &mut position) {
+                work += 1;
+                if work.is_multiple_of(1024) {
+                    crate::csr_expand::cooperative_yield().await;
+                }
+                let Some((n, _)) = candidate else {
+                    continue;
+                };
+                let n = n as i64;
+                let lanes = if final_level {
+                    mask
+                } else {
+                    let state = reached.entry(n).or_default();
+                    let new_lanes = mask & !(state.0 | state.1);
+                    if new_lanes == 0 {
+                        continue;
+                    }
+                    if state.1 == 0 {
+                        touched.push(n);
+                    }
+                    state.1 |= new_lanes;
+                    new_lanes
+                };
+                if let Some(wanted) = target_lanes.get_mut(&n) {
+                    let mut hit = lanes & *wanted;
+                    if hit != 0 {
+                        *wanted &= !hit;
+                        while hit != 0 {
+                            let lane = hit.trailing_zeros() as usize;
+                            hit &= hit - 1;
+                            results[lane].0.insert(n, level);
+                            remaining_count[lane] -= 1;
+                            if remaining_count[lane] == 0 {
+                                active &= !(1_u64 << lane);
+                            }
+                        }
+                        mask &= active;
+                        if mask == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if active == 0 {
+                break;
+            }
+            if work == previous_work {
+                work += 1;
+                if work.is_multiple_of(1024) {
+                    crate::csr_expand::cooperative_yield().await;
+                }
+            }
+        }
+        if final_level || active == 0 {
+            break;
+        }
+        frontier.clear();
+        for &node in &touched {
+            let state = reached.get_mut(&node).expect("touched");
+            let next_mask = std::mem::take(&mut state.1);
+            state.0 |= next_mask;
+            let live = next_mask & active;
+            if live != 0 {
+                frontier.push((node, live));
+            }
+        }
+    }
+    results
+}
+
 /// Finish the whole level so parallel edges and alternative shortest paths survive.
 async fn expand_level(
     adjacency: &Neighbors,
@@ -816,6 +1006,73 @@ pub(crate) async fn search_bidirectional(
         break;
     }
     (depth, parents)
+}
+
+/// Distance-only bidirectional BFS for single-path (`!all`) queries that do not materialize
+/// path nodes. Stops immediately on the first edge intersecting the opposite visited set,
+/// skipping predecessor lists and reverse DAG stitching.
+async fn search_bidirectional_distance(
+    forward: &Neighbors,
+    reverse: &Neighbors,
+    source: i64,
+    target: i64,
+    max_hops: u32,
+) -> Option<u32> {
+    if source == target {
+        return Some(0);
+    }
+    let mut visited_fwd: FastSet<i64> = FastSet::default();
+    let mut visited_rev: FastSet<i64> = FastSet::default();
+    visited_fwd.insert(source);
+    visited_rev.insert(target);
+    let (mut frontier, mut reverse_frontier) = (vec![source], vec![target]);
+    let (mut level, mut reverse_level) = (0_u32, 0_u32);
+    let mut work = 0_usize;
+    while !frontier.is_empty() && !reverse_frontier.is_empty() && level + reverse_level < max_hops {
+        let (adj, cur_frontier, cur_visited, other_visited) =
+            if frontier.len() <= reverse_frontier.len() {
+                level += 1;
+                (forward, &mut frontier, &mut visited_fwd, &visited_rev)
+            } else {
+                reverse_level += 1;
+                (
+                    reverse,
+                    &mut reverse_frontier,
+                    &mut visited_rev,
+                    &visited_fwd,
+                )
+            };
+        let final_step = level + reverse_level == max_hops;
+        let mut next = Vec::new();
+        for &node in cur_frontier.iter() {
+            let previous_work = work;
+            let mut position = crate::csr_expand::NeighborPosition::default();
+            for candidate in adj.candidates_from::<false>(node, &mut position) {
+                work += 1;
+                if work.is_multiple_of(1024) {
+                    crate::csr_expand::cooperative_yield().await;
+                }
+                let Some((n, _)) = candidate else {
+                    continue;
+                };
+                let n = n as i64;
+                if other_visited.contains(&n) {
+                    return Some(level + reverse_level);
+                }
+                if !final_step && cur_visited.insert(n) {
+                    next.push(n);
+                }
+            }
+            if work == previous_work {
+                work += 1;
+                if work.is_multiple_of(1024) {
+                    crate::csr_expand::cooperative_yield().await;
+                }
+            }
+        }
+        *cur_frontier = next;
+    }
+    None
 }
 
 /// Lazy depth-first cursor over a BFS predecessor DAG. Keeps only the active path on
@@ -957,6 +1214,7 @@ impl PendingSearch {
         adjacency: &Neighbors,
         reverse_adjacency: Option<&Neighbors>,
         spec: &ShortestPathSpec,
+        distance_only: bool,
     ) -> datafusion::common::Result<Self> {
         let sources = cast(batch.column(source_index), &DataType::Int64)?
             .as_primitive::<Int64Type>()
@@ -980,16 +1238,35 @@ impl PendingSearch {
             let mut iter = targets.iter();
             match (reverse_adjacency, iter.next(), iter.next()) {
                 (Some(reverse), Some(&target), None) => {
-                    let result =
+                    let result = if distance_only {
+                        let mut depth = FastMap::default();
+                        if let Some(d) = search_bidirectional_distance(
+                            adjacency,
+                            reverse,
+                            source,
+                            target,
+                            spec.max_hops,
+                        )
+                        .await
+                        {
+                            depth.insert(target, d);
+                        }
+                        (depth, FastMap::default())
+                    } else {
                         search_bidirectional(adjacency, reverse, source, target, spec.max_hops)
-                            .await;
+                            .await
+                    };
                     searches.insert(source, result);
                 }
                 _ => forward.push((source, targets)),
             }
         }
         for sources in forward.chunks(LANES) {
-            let results = search_sources(adjacency, sources, spec.max_hops).await;
+            let results = if distance_only {
+                search_sources_distance(adjacency, sources, spec.max_hops).await
+            } else {
+                search_sources(adjacency, sources, spec.max_hops).await
+            };
             searches.extend(sources.iter().map(|(source, _)| *source).zip(results));
         }
         Ok(Self {
@@ -1131,6 +1408,7 @@ async fn search_batch(
     spec: &ShortestPathSpec,
     schema: &SchemaRef,
 ) -> datafusion::common::Result<RecordBatch> {
+    let distance_only = !spec.all && schema.index_of(&spec.nodes_column).is_err();
     let mut pending = PendingSearch::new(
         batch.clone(),
         source_index,
@@ -1138,6 +1416,7 @@ async fn search_batch(
         adjacency,
         reverse_adjacency,
         spec,
+        distance_only,
     )
     .await?;
     let mut out = Vec::new();
@@ -1751,5 +2030,262 @@ mod tests {
             search_bidirectional(&adjacency, &adjacency, 1, 2, spec.max_hops).await;
         assert_eq!(depth.get(&2).copied(), Some(1));
         assert_eq!(parents.get(&2).map(Vec::as_slice), Some(&[1, 1][..]));
+    }
+
+    #[tokio::test]
+    async fn distance_only_bidirectional_matches_full_search_on_all_small_graphs() {
+        let edges = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
+        for mask in 0..(1 << edges.len()) {
+            let mut selected: Vec<_> = edges
+                .iter()
+                .enumerate()
+                .filter_map(|(bit, &edge)| (mask & (1 << bit) != 0).then_some(edge))
+                .collect();
+            if mask % 2 == 1 {
+                selected.extend([(0, 1), (1, 1)]);
+            }
+            let (out, inc) = adjacencies(&selected).await;
+            let directed = Neighbors::directed(out.clone());
+            let reverse = Neighbors::directed(inc.clone());
+            let undirected = Neighbors::undirected(out, inc);
+            for (forward, rev) in [(&directed, &reverse), (&undirected, &undirected)] {
+                for source in 0..3 {
+                    for target in [0, 1, 2, 99] {
+                        for max_hops in 0..=3 {
+                            let (expected_depth, _) =
+                                search_bidirectional(forward, rev, source, target, max_hops).await;
+                            let got = search_bidirectional_distance(
+                                forward, rev, source, target, max_hops,
+                            )
+                            .await;
+                            assert_eq!(
+                                got,
+                                expected_depth.get(&target).copied(),
+                                "graph {mask}, {source}->{target}, max {max_hops}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multiple meeting nodes and parallel edges across bidirectional frontiers.
+        let (out, inc) = adjacencies(&[
+            (1, 2),
+            (1, 2),
+            (1, 3),
+            (1, 9),
+            (2, 4),
+            (2, 4),
+            (3, 4),
+            (3, 4),
+            (4, 5),
+            (5, 5),
+            (5, 1),
+        ])
+        .await;
+        let (forward, reverse) = (Neighbors::directed(out), Neighbors::directed(inc));
+        assert_eq!(
+            search_bidirectional_distance(&forward, &reverse, 1, 5, 3).await,
+            Some(3)
+        );
+        assert_eq!(
+            search_bidirectional_distance(&forward, &reverse, 1, 5, 2).await,
+            None
+        );
+        assert_eq!(
+            search_bidirectional_distance(&forward, &reverse, 1, 1, 0).await,
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn distance_only_sources_matches_full_search_single_and_multi_lane() {
+        let edges = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
+        let targets = HashSet::from([0, 1, 2, 99]);
+        for mask in 0..(1 << edges.len()) {
+            let mut selected: Vec<_> = edges
+                .iter()
+                .enumerate()
+                .filter_map(|(bit, &edge)| (mask & (1 << bit) != 0).then_some(edge))
+                .collect();
+            if mask % 2 == 1 {
+                selected.extend([(0, 1), (1, 1)]);
+            }
+            let (out, inc) = adjacencies(&selected).await;
+            let directed = Neighbors::directed(out.clone());
+            let undirected = Neighbors::undirected(out, inc);
+            for adjacency in [&directed, &undirected] {
+                for max_hops in 0..=3 {
+                    let requests: Vec<_> = (0..3).map(|source| (source, &targets)).collect();
+                    let full = search_sources(adjacency, &requests, max_hops).await;
+                    let multi = search_sources_distance(adjacency, &requests, max_hops).await;
+                    for (idx, (source, _)) in requests.iter().enumerate() {
+                        assert!(
+                            multi[idx].1.is_empty(),
+                            "distance-only must not build parents"
+                        );
+                        let single =
+                            search_sources_distance(adjacency, &[(*source, &targets)], max_hops)
+                                .await;
+                        assert!(single[0].1.is_empty());
+                        for target in &targets {
+                            let ctx = format!("graph {mask}, {source}->{target}, max {max_hops}");
+                            let expected = full[idx].0.get(target).copied();
+                            assert_eq!(multi[idx].0.get(target).copied(), expected, "multi: {ctx}");
+                            assert_eq!(single[0].0.get(target).copied(), expected, "single: {ctx}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn distance_only_batch_matches_materialized_over_64_lanes_and_parallel_edges() {
+        // 150 sources (> 2 * LANES) with ties, parallel edges, zero-hop, and unreachable targets.
+        let n = 150_i64;
+        let mut edges: Vec<_> = (0..n)
+            .flat_map(|i| [(i, (i + 1) % n), (i, (i + 2) % n)])
+            .collect();
+        // Parallel edge 0->1 (twice) and disconnected node 999.
+        edges.push((0, 1));
+        let (out, inc) = adjacencies(&edges).await;
+        let forward = Neighbors::directed(out);
+        let reverse = Neighbors::directed(inc);
+
+        let mut rows = Vec::new();
+        for s in 0..n {
+            rows.push((s, s)); // zero-hop
+            rows.push((s, (s + 1) % n)); // 1-hop (parallel for s=0)
+            rows.push((s, (s + 3) % n)); // 2-hop ties
+            rows.push((s, (s + 5) % n)); // 3-hop ties (exact max_hops=3)
+            rows.push((s, (s + 7) % n)); // 4-hop (beyond max_hops=3)
+            rows.push((s, 999)); // unreachable
+        }
+        let ids = |f: fn(&(i64, i64)) -> i64| {
+            Arc::new(Int64Array::from(rows.iter().map(f).collect::<Vec<_>>())) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([("s", ids(|r| r.0)), ("t", ids(|r| r.1))]).unwrap();
+
+        let make_schema = |with_nodes: bool| {
+            let mut fields: Vec<_> = batch.schema().fields().iter().cloned().collect();
+            fields.push(Arc::new(Field::new("length", DataType::Int64, true)));
+            if with_nodes {
+                let item = Arc::new(Field::new("item", DataType::Int64, true));
+                fields.push(Arc::new(Field::new("nodes", DataType::List(item), true)));
+            }
+            Arc::new(Schema::new(fields))
+        };
+        let collect_triples = |rb: &RecordBatch| -> Vec<(i64, i64, i64)> {
+            let s = rb.column(0).as_primitive::<Int64Type>();
+            let t = rb.column(1).as_primitive::<Int64Type>();
+            let l = rb.column(2).as_primitive::<Int64Type>();
+            (0..rb.num_rows())
+                .map(|i| (s.value(i), t.value(i), l.value(i)))
+                .collect()
+        };
+
+        for min_hops in [0, 1] {
+            let spec_one = ShortestPathSpec {
+                source_column: "s".into(),
+                target_column: "t".into(),
+                direction: SearchDirection::Outgoing,
+                min_hops,
+                max_hops: 3,
+                all: false,
+                length_column: "length".into(),
+                nodes_column: "nodes".into(),
+                edge_source: "src".into(),
+                edge_target: "dst".into(),
+            };
+            let len_only = search_batch(
+                &batch,
+                0,
+                1,
+                &forward,
+                Some(&reverse),
+                &spec_one,
+                &make_schema(false),
+            )
+            .await
+            .unwrap();
+            let with_nodes = search_batch(
+                &batch,
+                0,
+                1,
+                &forward,
+                Some(&reverse),
+                &spec_one,
+                &make_schema(true),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                collect_triples(&len_only),
+                collect_triples(&with_nodes),
+                "min_hops={min_hops}: shortestPath length-only must match materialized"
+            );
+        }
+
+        // Parallel edge 0->1: shortestPath length returns 1 row (1),
+        // allShortestPaths length returns 2 rows (1, 1).
+        let pair_batch = RecordBatch::try_from_iter([
+            ("s", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
+            ("t", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+        ])
+        .unwrap();
+        let len_schema = make_schema(false);
+        for (all, expected_rows) in [(false, vec![(0, 1, 1)]), (true, vec![(0, 1, 1), (0, 1, 1)])] {
+            let spec = ShortestPathSpec {
+                source_column: "s".into(),
+                target_column: "t".into(),
+                direction: SearchDirection::Outgoing,
+                min_hops: 1,
+                max_hops: 3,
+                all,
+                length_column: "length".into(),
+                nodes_column: "nodes".into(),
+                edge_source: "src".into(),
+                edge_target: "dst".into(),
+            };
+            let got = search_batch(
+                &pair_batch,
+                0,
+                1,
+                &forward,
+                Some(&reverse),
+                &spec,
+                &len_schema,
+            )
+            .await
+            .unwrap();
+            assert_eq!(collect_triples(&got), expected_rows, "all={all}");
+        }
+    }
+
+    #[tokio::test]
+    async fn distance_only_searches_yield_cooperatively_on_wide_levels() {
+        let edges: Vec<_> = (1..=3000).map(|i| (0, i)).collect();
+        let (out, inc) = adjacencies(&edges).await;
+        let forward = Neighbors::directed(out);
+        let reverse = Neighbors::directed(inc);
+
+        let mut bidir = Box::pin(search_bidirectional_distance(
+            &forward, &reverse, 0, 9999, 2,
+        ));
+        assert!(futures::poll!(bidir.as_mut()).is_pending());
+        assert_eq!(bidir.await, None);
+
+        let targets = HashSet::from([3000]);
+        let single_req = [(0, &targets)];
+        let mut single = Box::pin(search_sources_distance(&forward, &single_req, 4));
+        assert!(futures::poll!(single.as_mut()).is_pending());
+        assert_eq!(single.await[0].0[&3000], 1);
+
+        let multi_req = [(0, &targets), (1, &targets)];
+        let mut multi = Box::pin(search_sources_distance(&forward, &multi_req, 4));
+        assert!(futures::poll!(multi.as_mut()).is_pending());
+        assert_eq!(multi.await[0].0[&3000], 1);
     }
 }
