@@ -1438,73 +1438,427 @@ async fn edge_filter_keeps_the_same_rows_per_edge_and_by_mask() {
 
 #[tokio::test]
 async fn build_pair_matches_separate_builds_with_row_addresses() {
-    let schema = Arc::new(Schema::new(vec![
+    use arrow::array::{RecordBatchIterator, UInt64Array};
+    use arrow::buffer::Buffer;
+
+    fn collect_candidates<const ROWS: bool>(adj: &Adjacency, key: i64) -> Vec<(u64, u64)> {
+        adj.candidates_from::<ROWS>(key, &mut 0).flatten().collect()
+    }
+
+    fn assert_direction_eq(actual: &Adjacency, expected: &Adjacency, keys: &[i64], label: &str) {
+        assert_eq!(
+            actual.num_sources(),
+            expected.num_sources(),
+            "{label}: num_sources"
+        );
+        assert_eq!(
+            actual.num_edges(),
+            expected.num_edges(),
+            "{label}: num_edges"
+        );
+        assert_eq!(
+            actual.persist_layout(),
+            expected.persist_layout(),
+            "{label}: persist_layout"
+        );
+        for &key in keys {
+            assert_eq!(
+                collect_candidates::<true>(actual, key),
+                collect_candidates::<true>(expected, key),
+                "{label}: candidates with rows for key={key}"
+            );
+            assert_eq!(
+                collect_candidates::<false>(actual, key),
+                collect_candidates::<false>(expected, key),
+                "{label}: candidates without rows for key={key}"
+            );
+        }
+    }
+
+    fn assert_pair_and_format4_eq(
+        pair_out: &Adjacency,
+        pair_inc: &Adjacency,
+        sep_out: &Adjacency,
+        sep_inc: &Adjacency,
+        keys: &[i64],
+        label: &str,
+    ) {
+        assert_direction_eq(pair_out, sep_out, keys, &format!("{label} forward"));
+        assert_direction_eq(pair_inc, sep_inc, keys, &format!("{label} reverse"));
+
+        let fields: EndpointFields = [(0, "src".to_string()), (1, "dst".to_string())];
+        let encoded =
+            crate::csr_store::encode(1, "src", "dst", &fields, &[], pair_out, pair_inc).unwrap();
+        let reloaded = crate::csr_store::decode(Buffer::from(encoded), "src", "dst").unwrap();
+        assert_direction_eq(
+            &reloaded.outgoing,
+            sep_out,
+            keys,
+            &format!("{label} format4 forward"),
+        );
+        assert_direction_eq(
+            &reloaded.incoming,
+            sep_inc,
+            keys,
+            &format!("{label} format4 reverse"),
+        );
+    }
+
+    let schema_with_addr = Arc::new(Schema::new(vec![
         Field::new("src", DataType::Int64, true),
         Field::new("dst", DataType::Int64, true),
         Field::new(ROW_ADDR, DataType::UInt64, false),
     ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from(vec![
-                Some(2),
-                Some(2),
-                Some(1),
-                None,
-                Some(3),
-            ])),
-            Arc::new(Int64Array::from(vec![
-                Some(1),
-                Some(1),
-                Some(1),
-                Some(4),
-                None,
-            ])),
-            Arc::new(arrow::array::UInt64Array::from(vec![10, 11, 12, 13, 14])),
-        ],
-    )
-    .unwrap();
-    let stream = || {
+    let batch_with_addr = |rows: &[(Option<i64>, Option<i64>, u64)]| {
+        RecordBatch::try_new(
+            schema_with_addr.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter(rows.iter().map(|&(s, _, _)| s))),
+                Arc::new(Int64Array::from_iter(rows.iter().map(|&(_, d, _)| d))),
+                Arc::new(UInt64Array::from_iter_values(
+                    rows.iter().map(|&(_, _, r)| r),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let make_stream = |batches: Vec<RecordBatch>| {
+        let schema = batches
+            .first()
+            .map_or_else(|| schema_with_addr.clone(), RecordBatch::schema);
         Box::pin(RecordBatchStreamAdapter::new(
-            schema.clone(),
-            futures::stream::iter(vec![Ok(batch.clone())]),
+            schema,
+            futures::stream::iter(batches.into_iter().map(Ok)),
         )) as SendableRecordBatchStream
     };
-    let (pair_out, pair_inc) =
-        Adjacency::build_pair_with_address_column(stream(), "src", "dst", Some(ROW_ADDR))
+
+    // 1. Multi-batch Arrow input with signed extremes, parallel self-loops, nulls,
+    //    empty intermediate batch, and nonzero fragment-style row addresses.
+    let frag0 = 0_u64;
+    let frag2 = 2_u64 << 32;
+    let frag7 = 7_u64 << 32;
+    let multi_batches = vec![
+        batch_with_addr(&[
+            (Some(2), Some(1), frag2 | 10),
+            (Some(2), Some(1), frag2 | 11),
+            (Some(1), Some(1), frag2 | 12),
+            (Some(1), Some(1), frag0 | 4),
+            (None, Some(4), frag2 | 13),
+            (Some(3), None, frag2 | 14),
+        ]),
+        batch_with_addr(&[]),
+        batch_with_addr(&[
+            (Some(i64::MIN), Some(i64::MIN), frag7 | 30),
+            (Some(i64::MIN), Some(i64::MIN), frag7 | 10),
+            (Some(i64::MIN), Some(i64::MAX), frag7 | 20),
+            (Some(i64::MAX), Some(i64::MAX), frag7 | 40),
+            (Some(i64::MAX), Some(i64::MIN), frag0 | 5),
+            (None, None, frag7 | 99),
+            (Some(0), Some(0), frag7 | 50),
+            (Some(0), Some(0), frag7 | 25),
+        ]),
+    ];
+    let probe_keys = [i64::MIN, -1, 0, 1, 2, 3, 4, i64::MAX];
+
+    let mut scratch = AdjacencyScratch::default();
+    for (addr_col, label) in [
+        (Some(ROW_ADDR), "multi-batch rowaddr"),
+        (None, "multi-batch positional"),
+    ] {
+        let (pair_out, pair_inc) = Adjacency::build_pair_with_scratch(
+            make_stream(multi_batches.clone()),
+            "src",
+            "dst",
+            addr_col,
+            Some(14),
+            &mut scratch,
+        )
+        .await
+        .unwrap();
+        let (helper_out, helper_inc) = Adjacency::build_pair_with_address_column(
+            make_stream(multi_batches.clone()),
+            "src",
+            "dst",
+            addr_col,
+        )
+        .await
+        .unwrap();
+        let sep_out = Adjacency::build_with_address_column(
+            make_stream(multi_batches.clone()),
+            "src",
+            "dst",
+            addr_col,
+        )
+        .await
+        .unwrap();
+        let sep_inc = Adjacency::build_with_address_column(
+            make_stream(multi_batches.clone()),
+            "dst",
+            "src",
+            addr_col,
+        )
+        .await
+        .unwrap();
+        assert_pair_and_format4_eq(&pair_out, &pair_inc, &sep_out, &sep_inc, &probe_keys, label);
+        assert_pair_and_format4_eq(
+            &helper_out,
+            &helper_inc,
+            &sep_out,
+            &sep_inc,
+            &probe_keys,
+            &format!("{label} helper"),
+        );
+    }
+
+    // 2. Zero-edge tables (empty stream, empty batch, and all-null batch), reusing the
+    //    populated scratch workspace to confirm no stale edges leak across builds.
+    let zero_cases: [(&str, Vec<RecordBatch>); 3] = [
+        ("empty stream", vec![]),
+        ("zero-row batch", vec![batch_with_addr(&[])]),
+        (
+            "all-null batch",
+            vec![batch_with_addr(&[
+                (None, Some(1), 1),
+                (Some(2), None, 2),
+                (None, None, 3),
+            ])],
+        ),
+    ];
+    for (label, batches) in zero_cases {
+        let (pair_out, pair_inc) = Adjacency::build_pair_with_scratch(
+            make_stream(batches.clone()),
+            "src",
+            "dst",
+            Some(ROW_ADDR),
+            Some(0),
+            &mut scratch,
+        )
+        .await
+        .unwrap();
+        let sep_out = Adjacency::build_with_address_column(
+            make_stream(batches.clone()),
+            "src",
+            "dst",
+            Some(ROW_ADDR),
+        )
+        .await
+        .unwrap();
+        let sep_inc = Adjacency::build_with_address_column(
+            make_stream(batches),
+            "dst",
+            "src",
+            Some(ROW_ADDR),
+        )
+        .await
+        .unwrap();
+        assert_pair_and_format4_eq(&pair_out, &pair_inc, &sep_out, &sep_inc, &probe_keys, label);
+    }
+
+    // 3. Real Lance dataset with nonzero fragment IDs, tombstones, delta rebuilds,
+    //    Lance restore, and on-disk Format 4 csr_store save/load equivalence.
+    let lance_schema = Arc::new(Schema::new(vec![
+        Field::new("src", DataType::Int64, true),
+        Field::new("dst", DataType::Int64, true),
+        Field::new("tag", DataType::Int64, false),
+    ]));
+    let lance_batch = |rows: &[(Option<i64>, Option<i64>, i64)]| {
+        RecordBatch::try_new(
+            lance_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter(rows.iter().map(|&(s, _, _)| s))),
+                Arc::new(Int64Array::from_iter(rows.iter().map(|&(_, d, _)| d))),
+                Arc::new(Int64Array::from_iter_values(
+                    rows.iter().map(|&(_, _, t)| t),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    async fn lance_scan(
+        ds: &Dataset,
+    ) -> futures::stream::BoxStream<'static, crate::error::Result<RecordBatch>> {
+        use futures::StreamExt;
+        let mut scanner = ds.scan();
+        scanner.project(&["src", "dst"]).unwrap();
+        scanner.with_row_address();
+        scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .map(|b| b.map_err(|e| exec_error(e.to_string())))
+            .boxed()
+    }
+    async fn verify_lance_version(
+        ds: &Dataset,
+        scratch: &mut AdjacencyScratch,
+        label: &str,
+    ) -> (Adjacency, Adjacency, Adjacency, Adjacency) {
+        let expected_edges = ds.count_rows(None).await.ok();
+        let (pair_out, pair_inc) = Adjacency::build_pair_with_scratch(
+            lance_scan(ds).await,
+            "src",
+            "dst",
+            Some(ROW_ADDR),
+            expected_edges,
+            scratch,
+        )
+        .await
+        .unwrap();
+        let sep_out = Adjacency::build_with_address_column(
+            lance_scan(ds).await,
+            "src",
+            "dst",
+            Some(ROW_ADDR),
+        )
+        .await
+        .unwrap();
+        let sep_inc = Adjacency::build_with_address_column(
+            lance_scan(ds).await,
+            "dst",
+            "src",
+            Some(ROW_ADDR),
+        )
+        .await
+        .unwrap();
+        let keys = [i64::MIN, -5, 0, 1, 2, 3, 10, i64::MAX];
+        assert_direction_eq(&pair_out, &sep_out, &keys, &format!("{label} forward"));
+        assert_direction_eq(&pair_inc, &sep_inc, &keys, &format!("{label} reverse"));
+
+        crate::csr_store::save(ds, "src", "dst", &pair_out, &pair_inc)
             .await
             .unwrap();
-    let sep_out = Adjacency::build_with_address_column(stream(), "src", "dst", Some(ROW_ADDR))
-        .await
-        .unwrap();
-    let sep_inc = Adjacency::build_with_address_column(stream(), "dst", "src", Some(ROW_ADDR))
-        .await
-        .unwrap();
+        let stored = crate::csr_store::load(ds, "src", "dst").await.unwrap();
+        assert_eq!(stored.version, ds.manifest().version);
+        assert_direction_eq(
+            &stored.outgoing,
+            &sep_out,
+            &keys,
+            &format!("{label} stored format4 forward"),
+        );
+        assert_direction_eq(
+            &stored.incoming,
+            &sep_inc,
+            &keys,
+            &format!("{label} stored format4 reverse"),
+        );
+        (pair_out, pair_inc, sep_out, sep_inc)
+    }
 
-    for key in [1, 2, 3, 4] {
-        let mut p_out = Vec::new();
-        let mut s_out = Vec::new();
-        pair_out
-            .candidates_from::<true>(key, &mut 0)
-            .flatten()
-            .for_each(|x| p_out.push(x));
-        sep_out
-            .candidates_from::<true>(key, &mut 0)
-            .flatten()
-            .for_each(|x| s_out.push(x));
-        assert_eq!(p_out, s_out, "forward key={key}");
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("edges.lance").display().to_string();
+    let v1_batch = lance_batch(&[
+        (Some(1), Some(1), 1),
+        (Some(1), Some(1), 2),
+        (Some(1), Some(2), 3),
+        (Some(2), Some(3), 4),
+        (Some(i64::MIN), Some(i64::MAX), 5),
+        (Some(i64::MAX), Some(i64::MIN), 6),
+        (Some(-5), Some(-5), 7),
+        (None, Some(3), 8),
+        (Some(3), None, 9),
+    ]);
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(v1_batch)], lance_schema.clone()),
+        &uri,
+        Some(lance::dataset::WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        ds.get_fragments().len() >= 3,
+        "expected nonzero fragment IDs"
+    );
+    let v1_version = ds.manifest().version;
+    let v1_fragments: Vec<_> = ds
+        .get_fragments()
+        .into_iter()
+        .map(|f| f.metadata().clone())
+        .collect();
+    let v1_fields = endpoint_fields(&ds, "src", "dst").unwrap();
+    let (v1_pair_out, v1_pair_inc, _, _) =
+        verify_lance_version(&ds, &mut scratch, "lance v1").await;
 
-        let mut p_inc = Vec::new();
-        let mut s_inc = Vec::new();
-        pair_inc
-            .candidates_from::<true>(key, &mut 0)
-            .flatten()
-            .for_each(|x| p_inc.push(x));
-        sep_inc
-            .candidates_from::<true>(key, &mut 0)
-            .flatten()
-            .for_each(|x| s_inc.push(x));
-        assert_eq!(p_inc, s_inc, "reverse key={key}");
+    // v2: delete rows across fragments (tombstones) and check delta vs fresh rebuild.
+    ds.delete("tag IN (2, 5, 7)").await.unwrap();
+    let delta_v2 = edge_changes_since(&v1_fragments, &v1_fields, &ds, "src", "dst")
+        .await
+        .unwrap()
+        .unwrap();
+    let delta_out = v1_pair_out.with_changes(&delta_v2.added, &delta_v2.removed);
+    let rev_added: Vec<_> = delta_v2.added.iter().map(|&(s, d, r)| (d, s, r)).collect();
+    let delta_inc = v1_pair_inc.with_changes(&rev_added, &delta_v2.removed);
+    let (_, _, v2_sep_out, v2_sep_inc) =
+        verify_lance_version(&ds, &mut scratch, "lance v2 tombstones").await;
+    let lance_keys = [i64::MIN, -5, 0, 1, 2, 3, 10, i64::MAX];
+    for &key in &lance_keys {
+        assert_eq!(
+            collect_candidates::<true>(&delta_out, key),
+            collect_candidates::<true>(&v2_sep_out, key),
+            "lance v2 delta forward key={key}"
+        );
+        assert_eq!(
+            collect_candidates::<true>(&delta_inc, key),
+            collect_candidates::<true>(&v2_sep_inc, key),
+            "lance v2 delta reverse key={key}"
+        );
+    }
+
+    // v3: append new fragment + trigger full rebuild via build_pair_with_scratch.
+    let v3_append = lance_batch(&[
+        (Some(10), Some(1), 10),
+        (Some(10), Some(10), 11),
+        (Some(10), Some(10), 12),
+    ]);
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(v3_append)], lance_schema.clone()),
+        &uri,
+        Some(lance::dataset::WriteParams {
+            mode: lance::dataset::WriteMode::Append,
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let v3_fragments: Vec<_> = ds
+        .get_fragments()
+        .into_iter()
+        .map(|f| f.metadata().clone())
+        .collect();
+    let (v3_pair_out, v3_pair_inc, _, _) =
+        verify_lance_version(&ds, &mut scratch, "lance v3 delta rebuild").await;
+
+    // v4: restore v1 (deleted rows return and appended fragment disappears).
+    let mut restored_ds = ds.checkout_version(v1_version).await.unwrap();
+    restored_ds.restore().await.unwrap();
+    let restored_ds = Dataset::open(&uri).await.unwrap();
+    let delta_restore = edge_changes_since(&v3_fragments, &v1_fields, &restored_ds, "src", "dst")
+        .await
+        .unwrap()
+        .unwrap();
+    let restored_delta_out = v3_pair_out.with_changes(&delta_restore.added, &delta_restore.removed);
+    let rev_restore_added: Vec<_> = delta_restore
+        .added
+        .iter()
+        .map(|&(s, d, r)| (d, s, r))
+        .collect();
+    let restored_delta_inc = v3_pair_inc.with_changes(&rev_restore_added, &delta_restore.removed);
+    let (_, _, v4_sep_out, v4_sep_inc) =
+        verify_lance_version(&restored_ds, &mut scratch, "lance v4 restore").await;
+    for &key in &lance_keys {
+        assert_eq!(
+            collect_candidates::<true>(&restored_delta_out, key),
+            collect_candidates::<true>(&v4_sep_out, key),
+            "lance v4 restore delta forward key={key}"
+        );
+        assert_eq!(
+            collect_candidates::<true>(&restored_delta_inc, key),
+            collect_candidates::<true>(&v4_sep_inc, key),
+            "lance v4 restore delta reverse key={key}"
+        );
     }
 }
 

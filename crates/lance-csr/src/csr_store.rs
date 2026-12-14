@@ -212,7 +212,7 @@ pub(crate) async fn delete_all(ds: &Dataset) -> Result<usize> {
     Ok(deleted)
 }
 
-fn encode(
+pub(crate) fn encode(
     version: u64,
     src: &str,
     dst: &str,
@@ -317,7 +317,7 @@ fn u32_to_u64_buffer(buf: ScalarBuffer<u32>) -> Option<ScalarBuffer<u64>> {
     Some(out.into())
 }
 
-fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
+pub(crate) fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
     let bad = |what: &str| store_error(format!("malformed CSR file: {what}"));
     let ipc = |e: arrow::error::ArrowError| store_error(format!("malformed CSR file: {e}"));
     if bytes.len() < 10 {

@@ -69,9 +69,10 @@ nodes in table order, and an edge table is often written in that same order, so 
 in sequence. Numbering every direction by key instead made such a scan 28% slower on a synthetic graph with 4M
 random ids, whose tables don't follow key order.
 
-Deltas still hold appended edges and tombstones separately; rebuilding chooses the layout again. Full builds across
-multiple relationship types reuse one temporary scratch workspace so large build buffers are not reallocated per
-table. The public Rust `CsrIndex` continues to expose ordinary offsets.
+Deltas still hold appended edges and tombstones separately; rebuilding chooses the layout again. Full builds scan each
+relationship table once, build the outgoing direction, swap endpoints in place inside the same temporary scratch
+workspace to build the incoming direction, and reuse that workspace across relationship types so large build buffers are
+not reallocated per direction or table. The public Rust `CsrIndex` continues to expose ordinary offsets.
 
 ### Neighbours and packed edge rows { #packed-edge-rows }
 

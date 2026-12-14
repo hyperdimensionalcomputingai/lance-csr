@@ -272,7 +272,8 @@ pub(crate) struct PersistedDirection {
     pub edge_rows: [ScalarBuffer<u64>; 3],
 }
 
-/// Reusable build workspace shared across [`Adjacency::build_with_scratch`] calls.
+/// Reusable build workspace shared across [`Adjacency::build_with_scratch`] and
+/// [`Adjacency::build_pair_with_scratch`] calls.
 ///
 /// Reusing these buffers across relationship tables avoids repeated geometric `Vec`
 /// doubling and large-allocation allocator churn during engine startup.
@@ -489,15 +490,14 @@ impl Adjacency {
         Self::build_with_scratch(stream, from, to, address_column, None, &mut scratch).await
     }
 
-    /// Build using reusable temporary buffers and an optional row-count hint.
-    pub(crate) async fn build_with_scratch<E: fmt::Display>(
+    async fn read_edges_into_scratch<E: fmt::Display>(
         mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
         from: &str,
         to: &str,
         address_column: Option<&str>,
         expected_edges: Option<usize>,
         scratch: &mut AdjacencyScratch,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         scratch.clear();
         if let Some(expected) = expected_edges {
             if scratch.edges.capacity() < expected {
@@ -525,45 +525,55 @@ impl Adjacency {
             }
             position += batch.num_rows() as u64;
         }
+        Ok(())
+    }
+
+    /// Build using reusable temporary buffers and an optional row-count hint.
+    pub(crate) async fn build_with_scratch<E: fmt::Display>(
+        stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+        address_column: Option<&str>,
+        expected_edges: Option<usize>,
+        scratch: &mut AdjacencyScratch,
+    ) -> Result<Self> {
+        Self::read_edges_into_scratch(stream, from, to, address_column, expected_edges, scratch)
+            .await?;
         Ok(Self::from_scratch(scratch))
+    }
+
+    /// Consume a relationship stream once and build both `(from -> to, to -> from)`
+    /// adjacencies using a single reusable workspace and an optional row-count hint.
+    pub(crate) async fn build_pair_with_scratch<E: fmt::Display>(
+        stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        from: &str,
+        to: &str,
+        address_column: Option<&str>,
+        expected_edges: Option<usize>,
+        scratch: &mut AdjacencyScratch,
+    ) -> Result<(Self, Self)> {
+        Self::read_edges_into_scratch(stream, from, to, address_column, expected_edges, scratch)
+            .await?;
+        let outgoing = Self::from_scratch(scratch);
+        for edge in &mut scratch.edges {
+            let src = edge.0;
+            edge.0 = edge.1 as i64;
+            edge.1 = src as u64;
+        }
+        let incoming = Self::from_scratch(scratch);
+        Ok((outgoing, incoming))
     }
 
     /// Consume a relationship stream once and build both `(from -> to, to -> from)`
     /// adjacencies from the same endpoint pairs.
     pub(crate) async fn build_pair_with_address_column<E: fmt::Display>(
-        mut stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
+        stream: impl futures::Stream<Item = std::result::Result<RecordBatch, E>> + Unpin,
         from: &str,
         to: &str,
         address_column: Option<&str>,
     ) -> Result<(Self, Self)> {
-        let mut forward = AdjacencyScratch::default();
-        let mut reverse = AdjacencyScratch::default();
-        let mut position = 0u64;
-        while let Some(batch) = stream.next().await {
-            let batch = batch.map_err(|e| exec_error(format!("Failed to read edges: {}", e)))?;
-            let from_col = int64_column(&batch, from)?;
-            let to_col = int64_column(&batch, to)?;
-            let addresses = address_column
-                .and_then(|name| batch.column_by_name(name))
-                .map(|c| c.as_primitive::<arrow::datatypes::UInt64Type>().clone());
-            for i in 0..batch.num_rows() {
-                if from_col.is_null(i) || to_col.is_null(i) {
-                    continue;
-                }
-                let row = addresses
-                    .as_ref()
-                    .map_or(position + i as u64, |a| a.value(i));
-                let src = from_col.value(i);
-                let dst = to_col.value(i);
-                forward.edges.push((src, dst as u64, row));
-                reverse.edges.push((dst, src as u64, row));
-            }
-            position += batch.num_rows() as u64;
-        }
-        let out = Self::from_scratch(&mut forward);
-        drop(forward);
-        let inc = Self::from_scratch(&mut reverse);
-        Ok((out, inc))
+        let mut scratch = AdjacencyScratch::default();
+        Self::build_pair_with_scratch(stream, from, to, address_column, None, &mut scratch).await
     }
 
     fn from_scratch(scratch: &mut AdjacencyScratch) -> Self {

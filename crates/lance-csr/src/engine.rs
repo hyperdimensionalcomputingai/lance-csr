@@ -1377,26 +1377,17 @@ async fn build_csr_entries(
             // The one full build: the first, a `checkout_latest()` whose delta would pass the threshold,
             // and optimize_csr() (`rebuild_deltas`) all end here.
             let started = std::time::Instant::now();
-            // Two projected scans of the endpoint columns, one per direction.
-            let scan = || source.edge_stream(src.name(), dst.name());
+            // Single projected scan of the endpoint columns for both directions.
+            let stream = source.edge_stream(src.name(), dst.name()).await?;
             let address_column = match source {
                 EngineSource::Lance { .. } => Some("_rowaddr"),
                 EngineSource::Arrow(_) | EngineSource::ArrowBatches { .. } => None,
             };
             let expected_edges = source.num_rows(name).await.ok();
-            let outgoing = Adjacency::build_with_scratch(
-                scan().await?,
+            let (outgoing, incoming) = Adjacency::build_pair_with_scratch(
+                stream,
                 src.name(),
                 dst.name(),
-                address_column,
-                expected_edges,
-                &mut scratch,
-            )
-            .await?;
-            let incoming = Adjacency::build_with_scratch(
-                scan().await?,
-                dst.name(),
-                src.name(),
                 address_column,
                 expected_edges,
                 &mut scratch,
