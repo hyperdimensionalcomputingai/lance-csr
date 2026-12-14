@@ -12,12 +12,31 @@ use arrow::buffer::ScalarBuffer;
 use futures::StreamExt;
 use lance::dataset::Dataset;
 use lance_table::format::Fragment;
+use rayon::prelude::ParallelSliceMut;
 
 use super::{exec_error, int64_column, lance_error, EdgeRows, FastMap, NodeRows, ROW_ADDR};
 #[cfg(test)]
 use crate::csr_index::CsrIndex;
 use crate::csr_index::PackedU64;
 use crate::error::Result;
+
+/// Minimum slice length for parallel in-place CSR build sorting.
+///
+/// Below this, serial sorting avoids Rayon task-dispatch overhead.
+const PARALLEL_SORT_MIN_LEN: usize = 65_536;
+
+fn sort_unstable_by_key_auto<T, K, F>(slice: &mut [T], key: F)
+where
+    T: Send,
+    K: Ord,
+    F: Fn(&T) -> K + Sync,
+{
+    if slice.len() >= PARALLEL_SORT_MIN_LEN {
+        slice.par_sort_unstable_by_key(key);
+    } else {
+        slice.sort_unstable_by_key(key);
+    }
+}
 
 /// Neighbour lookup for one relationship type in one direction.
 ///
@@ -550,7 +569,7 @@ impl Adjacency {
     fn from_scratch(scratch: &mut AdjacencyScratch) -> Self {
         let edges = &mut scratch.edges;
         // Grouped by source, each source's edges in table order.
-        edges.sort_unstable_by_key(|&(key, _, row)| (key, row));
+        sort_unstable_by_key_auto(edges, |&(key, _, row)| (key, row));
         // Each source's first row and where its edges start, in key order.
         scratch.keys.clear();
         scratch.sources.clear();
@@ -568,9 +587,7 @@ impl Adjacency {
         let bitmap = scratch.keys.len() == edges.len() && compact && wants_bitmap(&scratch.keys);
         let direct = !bitmap && compact && direct_span(&scratch.keys).is_some();
         if !bitmap && !direct {
-            scratch
-                .sources
-                .sort_unstable_by_key(|&(first_row, _)| first_row);
+            sort_unstable_by_key_auto(&mut scratch.sources, |&(first_row, _)| first_row);
         }
         let needed_offsets = scratch.sources.len() + 1;
         scratch.offsets.clear();
@@ -1558,5 +1575,247 @@ impl Neighbors {
                 (None, None) => true,
                 _ => false,
             }
+    }
+}
+
+#[cfg(test)]
+mod parallel_sort_tests {
+    use super::*;
+
+    fn build_serial_reference(edges: &[(i64, u64, u64)]) -> Adjacency {
+        let mut sorted = edges.to_vec();
+        sorted.sort_unstable_by_key(|&(key, _, row)| (key, row));
+        let mut keys = Vec::new();
+        let mut sources = Vec::new();
+        for (i, &(key, _, row)) in sorted.iter().enumerate() {
+            if keys.last() != Some(&key) {
+                keys.push(key);
+                sources.push((row, i));
+            }
+        }
+        let compact = u32::try_from(sorted.len()).is_ok();
+        let bitmap = keys.len() == sorted.len() && compact && wants_bitmap(&keys);
+        let direct = !bitmap && compact && direct_span(&keys).is_some();
+        if !bitmap && !direct {
+            sources.sort_unstable_by_key(|&(first_row, _)| first_row);
+        }
+        let mut offsets = Vec::with_capacity(sources.len() + 1);
+        let mut rows = Vec::with_capacity(sorted.len());
+        let narrow_min = target_bounds(sorted.iter().map(|&(_, to, _)| to))
+            .filter(|&(lo, hi)| hi.abs_diff(lo) <= u64::from(u32::MAX))
+            .map(|(lo, _)| lo);
+        let neighbors = if let Some(min) = narrow_min {
+            let base = min as u64;
+            let mut deltas = Vec::with_capacity(sorted.len());
+            for (slot, &(_, start)) in sources.iter().enumerate() {
+                let key = sorted[start].0;
+                keys[slot] = key;
+                offsets.push(deltas.len() as u64);
+                for &(_, to, row) in sorted[start..].iter().take_while(|e| e.0 == key) {
+                    deltas.push(to.wrapping_sub(base) as u32);
+                    rows.push(row);
+                }
+            }
+            offsets.push(deltas.len() as u64);
+            Targets::Narrow {
+                min,
+                deltas: deltas.into(),
+            }
+        } else {
+            let mut wide = Vec::with_capacity(sorted.len());
+            for (slot, &(_, start)) in sources.iter().enumerate() {
+                let key = sorted[start].0;
+                keys[slot] = key;
+                offsets.push(wide.len() as u64);
+                for &(_, to, row) in sorted[start..].iter().take_while(|e| e.0 == key) {
+                    wide.push(to);
+                    rows.push(row);
+                }
+            }
+            offsets.push(wide.len() as u64);
+            Targets::Wide(wide.into())
+        };
+        let edge_rows = PackedU64::pack(&rows);
+        let base = CsrBase::from_slices(&keys, &offsets, neighbors, edge_rows, bitmap, None)
+            .expect("keys are distinct");
+        Adjacency::over(base)
+    }
+
+    fn assert_persisted_array_eq(a: &PersistedArray, b: &PersistedArray) {
+        match (a, b) {
+            (PersistedArray::U32(x), PersistedArray::U32(y)) => assert_eq!(x.as_ref(), y.as_ref()),
+            (PersistedArray::U64(x), PersistedArray::U64(y)) => assert_eq!(x.as_ref(), y.as_ref()),
+            _ => panic!("mismatched PersistedArray width"),
+        }
+    }
+
+    fn assert_adjacency_identical(actual: &Adjacency, expected: &Adjacency, probe_keys: &[i64]) {
+        assert_eq!(actual.persist_layout(), expected.persist_layout());
+        assert_eq!(actual.num_sources(), expected.num_sources());
+        assert_eq!(actual.base_edges(), expected.base_edges());
+        assert_eq!(actual.max_degree_bound(), expected.max_degree_bound());
+
+        let actual_parts = actual.persist_parts();
+        let expected_parts = expected.persist_parts();
+        assert_persisted_array_eq(&actual_parts.source_a, &expected_parts.source_a);
+        assert_persisted_array_eq(&actual_parts.source_b, &expected_parts.source_b);
+        assert_persisted_array_eq(&actual_parts.targets, &expected_parts.targets);
+        for (a, e) in actual_parts
+            .edge_rows
+            .iter()
+            .zip(expected_parts.edge_rows.iter())
+        {
+            assert_eq!(a.as_ref(), e.as_ref());
+        }
+
+        for &key in probe_keys {
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            actual
+                .candidates_from::<true>(key, &mut 0)
+                .flatten()
+                .for_each(|x| got.push(x));
+            expected
+                .candidates_from::<true>(key, &mut 0)
+                .flatten()
+                .for_each(|x| want.push(x));
+            assert_eq!(got, want, "mismatch for key={key}");
+        }
+
+        // Format 4 persistence round-trip preserves identical neighbors and edge rows.
+        let reloaded = Adjacency::from_persisted_parts(
+            actual.persist_layout(),
+            actual_parts.source_a,
+            actual_parts.source_b,
+            actual_parts.targets,
+            actual_parts.edge_rows,
+        )
+        .expect("Format 4 parts must reload cleanly");
+        for &key in probe_keys {
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            reloaded
+                .candidates_from::<true>(key, &mut 0)
+                .flatten()
+                .for_each(|x| got.push(x));
+            expected
+                .candidates_from::<true>(key, &mut 0)
+                .flatten()
+                .for_each(|x| want.push(x));
+            assert_eq!(got, want, "Format 4 reload mismatch for key={key}");
+        }
+    }
+
+    #[test]
+    fn sort_helper_matches_serial_below_and_above_threshold() {
+        for len in [
+            0,
+            1,
+            17,
+            PARALLEL_SORT_MIN_LEN - 1,
+            PARALLEL_SORT_MIN_LEN + 137,
+        ] {
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut input: Vec<(i64, u64)> = (0..len)
+                .map(|i| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let key = (state as i64) % 4096;
+                    (key, i as u64)
+                })
+                .collect();
+            let mut expected = input.clone();
+            sort_unstable_by_key_auto(&mut input, |&(k, r)| (k, r));
+            expected.sort_unstable_by_key(|&(k, r)| (k, r));
+            assert_eq!(input, expected, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn parallel_csr_build_matches_serial_for_sparse_sources_and_edge_cases() {
+        // Exceed PARALLEL_SORT_MIN_LEN for both `edges` and sparse `scratch.sources`
+        // (wide signed stride forces `Sources::Ranges`, exercising the auxiliary source sort).
+        let n_sources = PARALLEL_SORT_MIN_LEN + 64;
+        let mut edges = Vec::with_capacity(n_sources + 20);
+        let mut state = 0xd1b5_4a32_d192_ed03_u64;
+        for i in 0..n_sources {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // Sparse signed keys across fragments so neither Bitmap nor Direct triggers.
+            let src = ((i as i64) * 1_000_003).wrapping_sub(50_000_000_000);
+            let dst = (state as i64) % 100_000;
+            let frag = ((i % 4) as u64) << 32;
+            let row = frag | ((n_sources - i) as u64);
+            edges.push((src, dst as u64, row));
+        }
+        // Add signed extremes, parallel self-loops, and ties on source key with distinct rows.
+        let base_row = 5_u64 << 32;
+        edges.extend_from_slice(&[
+            (i64::MIN, i64::MIN as u64, base_row | 30),
+            (i64::MIN, i64::MIN as u64, base_row | 10),
+            (i64::MIN, i64::MAX as u64, base_row | 20),
+            (i64::MAX, i64::MAX as u64, base_row | 40),
+            (i64::MAX, i64::MIN as u64, base_row | 5),
+            (0, 0, base_row | 100),
+            (0, 0, base_row | 50),
+            (0, 42, base_row | 75),
+        ]);
+        // Deterministic shuffle so input is out of order.
+        for i in (1..edges.len()).rev() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = (state as usize) % (i + 1);
+            edges.swap(i, j);
+        }
+
+        let mut scratch = AdjacencyScratch::default();
+        scratch.edges.extend_from_slice(&edges);
+        let actual = Adjacency::from_scratch(&mut scratch);
+        let expected = build_serial_reference(&edges);
+
+        assert_eq!(actual.persist_layout().sources, PersistedSources::Compact);
+        let probes = [
+            i64::MIN,
+            i64::MAX,
+            0,
+            -50_000_000_000,
+            ((n_sources as i64 - 1) * 1_000_003).wrapping_sub(50_000_000_000),
+            123_456_789,
+        ];
+        assert_adjacency_identical(&actual, &expected, &probes);
+    }
+
+    #[test]
+    fn parallel_csr_build_matches_serial_for_already_sorted_and_below_threshold() {
+        // Already-sorted dense graph above threshold (Direct + Narrow layout).
+        let n = PARALLEL_SORT_MIN_LEN + 128;
+        let sorted_edges: Vec<(i64, u64, u64)> = (0..n)
+            .map(|i| {
+                let src = (i / 2) as i64;
+                let dst = ((i * 7) % 10_000) as u64;
+                (src, dst, i as u64)
+            })
+            .collect();
+        let mut scratch = AdjacencyScratch::default();
+        scratch.edges.extend_from_slice(&sorted_edges);
+        let actual = Adjacency::from_scratch(&mut scratch);
+        let expected = build_serial_reference(&sorted_edges);
+        assert!(matches!(
+            actual.persist_layout().sources,
+            PersistedSources::Direct { .. }
+        ));
+        assert_adjacency_identical(&actual, &expected, &[0, 1, 1024, (n / 2 - 1) as i64, -1]);
+
+        // Below threshold (serial branch) with parallel self-loops and ties.
+        let small_edges = vec![
+            (10, 10, 4),
+            (10, 10, 1),
+            (10, 20, 2),
+            (-5, i64::MAX as u64, 3),
+        ];
+        scratch.clear();
+        scratch.edges.extend_from_slice(&small_edges);
+        let small_actual = Adjacency::from_scratch(&mut scratch);
+        let small_expected = build_serial_reference(&small_edges);
+        assert_adjacency_identical(&small_actual, &small_expected, &[-5, 10, 99]);
     }
 }
