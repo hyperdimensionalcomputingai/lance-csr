@@ -185,13 +185,10 @@ fn unsupported_clause_error(input: &str) -> Option<GraphError> {
     let before = &input[..offset];
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-    let reason = if clause == "CALL" {
-        "lance-csr doesn't run CALL subqueries or procedures."
-    } else {
-        "lance-csr runs read-only queries."
-    };
-    Some(GraphError::UnsupportedFeature {
-        feature: format!("{clause} (line {line}, column {column}). {reason}"),
+    Some(GraphError::UnsupportedClause {
+        clause: clause.to_string(),
+        line,
+        column,
         location: snafu::Location::new(file!(), line!(), column!()),
     })
 }
@@ -1925,10 +1922,27 @@ mod tests {
     use super::*;
     use crate::ast::{BooleanExpression, ComparisonOperator, PropertyValue, ValueExpression};
 
+    /// The message after its prefix, which is unchanged since the error became its own variant.
     fn unsupported_feature(query: &str) -> Option<String> {
         match parse_cypher_query(query) {
-            Err(GraphError::UnsupportedFeature { feature, .. }) => Some(feature),
+            Err(error @ GraphError::UnsupportedClause { .. }) => error
+                .to_string()
+                .strip_prefix("Unsupported Cypher feature: ")
+                .map(str::to_string),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn unsupported_clauses_carry_the_clause_and_position() {
+        match parse_cypher_query("MATCH (p)\n  DETACH  DELETE p") {
+            Err(GraphError::UnsupportedClause {
+                clause,
+                line,
+                column,
+                ..
+            }) => assert_eq!((clause.as_str(), line, column), ("DETACH DELETE", 2, 3)),
+            other => panic!("expected UnsupportedClause, got {other:?}"),
         }
     }
 
