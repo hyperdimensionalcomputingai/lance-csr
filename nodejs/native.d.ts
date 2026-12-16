@@ -41,6 +41,7 @@ export declare class SqlEngine {
   /** SQL over a `CypherEngine`'s snapshot, sharing its tables and indexes. */
   static fromEngine(engine: CypherEngine): SqlEngine
   execute(sql: string, paramsJson?: string | undefined | null, timeoutMs?: number | undefined | null): Promise<Buffer>
+  executeBatches(sql: string, paramsJson?: string | undefined | null, timeoutMs?: number | undefined | null): Promise<RecordBatchStream>
   explain(sql: string, paramsJson: string | undefined | null, analyze: boolean): Promise<string>
   checkoutLatest(): Promise<void>
   csrSkipped(): Record<string, string>

@@ -56,6 +56,7 @@ print(friends.to_pylist())
 | `SqlEngine(datasets, config=None, use_csr=False)` | Registers the datasets; `config` and `use_csr` add a [graph](#graph-patterns-in-sql). |
 | `SqlEngine.from_engine(engine)` | SQL over a `CypherEngine`'s snapshot, sharing its datasets and CSR. |
 | `execute(sql, params=None, *, timeout=None)` | Runs a query and returns a `pyarrow.Table`. `timeout` works as for [Cypher queries](running-queries.md#query-deadlines). |
+| `execute_batches(sql, params=None, *, timeout=None)` | Streams the result as a `pyarrow.RecordBatchReader`, as for [`CypherEngine.execute_batches`](running-queries.md#streaming). |
 | `explain(sql, params=None, *, analyze=False)` | The optimized logical and physical plans, as text. `analyze=True` runs the query and shows each operator's metrics, as for [`CypherEngine.explain`](running-queries.md#explain). |
 | `checkout_latest()` | Moves every Lance dataset to its latest version, as for [`CypherEngine`](lance.md). |
 

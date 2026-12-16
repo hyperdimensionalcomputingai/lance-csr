@@ -1659,6 +1659,19 @@ impl CypherEngine {
         crate::query::collect_batch(self.sql_dataframe(sql, params, true).await?).await
     }
 
+    /// Run `sql` on this snapshot and stream the result; see [`SqlEngine::execute_stream`].
+    async fn sql_stream(
+        &self,
+        sql: &str,
+        params: HashMap<String, JsonValue>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.sql_dataframe(sql, params, true)
+            .await?
+            .execute_stream()
+            .await
+            .map_err(|e| exec_error(format!("Failed to start SQL query stream: {e}")))
+    }
+
     /// See [`SqlEngine::explain`] and [`SqlEngine::explain_analyze`].
     async fn explain_sql(
         &self,
@@ -2227,7 +2240,7 @@ impl SqlEngine {
     /// patterns alike. Plans are cached per snapshot like Cypher templates: keyed by the
     /// query text and the parameters' names and scalar types, and bound on every call.
     /// Container parameters, and patterns Cypher can't plan as templates, are planned
-    /// on every call.
+    /// on every call. Use [`execute_stream`](Self::execute_stream) for large outputs.
     ///
     /// # Errors
     /// [`GraphError::PlanError`] for invalid SQL, a missing parameter, or a query that
@@ -2239,6 +2252,29 @@ impl SqlEngine {
         params: HashMap<String, JsonValue>,
     ) -> Result<RecordBatch> {
         self.engine.sql(sql, params).await
+    }
+
+    /// Run a SQL query and stream the result.
+    ///
+    /// Batches are computed as the stream is polled. Scans, filters and projections
+    /// stream with bounded memory; joins, sorts and aggregations may still buffer.
+    /// The stream keeps what it reads alive, so a concurrent `checkout_latest()` does not
+    /// affect it. Planning errors return here; execution errors arrive in the stream.
+    /// Dropping the stream cancels the remaining work.
+    ///
+    /// Uses the same read-only checks, `$name` parameter binding and plan template cache
+    /// as [`execute`](Self::execute).
+    ///
+    /// # Errors
+    /// [`GraphError::PlanError`] for invalid SQL, a missing parameter, or a query that
+    /// would write (DDL, DML, `SET`); [`GraphError::ConfigError`] for `GRAPH_TABLE`
+    /// without a graph; [`GraphError::ExecutionError`] if starting the stream fails.
+    pub async fn execute_stream(
+        &self,
+        sql: &str,
+        params: HashMap<String, JsonValue>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.engine.sql_stream(sql, params).await
     }
 
     /// The optimized logical and physical plans of a query, always planned afresh.
@@ -3536,5 +3572,118 @@ mod tests {
             .is_err());
         sql_engine.checkout_latest().await.unwrap();
         assert_eq!(cached(), 0);
+    }
+
+    /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves
+    /// schema on empty results, and enforces the same read-only checks as `execute`.
+    #[tokio::test]
+    async fn sql_execute_stream_streams_and_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("knows").display().to_string();
+        let edges: Vec<(i64, i64)> = (0..20_000).map(|i| (i, i + 1)).collect();
+        write_knows(&path, &edges, WriteMode::Create).await;
+        let knows = EngineSource::open_lance(&path, None, HashMap::new())
+            .await
+            .unwrap();
+        let engine = SqlEngine::new(HashMap::from([("KNOWS".to_string(), knows)]))
+            .await
+            .unwrap();
+
+        // Full stream returns all rows matching execute().
+        let mut stream = engine
+            .execute_stream("SELECT src, dst FROM knows", HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(stream.schema().fields().len(), 2);
+        let mut total_rows = 0usize;
+        let mut batch_count = 0usize;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            total_rows += batch.num_rows();
+            batch_count += 1;
+        }
+        assert_eq!(total_rows, 20_000);
+        assert!(batch_count > 1);
+
+        // Dropping the stream after the first batch cancels remaining work cleanly.
+        let mut early = engine
+            .execute_stream("SELECT src, dst FROM knows", HashMap::new())
+            .await
+            .unwrap();
+        let first = early.next().await.unwrap().unwrap();
+        assert!(first.num_rows() > 0 && first.num_rows() < 20_000);
+        drop(early);
+
+        // Empty result still exposes the output schema.
+        let empty = engine
+            .execute_stream("SELECT dst FROM knows WHERE src < 0", HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(empty.schema().field(0).name(), "dst");
+        let empty_rows: usize = empty
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(empty_rows, 0);
+
+        // Read-only and graph-required checks run before returning a stream.
+        for query in [
+            "CREATE TABLE t AS SELECT 1",
+            "COPY knows TO '/tmp/knows.parquet'",
+            "INSERT INTO knows VALUES (9, 9)",
+            "SET datafusion.execution.batch_size = 1",
+            "SELECT * FROM GRAPH_TABLE (MATCH (a:Person) COLUMNS (a.id))",
+        ] {
+            assert!(
+                engine.execute_stream(query, HashMap::new()).await.is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    /// `SqlEngine::execute_stream` shares the template cache, parameter binding and
+    /// `GRAPH_TABLE` CSR execution with `execute`, and survives `checkout_latest()`.
+    #[tokio::test]
+    async fn sql_execute_stream_uses_templates_graph_table_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(lance_graph_engine(dir.path(), true).await);
+        let sql_engine = SqlEngine::from_engine(engine.clone());
+        let cached = || engine.snapshot().sql_plans.0.lock().unwrap().len();
+        let sql = "SELECT g.b FROM GRAPH_TABLE (
+                       MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = $start
+                       COLUMNS (b.id AS b)
+                   ) g WHERE g.b <> $skip ORDER BY g.b";
+
+        for (start, skip, expected) in [(1, 0, vec![2, 4]), (2, 3, vec![5])] {
+            let values = params(&[("start", start.into()), ("skip", skip.into())]);
+            let batches: Vec<RecordBatch> = sql_engine
+                .execute_stream(sql, values)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let got: Vec<i64> = batches.iter().flat_map(|b| int_column(b, "b")).collect();
+            assert_eq!(got, expected);
+            assert_eq!(cached(), 1);
+        }
+
+        // Open stream stays valid across checkout_latest().
+        let stream = sql_engine
+            .execute_stream(sql, params(&[("start", 8.into()), ("skip", 9.into())]))
+            .await
+            .unwrap();
+        sql_engine.checkout_latest().await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let got: Vec<i64> = batches.iter().flat_map(|b| int_column(b, "b")).collect();
+        assert_eq!(got, vec![1]);
+
+        assert!(sql_engine
+            .execute_stream(sql, params(&[("start", 1.into())]))
+            .await
+            .is_err());
     }
 }

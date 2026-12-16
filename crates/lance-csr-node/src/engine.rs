@@ -481,6 +481,10 @@ impl RecordBatchStream {
             }
             Some(Err(err)) => {
                 state.stream.take();
+                if self.deadline.expired() {
+                    state.expired = true;
+                    return Err(timed_out());
+                }
                 Err(graph_error(err.into()))
             }
             Some(Ok(batch)) => batch_to_ipc(&batch).map(Some),
@@ -559,6 +563,21 @@ impl SqlEngine {
         let params = params(params_json)?;
         let result = deadline.run(self.inner.execute(&sql, params)).await?;
         batch_to_ipc(&result)
+    }
+
+    #[napi]
+    pub async fn execute_batches(
+        &self,
+        sql: String,
+        params_json: Option<String>,
+        timeout_ms: Option<f64>,
+    ) -> napi::Result<RecordBatchStream> {
+        let deadline = Deadline::new(timeout_ms)?;
+        let params = params(params_json)?;
+        let stream = deadline
+            .run(self.inner.execute_stream(&sql, params))
+            .await?;
+        Ok(RecordBatchStream::new(stream, deadline))
     }
 
     #[napi]

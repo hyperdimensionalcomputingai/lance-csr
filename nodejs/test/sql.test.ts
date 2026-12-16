@@ -177,3 +177,78 @@ test("GRAPH_TABLE and useCsr need a config", async () => {
   );
   assert.throws(() => SqlEngine.fromEngine({} as CypherEngine), TypeError);
 });
+
+test("executeBatches streams SQL results, stops early and enforces read-only and deadlines", async () => {
+  const dir = tempDir();
+  const uri = join(dir, "big.lance");
+  const ids = BigInt64Array.from({ length: 20_000 }, (_, i) => BigInt(i));
+  await writeLance(uri, tableFromArrays({ id: ids }));
+  const engine = await SqlEngine.create({ big: { uri } });
+
+  const stream = await engine.executeBatches("SELECT id FROM big");
+  assert.deepEqual(
+    stream.schema.fields.map((f) => f.name),
+    ["id"],
+  );
+  let total = 0;
+  for await (const batch of stream) {
+    total += batch.numRows;
+  }
+  assert.equal(total, 20_000);
+
+  // Stopping early closes the stream without reading the whole table.
+  const early = await engine.executeBatches("SELECT id FROM big");
+  let firstRows = 0;
+  for await (const batch of early) {
+    firstRows = batch.numRows;
+    break;
+  }
+  assert.ok(firstRows > 0 && firstRows < 20_000);
+  assert.equal(await early.next(), null);
+
+  await assert.rejects(engine.executeBatches("CREATE TABLE t AS SELECT 1"), {
+    code: "InvalidArgument",
+  });
+  await assert.rejects(engine.executeBatches("SELECT id FROM big", null, { timeoutMs: 0 }), {
+    code: "Timeout",
+  });
+
+  // A deadline expiring while reading stops a slow streaming SQL query.
+  const xs = BigInt64Array.from({ length: 2000 }, (_, i) => BigInt(i));
+  const slowTable = tableFromArrays({ x: xs });
+  const slow = await SqlEngine.create({ a: slowTable, b: slowTable, c: slowTable });
+  const started = performance.now();
+  await assert.rejects(
+    async () => {
+      const timed = await slow.executeBatches(
+        "SELECT a.x FROM a JOIN b ON a.x < b.x JOIN c ON b.x < c.x",
+        null,
+        { timeoutMs: 200 },
+      );
+      for await (const _batch of timed) {
+        // Keep pulling until the deadline expires.
+      }
+    },
+    { code: "Timeout" },
+  );
+  assert.ok(performance.now() - started < 5_000);
+
+  // GRAPH_TABLE with parameters over executeBatches.
+  const graph = await SqlEngine.create({ Person: PEOPLE, KNOWS }, { config: CONFIG, useCsr: true });
+  const graphStream = await graph.executeBatches(FRIENDS_OF_FRIENDS, {
+    max_age: 40,
+    MIN_AGE: 28,
+  });
+  const got: Record<string, unknown>[] = [];
+  for await (const batch of graphStream) {
+    for (let i = 0; i < batch.numRows; i += 1) {
+      const row = batch.get(i);
+      got.push({ a: row?.a, c: row?.c, age: Number(row?.age) });
+    }
+  }
+  assert.deepEqual(got, [
+    { a: "Alice", c: "Carol", age: 29 },
+    { a: "Alice", c: "Dan", age: 42 },
+    { a: "Bob", c: "Dan", age: 42 },
+  ]);
+});
