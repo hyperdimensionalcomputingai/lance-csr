@@ -250,16 +250,20 @@ impl ScalarUDFImpl for CypherScalar {
             return Ok(ColumnarValue::Array(Arc::new(result.finish())));
         }
         if self.name == "range" {
+            let mut columns = Vec::with_capacity(args.args.len());
             for arg in &mut args.args {
-                *arg = ColumnarValue::Array(cast_with_options(
+                let column = cast_with_options(
                     &arg.to_array(args.number_rows)?,
                     &DataType::Int64,
                     &CastOptions {
                         safe: false,
                         ..Default::default()
                     },
-                )?);
+                )?;
+                columns.push(column.clone());
+                *arg = ColumnarValue::Array(column);
             }
+            check_range_lengths(&columns)?;
             return range::gen_series_udf().invoke_with_args(args);
         }
         if list_field(&args.args[0].data_type()).is_some() {
@@ -442,6 +446,42 @@ impl ScalarUDFImpl for CypherScalar {
             .collect::<Result<StringArray>>()?;
         Ok(ColumnarValue::Array(Arc::new(result)))
     }
+}
+
+/// The most values one `range()` call may produce (80 MB of integers): a slip such as
+/// `range(1, 10000000000)` fails at once instead of exhausting the process's memory.
+const MAX_RANGE_LENGTH: i128 = 10_000_000;
+
+/// `columns` are range's start, stop and step as Int64 (the planner adds the step of 1).
+fn check_range_lengths(columns: &[arrow::array::ArrayRef]) -> Result<()> {
+    use arrow::datatypes::Int64Type;
+    let [start, stop, step] = columns else {
+        return Ok(()); // DataFusion's own arity error follows.
+    };
+    let [start, stop, step] = [start, stop, step].map(|c| c.as_primitive::<Int64Type>());
+    for row in 0..start.len() {
+        if start.is_null(row) || stop.is_null(row) || step.is_null(row) {
+            continue;
+        }
+        let (from, to, by) = (
+            i128::from(start.value(row)),
+            i128::from(stop.value(row)),
+            i128::from(step.value(row)),
+        );
+        let length = match by {
+            0 => 0, // DataFusion rejects a zero step.
+            by if by > 0 && to >= from => (to - from) / by + 1,
+            by if by < 0 && from >= to => (from - to) / -by + 1,
+            _ => 0,
+        };
+        if length > MAX_RANGE_LENGTH {
+            return exec_err!(
+                "range({from}, {to}, {by}) would produce {length} values, more than the limit of \
+                 {MAX_RANGE_LENGTH}"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn call(name: &str, args: Vec<Expr>) -> Expr {
@@ -731,6 +771,17 @@ mod tests {
             "range(1)",
         ] {
             assert!(run(expression).await.is_err(), "{expression} should fail");
+        }
+        for expression in [
+            "range(1, 10000001)",
+            "range(10000000000, 0, -1)",
+            "range(-9223372036854775808, 9223372036854775807)",
+        ] {
+            let error = run(expression).await.unwrap_err().to_string();
+            assert!(
+                error.contains("more than the limit"),
+                "{expression}: {error}"
+            );
         }
     }
 }

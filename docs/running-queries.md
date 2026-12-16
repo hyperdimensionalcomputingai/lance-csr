@@ -59,6 +59,11 @@ session.
     An engine is safe to share across Python threads: queries read from an immutable snapshot, and the GIL is
     released while they execute. Build it once at startup rather than per request.
 
+    Processes are different: a forked child can't use lance-csr once its parent has run a query, because the
+    child inherits none of the threads that run queries. A query there raises `RuntimeError` instead of waiting
+    forever. Start worker processes with the `spawn` or `forkserver` method, or with a pre-forking server such
+    as `gunicorn --preload`, create engines in each worker rather than at import time.
+
 ### `execute(query, params=None)`
 
 Runs the query to completion and returns a `pyarrow.Table`:

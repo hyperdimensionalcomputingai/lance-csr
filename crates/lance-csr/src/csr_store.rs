@@ -41,7 +41,7 @@ use lance_table::format::Fragment;
 use object_store::path::Path;
 
 use crate::csr_expand::{
-    endpoint_fields, Adjacency, DirectionLayout, EndpointFields, PersistedArray,
+    endpoint_fields, ranges_bytes, Adjacency, DirectionLayout, EndpointFields, PersistedArray,
     PersistedDirection, PersistedSources,
 };
 use crate::error::{GraphError, Result};
@@ -118,14 +118,20 @@ pub(crate) async fn load(ds: &Dataset, src: &str, dst: &str) -> Option<StoredCsr
     // CPU-bound (zstd and the key map): off the async task, so several types decode at once.
     let (src, dst) = (src.to_owned(), dst.to_owned());
     let decoded = tokio::task::spawn_blocking(move || decode(Buffer::from(bytes), &src, &dst));
-    match decoded
-        .await
-        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-    {
-        Ok(stored) if stored.version == version => Some(stored),
-        Ok(_) => None,
-        Err(e) => {
+    // A decode that panics on a corrupt file is ignored like any other unusable file, so the
+    // CSR is rebuilt instead of the panic reaching the query.
+    match decoded.await {
+        Ok(Ok(stored)) if stored.version == version => Some(stored),
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => {
             log::warn!("Ignoring stored CSR {version} of {}: {e}", ds.uri());
+            None
+        }
+        Err(e) => {
+            log::warn!(
+                "Ignoring stored CSR {version} of {}: decoding failed: {e}",
+                ds.uri()
+            );
             None
         }
     }
@@ -352,14 +358,23 @@ pub(crate) fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
     if blocks.len() != 2 * ARRAYS {
         return Err(bad("wrong number of arrays"));
     }
+    let max_bytes = max_array_bytes(&[out_layout, in_layout]);
     let decoder = FileDecoder::new(schema, footer.version());
     let mut arrays = Vec::with_capacity(blocks.len());
     for block in blocks.iter() {
-        let length = block.bodyLength() as usize + block.metaDataLength() as usize;
-        if block.offset() < 0 || block.offset() as usize + length > bytes.len() {
+        // Every field comes from the file: a negative or huge one must not wrap around.
+        let range = usize::try_from(block.offset()).ok().and_then(|offset| {
+            let length = usize::try_from(block.bodyLength())
+                .ok()?
+                .checked_add(usize::try_from(block.metaDataLength()).ok()?)?;
+            (offset.checked_add(length)? <= bytes.len()).then_some((offset, length))
+        });
+        let Some((offset, length)) = range else {
             return Err(bad("array out of range"));
-        }
-        let data = bytes.slice_with_length(block.offset() as usize, length);
+        };
+        let data = bytes.slice_with_length(offset, length);
+        let meta_len = usize::try_from(block.metaDataLength()).unwrap_or(usize::MAX);
+        check_buffer_lengths(&data, meta_len, max_bytes).ok_or_else(|| bad("array length"))?;
         let batch = decoder
             .read_record_batch(block, &data)
             .map_err(ipc)?
@@ -378,6 +393,56 @@ pub(crate) fn decode(bytes: Buffer, src: &str, dst: &str) -> Result<StoredCsr> {
         outgoing: decode_direction(out_layout, arrays).ok_or_else(|| bad("outgoing arrays"))?,
         incoming: decode_direction(in_layout, incoming).ok_or_else(|| bad("incoming arrays"))?,
     })
+}
+
+/// The most bytes one array can hold under these layouts: two `u32` words per edge (a `u64`
+/// array or offsets), plus a `Direct` source array no larger than `Sources::Ranges`.
+fn max_array_bytes(layouts: &[DirectionLayout]) -> usize {
+    layouts
+        .iter()
+        .map(|layout| {
+            let direct = match layout.sources {
+                PersistedSources::Direct { count, .. } => ranges_bytes(count),
+                _ => 0,
+            };
+            layout
+                .edges
+                .saturating_add(1)
+                .saturating_mul(8)
+                .saturating_add(direct)
+                .saturating_add(64)
+        })
+        .max()
+        .unwrap_or(64)
+}
+
+/// `Some` when no compressed buffer of this IPC block claims more than `max` bytes. Arrow
+/// allocates each buffer's stored length before decompressing it, so a damaged length (one
+/// flipped byte turns "stored raw", -1, into petabytes) would abort the process there.
+fn check_buffer_lengths(block: &[u8], meta_len: usize, max: usize) -> Option<()> {
+    // The metadata is an optional 0xFFFFFFFF continuation, an i32 length, then the message.
+    let at = if block.get(0..4)? == [0xff; 4] { 4 } else { 0 };
+    let message_len =
+        usize::try_from(i32::from_le_bytes(block.get(at..at + 4)?.try_into().ok()?)).ok()?;
+    let message = block.get(at + 4..(at + 4).checked_add(message_len)?)?;
+    let message = arrow::ipc::root_as_message(message).ok()?;
+    let batch = message.header_as_record_batch()?;
+    if batch.compression().is_none() {
+        return Some(());
+    }
+    let body = block.get(meta_len..)?;
+    for buffer in batch.buffers()?.iter() {
+        if buffer.length() == 0 {
+            continue;
+        }
+        let offset = usize::try_from(buffer.offset()).ok()?;
+        let prefix = body.get(offset..offset.checked_add(8)?)?;
+        let stored = i64::from_le_bytes(prefix.try_into().ok()?);
+        if stored != -1 && usize::try_from(stored).ok()? > max {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn decode_direction(layout: DirectionLayout, arrays: Vec<ScalarBuffer<u32>>) -> Option<Adjacency> {
@@ -530,6 +595,27 @@ mod tests {
         let decoded = decode(Buffer::from(encoded), "src", "dst").unwrap();
         assert_eq!(decoded.outgoing.num_sources(), 0);
         assert_eq!(decoded.incoming.num_sources(), 0);
+    }
+
+    /// A file damaged at any byte never aborts the process: before the size check, one byte
+    /// made Arrow allocate petabytes. Arrow's decoder may still panic on some damage, which
+    /// `load` treats like any other unusable file.
+    #[tokio::test]
+    async fn damaged_files_never_abort() {
+        let (out, inc) = build_pair(&[(1, 2), (1, 3), (2, 3), (5, 1)]).await;
+        let encoded = encode(3, "src", "dst", &dummy_fields(), &[], &out, &inc).unwrap();
+        assert!(decode(Buffer::from(encoded.clone()), "src", "dst").is_ok());
+        let mut refused = 0;
+        for i in 0..encoded.len() {
+            for byte in [0x00, 0x80, 0xff] {
+                let mut damaged = encoded.clone();
+                damaged[i] = byte;
+                let decoded =
+                    std::panic::catch_unwind(|| decode(Buffer::from(damaged), "src", "dst"));
+                refused += usize::from(!matches!(decoded, Ok(Ok(_))));
+            }
+        }
+        assert!(refused > 0);
     }
 
     #[test]

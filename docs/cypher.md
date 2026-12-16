@@ -48,7 +48,7 @@ engine = CypherEngine(config, datasets, use_csr=True)
 | `UNWIND list AS x` | Expands a list into one row per element. |
 | `UNION`, `UNION ALL` | Combines independent queries with matching column names/order and compatible Arrow types. |
 | `RETURN [DISTINCT]` | Supports `AS` aliases. Without a `MATCH`, expressions run on one implicit row (a configured engine is still required). |
-| `ORDER BY`, `SKIP`, `LIMIT` | Nulls sort last ascending and first descending, as in openCypher. `SKIP` and `LIMIT` take non-negative integer literals or `$parameters`. |
+| `ORDER BY`, `SKIP`, `LIMIT` | Nulls sort last ascending and first descending, as in openCypher. A sort key can't be a comprehension or pattern expression: project it with an alias and order by the alias. `SKIP` and `LIMIT` take non-negative integer literals or `$parameters`. |
 
 !!! failure "Not supported"
 
@@ -222,8 +222,10 @@ RETURN length(p), nodes(p)
 
 ### Shortest paths
 
-`shortestPath` and `allShortestPaths` require one relationship type, no relationship variable, and named
-endpoints. Lengths are unbounded unless you specify a maximum. When no path exists, `MATCH` drops the row and
+`shortestPath` and `allShortestPaths` require one relationship type, no relationship variable, named
+endpoints and integer node keys. The minimum length can be 0 or 1, as in Neo4j: the search stops at the
+shortest depth, so a longer minimum raises `NotImplementedError` rather than skip shorter paths. Lengths are
+unbounded unless you specify a maximum. When no path exists, `MATCH` drops the row and
 `OPTIONAL MATCH` returns `null`. `shortestPath` returns one minimum-length path; `allShortestPaths` returns all
 of them, including distinct parallel edges. With CSR indexes, single-target lookups search bidirectionally and
 multi-source batches share forward searches (see [ShortestPath](internals/operators.md#shortestpath-breadth-first-search-over-the-adjacency)).
@@ -334,7 +336,7 @@ print(paths.to_pylist())
 | Comparison | `= <> != < <= > >=`, and chains such as `18 <= p.age < 65` |
 | Boolean | `AND OR NOT`; bare boolean properties/expressions work directly (`WHERE n.active`) |
 | Strings | `STARTS WITH`, `ENDS WITH`, `CONTAINS`, and `LIKE` / `ILIKE` with SQL wildcards |
-| Lists | `IN`, literals `[1, 2]`, indexing `list[0]`, list comprehensions <code>[x IN list WHERE ... &#124; ...]</code> |
+| Lists | `IN`, literals `[1, 2]`, indexing `list[0]` (`list[-1]` is the last item), list comprehensions <code>[x IN list WHERE ... &#124; ...]</code> |
 | Maps | Literals `{k: v}` and key access `m.k` |
 | Patterns | `EXISTS { MATCH ... WHERE ... }`, bare pattern predicates `NOT (a)-[:R]->(b)`, pattern comprehensions <code>[(a)--&gt;(b) &#124; b.name]</code> |
 | Conditionals | `CASE WHEN ... THEN ... ELSE ... END` and `CASE x WHEN ...` |
@@ -432,7 +434,8 @@ assert result.to_pylist() == [
     - **Lists:** `size` counts outer elements; `last([])` returns null; `tail([])` and `reverse([])` return `[]`;
       `reverse` also accepts strings. `range(start, end [, step])` is inclusive, defaults to step `1`, accepts
       negative steps, returns `[]` when the step points away from `end`, returns null on null arguments, and
-      raises an error on step `0`, non-integers, or unsigned Arrow integers outside `Int64` range.
+      raises an error on step `0`, non-integers, unsigned Arrow integers outside `Int64` range, or a range of more
+      than 10,000,000 values (so a typo can't exhaust memory).
     - **Math:** `abs` preserves integers and raises on overflow or unsigned inputs outside `Int64` range. `round`,
       `floor`, `ceil` and `sqrt` convert numeric inputs (including `UInt64`) to `Float64`. `round` takes one
       argument and breaks ties toward $+\infty$ (`round(-1.5) == -1.0`). `sqrt` of a negative number returns `NaN`.

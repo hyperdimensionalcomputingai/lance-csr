@@ -89,7 +89,7 @@ side by side. `python-publish.yml`:
 | `build-windows` | about 52 min | Windows x86-64 wheel, built natively on `windows-2022` |
 | `test` | under 1 min each | each wheel on Python 3.12, 3.13 and 3.14 |
 | `publish` | seconds | checks the tag matches `python/pyproject.toml`, then uploads through PyPI trusted publishing |
-| `publish-crates` | about 10 to 15 min | after `publish`: packages and verifies `lance-csr`, then uploads it through crates.io trusted publishing |
+| `publish-crates` | about 10 to 15 min | after `publish`: checks the tag matches `crates/lance-csr/Cargo.toml`, packages and verifies `lance-csr`, then uploads it through crates.io trusted publishing |
 
 `nodejs-publish.yml`:
 
@@ -98,11 +98,12 @@ side by side. `python-publish.yml`:
 | `build-linux`, `build-macos` | TBD | the native binary for each platform, built as the wheels are (zig for glibc 2.28 on Linux); there is no Windows package |
 | `pack` | a few minutes | `lance-csr` and the three platform packages, as the tarballs the later jobs install and publish |
 | `test` | a few minutes each | the whole Node.js test suite against each platform's release binary, then the installed tarballs, on Node.js 22, 24 and 26 |
-| `publish` | seconds | checks the tag matches `nodejs/package.json`, then publishes the platform packages and `lance-csr` through npm trusted publishing |
+| `publish` | seconds, after PyPI | checks the tag matches `nodejs/package.json`, waits (up to an hour) until PyPI has the same version, then publishes the platform packages and `lance-csr` through npm trusted publishing |
 
 The build jobs run in parallel and restore no caches (no sccache, no uv cache), so nothing a pull request's run left
 behind can end up in a release wheel. Nothing reaches PyPI unless every build and test job passes, and nothing
-reaches crates.io unless PyPI publishing succeeds. The `pypi`, `crates-io` and `npm` environments only accept `v*`
+reaches crates.io or npm unless PyPI publishing succeeds, so a Python-only failure can't leave npm a version ahead.
+A manual `mode=release` run checks the tag it was started on against the versions, as a release does. The `pypi`, `crates-io` and `npm` environments only accept `v*`
 tags. The PyPI trusted publisher is registered for workflow `python-publish.yml` and environment `pypi`, and
 the crates.io trusted publisher for `lance-csr` for the same workflow and environment `crates-io`, and the npm
 trusted publisher for each of the four npm packages for workflow `nodejs-publish.yml` and environment `npm`, so
@@ -132,7 +133,8 @@ If a build or test job failed, that workflow has published nothing, so nothing n
 ### If only the npm `publish` job fails
 
 The workflow skips any package version npm already has, so rerun the failed job with
-`gh run rerun <run id> --failed`; the binaries aren't rebuilt.
+`gh run rerun <run id> --failed`; the binaries aren't rebuilt. If it timed out waiting for PyPI, rerun it once
+PyPI has the release.
 
 ### If only `publish-crates` fails
 

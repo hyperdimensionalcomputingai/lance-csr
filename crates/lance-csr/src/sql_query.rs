@@ -11,7 +11,7 @@ use crate::error::{GraphError, Result};
 use crate::query::{normalize_record_batch, normalize_schema};
 use arrow_array::RecordBatch;
 use datafusion::datasource::MemTable;
-use datafusion::execution::context::SessionContext;
+use datafusion::execution::context::{SQLOptions, SessionContext};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -77,7 +77,7 @@ impl SqlQuery {
     /// external data sources, or a context shared across queries).
     pub async fn execute_with_context(&self, ctx: SessionContext) -> Result<RecordBatch> {
         let df = ctx
-            .sql(&self.sql)
+            .sql_with_options(&self.sql, read_only_options())
             .await
             .map_err(|e| GraphError::PlanError {
                 message: format!("SQL execution error: {}", e),
@@ -109,7 +109,7 @@ impl SqlQuery {
         let ctx = self.build_context(datasets)?;
 
         let df = ctx
-            .sql(&self.sql)
+            .sql_with_options(&self.sql, read_only_options())
             .await
             .map_err(|e| GraphError::PlanError {
                 message: format!("SQL explain error: {}", e),
@@ -166,12 +166,24 @@ impl SqlQuery {
     }
 }
 
+/// Options that let SQL only read: no DDL (`CREATE EXTERNAL TABLE`), DML (`COPY`, `INSERT`)
+/// or statements (`SET`). Plans are checked before anything runs, so DDL never takes effect.
+pub(crate) fn read_only_options() -> SQLOptions {
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+}
+
 /// Helper to get the output schema from a SQL query without executing it.
 async fn df_schema_from_ctx(ctx: &SessionContext, sql: &str) -> Result<Arc<arrow_schema::Schema>> {
-    let df = ctx.sql(sql).await.map_err(|e| GraphError::PlanError {
-        message: format!("Failed to plan SQL for schema: {}", e),
-        location: snafu::Location::new(file!(), line!(), column!()),
-    })?;
+    let df = ctx
+        .sql_with_options(sql, read_only_options())
+        .await
+        .map_err(|e| GraphError::PlanError {
+            message: format!("Failed to plan SQL for schema: {}", e),
+            location: snafu::Location::new(file!(), line!(), column!()),
+        })?;
     let arrow_schema = df.schema().inner().clone();
     normalize_schema(arrow_schema)
 }
@@ -346,6 +358,30 @@ mod tests {
             .map(|v| v.unwrap())
             .collect();
         assert_eq!(names, vec!["Alice"]);
+    }
+
+    #[tokio::test]
+    async fn writes_ddl_and_statements_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out.csv");
+        let path = target.display();
+        for sql in [
+            format!("COPY (SELECT 1 AS a) TO '{path}' STORED AS CSV"),
+            format!("CREATE EXTERNAL TABLE t STORED AS CSV LOCATION '{path}'"),
+            "CREATE TABLE t AS SELECT 1 AS a".to_string(),
+            "INSERT INTO person VALUES (5, 'Eve', 30, 'Austin')".to_string(),
+            "SET datafusion.execution.batch_size = 1".to_string(),
+        ] {
+            let datasets = HashMap::from([("person".to_string(), person_batch())]);
+            let err = SqlQuery::new(&sql)
+                .execute(datasets.clone())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("not supported"), "{sql}: {err}");
+            let err = SqlQuery::new(&sql).explain(datasets).await.unwrap_err();
+            assert!(err.to_string().contains("not supported"), "{sql}: {err}");
+        }
+        assert!(!target.exists(), "COPY must not write a file");
     }
 
     #[tokio::test]

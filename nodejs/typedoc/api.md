@@ -776,7 +776,8 @@ of tables and says, given a table's name, where its data lives and how to open i
 is the simplest kind, and the layout of a LanceDB database, locally or on an object
 store. Pass it to `CypherEngine.create` in place of the `datasets` object, or to
 `CypherQuery.executeWithNamespace`, and each node label and relationship type is opened
-as the table of that name. See
+as the table of that name. A name containing `/` or `\\`, or equal to `.` or `..`, is an
+error instead of opening a table outside `baseUri`. See
 [Directory namespaces](https://lance-csr.hdclabs.ai/lance/#directory-namespaces).
 
 #### Constructors
@@ -1405,8 +1406,8 @@ Run the query.
 
 ###### Throws
 
-[LanceCsrError](#lancecsrerror) with code `InvalidArgument` if the query is invalid, or
-`Runtime` if execution fails.
+[LanceCsrError](#lancecsrerror) with code `InvalidArgument` if the query is invalid or
+isn't a read query (`CREATE`, `INSERT`, `COPY` or `SET`), or `Runtime` if execution fails.
 
 <a id="explain-3"></a>
 

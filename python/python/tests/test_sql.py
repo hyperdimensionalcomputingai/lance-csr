@@ -48,6 +48,24 @@ class TestSqlQuery:
         assert data["name"] == ["Bob", "David"]
         assert data["age"] == [34, 42]
 
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "COPY (SELECT 1 AS a) TO '{path}' STORED AS CSV",
+            "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION '{path}'",
+            "CREATE TABLE t AS SELECT 1 AS a",
+            "INSERT INTO person VALUES (9, 'Eve', 1, 'Austin')",
+            "SET datafusion.execution.batch_size = 1",
+        ],
+    )
+    def test_rejects_writes_and_ddl(self, datasets, tmp_path, statement):
+        query = SqlQuery(statement.format(path=tmp_path / "out.csv"))
+        with pytest.raises(ValueError, match="not supported"):
+            query.execute(datasets)
+        with pytest.raises(ValueError, match="not supported"):
+            query.explain(datasets)
+        assert not (tmp_path / "out.csv").exists()
+
     def test_select_star(self, datasets):
         query = SqlQuery("SELECT * FROM person")
         result = query.execute(datasets)

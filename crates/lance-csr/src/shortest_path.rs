@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use arrow::array::Int64Builder;
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, RecordBatch, UInt32Array};
-use arrow::compute::{cast, take};
+use arrow::compute::{cast_with_options, take, CastOptions};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::{DFSchema, DFSchemaRef};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -504,6 +504,12 @@ impl ExecutionPlan for ShortestPathExec {
         ))
     }
 }
+
+/// Key casts that fail instead of turning a value that doesn't fit into a null.
+const STRICT: CastOptions<'static> = CastOptions {
+    safe: false,
+    format_options: arrow::util::display::FormatOptions::new(),
+};
 
 /// The adjacency for a query without a CSR: built once from one pass of the edge scan,
 /// in the direction(s) the search follows.
@@ -1147,10 +1153,10 @@ impl PendingSearch {
         schema: &SchemaRef,
     ) -> datafusion::common::Result<Self> {
         let distance_only = !spec.all && schema.index_of(&spec.nodes_column).is_err();
-        let sources = cast(batch.column(source_index), &DataType::Int64)?
+        let sources = cast_with_options(batch.column(source_index), &DataType::Int64, &STRICT)?
             .as_primitive::<Int64Type>()
             .clone();
-        let targets = cast(batch.column(target_index), &DataType::Int64)?
+        let targets = cast_with_options(batch.column(target_index), &DataType::Int64, &STRICT)?
             .as_primitive::<Int64Type>()
             .clone();
         // Targets per source, so each source is searched once for the whole batch.

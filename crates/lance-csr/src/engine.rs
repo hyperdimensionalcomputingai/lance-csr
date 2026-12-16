@@ -676,21 +676,43 @@ async fn plan_read_only_sql(
     ctx: &SessionContext,
     sql: &str,
 ) -> Result<datafusion::logical_expr::LogicalPlan> {
-    use datafusion::execution::context::SQLOptions;
-
     let sql = crate::graph_table::rewrite_graph_table(sql)?;
     let plan = ctx
         .state()
         .create_logical_plan(&sql)
         .await
         .map_err(|e| plan_error(format!("SQL planning error: {e}")))?;
-    SQLOptions::new()
-        .with_allow_ddl(false)
-        .with_allow_dml(false)
-        .with_allow_statements(false)
+    crate::sql_query::read_only_options()
         .verify_plan(&plan)
         .map_err(|e| plan_error(e.to_string()))?;
-    Ok(plan)
+    lowercase_placeholders(plan)
+}
+
+/// `$minAge` becomes `$minage`: parameter names are case-insensitive, as in Cypher, and the
+/// engine lowercases the names it binds.
+fn lowercase_placeholders(
+    plan: datafusion::logical_expr::LogicalPlan,
+) -> Result<datafusion::logical_expr::LogicalPlan> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::logical_expr::{expr::Placeholder, Expr};
+
+    plan.transform_up_with_subqueries(|node| {
+        node.map_expressions(|expr| {
+            expr.transform_up(|expr| match expr {
+                Expr::Placeholder(Placeholder { id, field })
+                    if id.chars().any(char::is_uppercase) =>
+                {
+                    Ok(Transformed::yes(Expr::Placeholder(Placeholder {
+                        id: id.to_lowercase(),
+                        field,
+                    })))
+                }
+                expr => Ok(Transformed::no(expr)),
+            })
+        })
+    })
+    .map(|transformed| transformed.data)
+    .map_err(|e| plan_error(format!("SQL planning error: {e}")))
 }
 
 fn plan_error(message: String) -> GraphError {
@@ -1743,10 +1765,13 @@ impl CypherEngine {
                 (plan, refresh_sources)
             }
         };
-        let plan = match crate::query::scalar_values(&params) {
-            Some(values) => crate::query::bind_plan_parameters(plan, values, refresh_sources)?,
-            None => plan,
-        };
+        // Every scalar binds, even beside a container: a template never sees a container (its
+        // key is None), so the only placeholders left are SQL's own.
+        let values = params
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), crate::query::scalar_value(value)?)))
+            .collect();
+        let plan = crate::query::bind_plan_parameters(plan, values, refresh_sources)?;
         Ok(crate::query::planned_dataframe(ctx, plan))
     }
 
@@ -3565,6 +3590,22 @@ mod tests {
         let result = sql_engine.execute(listed, values).await.unwrap();
         assert_eq!(int_column(&result, "id"), vec![1, 3]);
         assert_eq!(cached(), 2);
+        // SQL's own placeholders ignore case, and scalars still bind beside a container.
+        let mixed =
+            "SELECT * FROM GRAPH_TABLE (MATCH (a:Person) WHERE a.id IN $ids COLUMNS (a.id AS id))
+                     g WHERE g.id > $minId ORDER BY id";
+        let values = params(&[("ids", serde_json::json!([3, 1, 5])), ("minId", 1.into())]);
+        let result = sql_engine.execute(mixed, values).await.unwrap();
+        assert_eq!(int_column(&result, "id"), vec![3, 5]);
+        let values = params(&[("MINID", 3.into()), ("ids", serde_json::json!([3, 1, 5]))]);
+        let result = sql_engine.execute(mixed, values).await.unwrap();
+        assert_eq!(int_column(&result, "id"), vec![5]);
+        let plain = "SELECT a FROM (VALUES (1), (2), (3)) t(a) WHERE a >= $minA ORDER BY a";
+        let result = sql_engine
+            .execute(plain, params(&[("minA", 2.into())]))
+            .await
+            .unwrap();
+        assert_eq!(int_column(&result, "a"), vec![2, 3]);
 
         assert!(sql_engine
             .execute(sql, params(&[("start", 1.into())]))

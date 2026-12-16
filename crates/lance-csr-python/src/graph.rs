@@ -35,12 +35,12 @@ use lance_csr::{
 use pyo3::{
     exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyBool, PyDict, PyInt, PyList},
+    types::{PyBool, PyDict, PyFloat, PyInt, PyList},
     IntoPyObject,
 };
 use serde_json::Value as JsonValue;
 
-use crate::executor::{QueryDeadline, QUERY_TIMEOUT_MESSAGE};
+use crate::executor::{QueryDeadline, FORKED_MESSAGE, QUERY_TIMEOUT_MESSAGE};
 use crate::namespace::PyDirNamespace;
 use crate::RT;
 
@@ -488,7 +488,8 @@ fn python_to_json_value(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Json
         Ok(JsonValue::Number(i.into()))
     } else if let Ok(i) = value.extract::<i64>() {
         Ok(JsonValue::Number(i.into()))
-    } else if let Ok(f) = value.extract::<f64>() {
+    } else if value.is_instance_of::<PyFloat>() || is_inexact_real(value)? {
+        let f = value.extract::<f64>()?;
         Ok(JsonValue::Number(
             serde_json::Number::from_f64(f)
                 .ok_or_else(|| PyValueError::new_err("Invalid float value"))?,
@@ -517,8 +518,20 @@ fn python_to_json_value(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Json
             value.call_method0("isoformat")?.extract::<String>()?,
         ))
     } else {
-        Err(PyValueError::new_err("Unsupported parameter type"))
+        Err(PyValueError::new_err(format!(
+            "Unsupported parameter type: {}",
+            value.get_type().name()?
+        )))
     }
+}
+
+/// A float other than Python's own, such as `numpy.float32`. `Decimal` isn't a
+/// `numbers.Real` and `Fraction` is exact (`Rational`): converting either to a float could
+/// silently change the value, so they are refused.
+fn is_inexact_real(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let numbers = value.py().import("numbers")?;
+    Ok(value.is_instance(&numbers.getattr("Real")?)?
+        && !value.is_instance(&numbers.getattr("Rational")?)?)
 }
 
 fn json_to_python(py: Python, value: &JsonValue) -> PyResult<Py<PyAny>> {
@@ -916,6 +929,9 @@ impl Iterator for BlockingBatchReader {
     type Item = Result<RecordBatch, arrow_schema::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if RT.forked() {
+            return Some(Err(forked_error()));
+        }
         RT.runtime
             .block_on(self.stream.next())
             .map(|r| r.map_err(|e| arrow_schema::ArrowError::ExternalError(Box::new(e))))
@@ -942,6 +958,10 @@ struct DeadlineBatchReader {
     finished: bool,
 }
 
+fn forked_error() -> arrow_schema::ArrowError {
+    arrow_schema::ArrowError::ExternalError(Box::new(std::io::Error::other(FORKED_MESSAGE)))
+}
+
 fn stream_timeout_error() -> arrow_schema::ArrowError {
     arrow_schema::ArrowError::ExternalError(Box::new(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
@@ -955,6 +975,9 @@ impl Iterator for DeadlineBatchReader {
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished {
             return None;
+        }
+        if RT.forked() {
+            return Some(Err(forked_error()));
         }
         let result = RT.runtime.block_on(async {
             let mut state = self.state.lock().await;

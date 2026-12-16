@@ -14,12 +14,18 @@
 
 use futures::Future;
 use pyo3::{
-    exceptions::{PyTimeoutError, PyValueError},
+    exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     PyResult, Python,
 };
 use std::time::Duration;
 
 pub(crate) const QUERY_TIMEOUT_MESSAGE: &str = "Query timeout exceeded";
+
+/// A forked child inherits the runtime but none of its worker threads, so a query there would
+/// wait forever on work no thread runs.
+pub(crate) const FORKED_MESSAGE: &str = "lance_csr ran in this process before it forked, so it \
+    can't run in the child: start workers with the 'spawn' or 'forkserver' method, or create \
+    engines only in the workers";
 
 /// One absolute deadline shared by planning, execution and all streamed reads.
 #[derive(Clone, Copy)]
@@ -73,6 +79,8 @@ pub const SIGNAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from
 /// The methods also make sure that the GIL is released before spawning the task.
 pub struct BackgroundExecutor {
     pub runtime: tokio::runtime::Runtime,
+    /// The process that built `runtime`.
+    pid: u32,
 }
 
 impl BackgroundExecutor {
@@ -85,7 +93,15 @@ impl BackgroundExecutor {
             .build()
             .expect("Creating Tokio runtime");
 
-        Self { runtime }
+        Self {
+            runtime,
+            pid: std::process::id(),
+        }
+    }
+
+    /// Whether this is a forked child of the process that built the runtime.
+    pub(crate) fn forked(&self) -> bool {
+        std::process::id() != self.pid
     }
 
     /// Block on a future and wait for it to complete.
@@ -116,6 +132,9 @@ impl BackgroundExecutor {
     where
         F::Output: Send,
     {
+        if self.forked() {
+            return Err(PyRuntimeError::new_err(FORKED_MESSAGE));
+        }
         deadline.check()?;
         let future = lance_csr::query::with_execution_deadline(deadline.instant(), future);
         let future = Self::result_or_interrupt(future, deadline);

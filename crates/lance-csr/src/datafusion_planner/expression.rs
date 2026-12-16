@@ -309,11 +309,20 @@ pub(crate) fn to_df_value_expr(expr: &ValueExpression) -> Expr {
                     }
                     super::scalar_functions::call(name, args)
                 }
-                // list[i] (0-based in Cypher, 1-based in DataFusion's array_element).
-                "__index" => datafusion::functions_nested::expr_fn::array_element(
-                    to_df_value_expr(&args[0]),
-                    to_df_value_expr(&args[1]) + lit(1_i64),
-                ),
+                // list[i] is 0-based in Cypher and 1-based in DataFusion's array_element. Both
+                // count a negative index from the end (-1 is the last), so only shift i >= 0.
+                "__index" => {
+                    let i = to_df_value_expr(&args[1]);
+                    let index = Expr::Case(datafusion::logical_expr::Case::new(
+                        None,
+                        vec![(Box::new(i.clone().lt(lit(0_i64))), Box::new(i.clone()))],
+                        Some(Box::new(i + lit(1_i64))),
+                    ));
+                    datafusion::functions_nested::expr_fn::array_element(
+                        to_df_value_expr(&args[0]),
+                        index,
+                    )
+                }
                 // date_part('month', d): the part name is a string literal, as in Kuzu and SQL.
                 "date_part" => datafusion::functions::datetime::expr_fn::date_part(
                     to_df_value_expr(&args[0]),

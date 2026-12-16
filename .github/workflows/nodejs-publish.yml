@@ -8,9 +8,9 @@
 # aren't listed: every version bump edits them, and a bump shouldn't build release binaries.
 # A release builds and tests every package before publishing, so it needs no separate dry
 # run; see RELEASE.md. A published GitHub release (tag vX.Y.Z) publishes to npm after every build and
-# test passes, through npm trusted publishing and the protected `npm` environment; so does
-# a manual run with mode=release. mode=dry_run builds and tests only. This runs alongside
-# python-publish.yml, from the same release.
+# test passes and PyPI has the same version, through npm trusted publishing and the protected
+# `npm` environment; so does a manual run with mode=release. mode=dry_run builds and tests
+# only. This runs alongside python-publish.yml, from the same release.
 name: Node.js Publish
 
 on:
@@ -236,6 +236,7 @@ jobs:
       github.event_name == 'release' ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'release')
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     environment:
       name: npm
       url: https://www.npmjs.com/package/lance-csr
@@ -247,14 +248,27 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: nodejs/package.json
+      # A manual mode=release run checks the tag it was started on, as a release does.
       - name: Check the release tag matches the package version
-        if: github.event_name == 'release'
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           version=$(node -p 'require("./nodejs/package.json").version')
           test "$TAG" = "v$version" || {
             echo "Release tag $TAG does not match version $version"; exit 1; }
+      # python-publish.yml publishes to PyPI, then crates.io, only once every wheel test
+      # passes. Waiting for PyPI keeps npm from getting a version the other registries never
+      # do. If this times out because PyPI failed, rerun this job once PyPI has the release.
+      - name: Wait for PyPI to have this version
+        run: |
+          version=$(node -p 'require("./nodejs/package.json").version')
+          for _ in $(seq 60); do
+            if curl -sfo /dev/null "https://pypi.org/pypi/lance-csr/$version/json"; then
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "PyPI doesn't have lance-csr $version after an hour"; exit 1
       # npm 11.5.1 or newer publishes through trusted publishing (OIDC), with provenance.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -3,6 +3,9 @@
 
 """Container parameters share literal semantics without losing integer IDs."""
 
+from decimal import Decimal
+from fractions import Fraction
+
 import pyarrow as pa
 import pytest
 from lance_csr import CypherEngine, CypherQuery, GraphConfig
@@ -106,3 +109,15 @@ def test_recursive_container_is_rejected(engine):
     values.append(values)
     with pytest.raises(ValueError, match="nesting|cyclic"):
         engine.execute("RETURN $v AS v", {"v": values})
+
+
+@pytest.mark.parametrize("value", [Decimal("12345678901234567.89"), Fraction(1, 3)])
+def test_exact_numbers_are_not_silently_rounded(engine, value):
+    with pytest.raises(ValueError, match="Unsupported parameter type"):
+        engine.execute("RETURN $v AS v", {"v": value})
+
+
+def test_numpy_floats_are_floats(engine):
+    np = pytest.importorskip("numpy")
+    result = engine.execute("RETURN $v AS v", {"v": np.float32(0.5)})
+    assert result.to_pylist() == [{"v": 0.5}]

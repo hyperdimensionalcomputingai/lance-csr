@@ -235,25 +235,23 @@ pub(crate) fn bind_plan_parameters(
 pub(crate) fn scalar_values(
     parameters: &HashMap<String, serde_json::Value>,
 ) -> Option<HashMap<String, datafusion::common::ScalarValue>> {
-    use datafusion::common::ScalarValue;
     parameters
         .iter()
-        .map(|(name, value)| {
-            let value = match value {
-                serde_json::Value::Null => ScalarValue::Null,
-                serde_json::Value::Bool(value) => ScalarValue::Boolean(Some(*value)),
-                serde_json::Value::String(value) => ScalarValue::Utf8(Some(value.clone())),
-                serde_json::Value::Number(value) if value.is_i64() => {
-                    ScalarValue::Int64(value.as_i64())
-                }
-                serde_json::Value::Number(value) if value.is_f64() => {
-                    ScalarValue::Float64(value.as_f64())
-                }
-                _ => return None,
-            };
-            Some((name.clone(), value))
-        })
+        .map(|(name, value)| Some((name.clone(), scalar_value(value)?)))
         .collect()
+}
+
+/// A parameter as a scalar, or `None` for a list, a map or an integer above `i64::MAX`.
+pub(crate) fn scalar_value(value: &serde_json::Value) -> Option<datafusion::common::ScalarValue> {
+    use datafusion::common::ScalarValue;
+    Some(match value {
+        serde_json::Value::Null => ScalarValue::Null,
+        serde_json::Value::Bool(value) => ScalarValue::Boolean(Some(*value)),
+        serde_json::Value::String(value) => ScalarValue::Utf8(Some(value.clone())),
+        serde_json::Value::Number(value) if value.is_i64() => ScalarValue::Int64(value.as_i64()),
+        serde_json::Value::Number(value) if value.is_f64() => ScalarValue::Float64(value.as_f64()),
+        _ => return None,
+    })
 }
 
 /// Execution strategy for Cypher queries
