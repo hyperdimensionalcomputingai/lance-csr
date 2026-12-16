@@ -43,7 +43,9 @@ pub(crate) fn graph_error(err: GraphError) -> Error {
         | GraphError::ConfigError { .. }
         | GraphError::PlanError { .. }
         | GraphError::InvalidPattern { .. } => "InvalidArgument",
-        GraphError::UnsupportedFeature { .. } => "NotImplemented",
+        GraphError::UnsupportedFeature { .. } | GraphError::UnsupportedClause { .. } => {
+            "NotImplemented"
+        }
         _ => "Runtime",
     };
     coded(code, err)

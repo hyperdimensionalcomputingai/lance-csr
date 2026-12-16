@@ -195,7 +195,7 @@ pub(crate) fn graph_error_to_pyerr(err: RustGraphError) -> PyErr {
         | RustGraphError::ConfigError { .. }
         | RustGraphError::PlanError { .. }
         | RustGraphError::InvalidPattern { .. } => PyValueError::new_err(err.to_string()),
-        RustGraphError::UnsupportedFeature { .. } => {
+        RustGraphError::UnsupportedFeature { .. } | RustGraphError::UnsupportedClause { .. } => {
             PyNotImplementedError::new_err(err.to_string())
         }
         _ => PyRuntimeError::new_err(err.to_string()),

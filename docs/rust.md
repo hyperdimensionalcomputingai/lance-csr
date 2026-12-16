@@ -126,6 +126,7 @@ different exception depending on the variant:
 | `ConfigError` | Bad graph configuration, no datasets, or a configured column is missing | `ValueError` |
 | `PlanError`, `InvalidPattern` | The query can't be planned against the configuration | `ValueError` |
 | `UnsupportedFeature` | Valid Cypher that lance-csr doesn't support | `NotImplementedError` |
+| `UnsupportedClause` | A write clause (`CREATE`, `SET`, `DELETE` and so on) or `CALL`. `clause` names it, and `line` and `column` give its position | `NotImplementedError` |
 | `ExecutionError`, `DataFusion`, `LanceCore`, `Arrow` | Opening, scanning or executing failed | `RuntimeError` |
 
 ## Async runtimes and cancellation

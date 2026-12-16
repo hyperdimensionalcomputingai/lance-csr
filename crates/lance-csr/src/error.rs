@@ -39,6 +39,24 @@ pub enum GraphError {
     #[snafu(display("Unsupported Cypher feature: {feature}"))]
     UnsupportedFeature { feature: String, location: Location },
 
+    /// A valid Cypher clause lance-csr doesn't run: a write clause such as `CREATE` or `SET`, or
+    /// `CALL`. `line` and `column` (1-based, in characters) point at the clause.
+    #[snafu(display(
+        "Unsupported Cypher feature: {clause} (line {line}, column {column}). {}",
+        if clause == "CALL" {
+            "lance-csr doesn't run CALL subqueries or procedures."
+        } else {
+            "lance-csr runs read-only queries."
+        }
+    ))]
+    UnsupportedClause {
+        /// The clause keyword in upper case, such as `CREATE`, `DETACH DELETE` or `CALL`.
+        clause: String,
+        line: usize,
+        column: usize,
+        location: Location,
+    },
+
     /// Invalid graph pattern
     #[snafu(display("Invalid graph pattern: {message}"))]
     InvalidPattern { message: String, location: Location },
