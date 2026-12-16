@@ -71,6 +71,9 @@ class SqlQuery:
 
         Raises
         ------
+        ValueError
+            If the query is invalid or isn't a read query (`CREATE`, `INSERT`, `COPY`
+            or `SET`).
         RuntimeError
             If the query fails.
         """
@@ -91,6 +94,8 @@ class SqlQuery:
 
         Raises
         ------
+        ValueError
+            If the query is invalid or isn't a read query.
         RuntimeError
             If planning fails.
         """

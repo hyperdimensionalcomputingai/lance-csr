@@ -271,10 +271,10 @@ jobs:
           persist-credentials: false
           sparse-checkout: python/pyproject.toml
 
+      # A manual mode=release run checks the tag it was started on, as a release does.
       - name: Check the release tag matches the package version
-        if: github.event_name == 'release'
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           version=$(grep -m1 '^version = ' python/pyproject.toml | cut -d'"' -f2)
           test "$TAG" = "v$version" || {
@@ -311,6 +311,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the release tag matches the crate version
+        env:
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          version=$(grep -m1 '^version = ' crates/lance-csr/Cargo.toml | cut -d'"' -f2)
+          test "$TAG" = "v$version" || {
+            echo "Release tag $TAG does not match crate version $version"; exit 1; }
       - name: Install build dependencies
         run: |
           sudo apt-get update

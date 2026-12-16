@@ -16,8 +16,9 @@ class DirNamespace:
     it. This is the simplest kind, and the layout of a LanceDB database, locally or on
     an object store. Pass it to [`CypherEngine`][lance_csr.CypherEngine] in place of the
     `datasets` dict, or to `CypherQuery.execute_with_namespace`, and each node label and
-    relationship type is opened as the table of that name. See [Directory
-    namespaces](lance.md#directory-namespaces).
+    relationship type is opened as the table of that name. A name containing `/` or
+    `\\`, or equal to `.` or `..`, raises an error instead of opening a table outside
+    `base_uri`. See [Directory namespaces](lance.md#directory-namespaces).
 
     Parameters
     ----------

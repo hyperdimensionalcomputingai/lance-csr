@@ -163,7 +163,7 @@ fn target_bounds(values: impl Iterator<Item = u64>) -> Option<(i64, i64)> {
 }
 
 /// Estimated allocated bytes of a `Sources::Ranges` hash map (`hashbrown` buckets × 17 B).
-fn ranges_bytes(keys: usize) -> usize {
+pub(crate) fn ranges_bytes(keys: usize) -> usize {
     let min_buckets = keys.saturating_mul(8).div_ceil(7).max(8);
     let buckets = min_buckets
         .checked_next_power_of_two()

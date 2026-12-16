@@ -1065,9 +1065,7 @@ impl SemanticAnalyzer {
         self.expression_types = kept_types;
         // Validate ORDER BY within WITH if present
         if let Some(order_by) = &with_clause.order_by {
-            for item in &order_by.items {
-                self.analyze_value_expression(&item.expression)?;
-            }
+            self.analyze_order_by_clause(order_by)?;
         }
         if let Some(where_clause) = &with_clause.where_clause {
             self.analyze_where_clause(where_clause)?;
@@ -1078,6 +1076,15 @@ impl SemanticAnalyzer {
     /// Analyze ORDER BY clause
     fn analyze_order_by_clause(&mut self, order_by: &OrderByClause) -> Result<()> {
         for item in &order_by.items {
+            // The planner lowers these into operators only for projected items, not sort keys.
+            if crate::ast::needs_relational_evaluation(&item.expression) {
+                return Err(GraphError::UnsupportedFeature {
+                    feature: "comprehensions, pattern expressions and EXISTS in ORDER BY; \
+                              project the value with an alias and order by the alias"
+                        .to_string(),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                });
+            }
             self.analyze_value_expression(&item.expression)?;
         }
         Ok(())

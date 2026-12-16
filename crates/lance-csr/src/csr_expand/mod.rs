@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
-use arrow::compute::cast;
+use arrow::compute::{cast, cast_with_options, CastOptions};
 use arrow::datatypes::{DataType, Int64Type};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
@@ -57,8 +57,8 @@ pub use adjacency::{
     edge_changes, Adjacency, AdjacencyCatalog, EdgeChanges, Neighbors, RemovedRows,
 };
 pub(crate) use adjacency::{
-    edge_changes_since, endpoint_fields, AdjacencyScratch, DirectionLayout, EndpointFields,
-    NeighborPosition, PersistedArray, PersistedDirection, PersistedSources,
+    edge_changes_since, endpoint_fields, ranges_bytes, AdjacencyScratch, DirectionLayout,
+    EndpointFields, NeighborPosition, PersistedArray, PersistedDirection, PersistedSources,
 };
 #[cfg(test)]
 use adjacency::{wants_bitmap, BITMAP_MIN_SOURCES};
@@ -111,8 +111,16 @@ mod csr_memory_probe;
 use crate::error::{GraphError, Result};
 
 fn int64_values(array: &ArrayRef, label: &str) -> Result<Int64Array> {
-    let array = cast(array, &DataType::Int64)
-        .map_err(|e| exec_error(format!("{} is not an integer: {}", label, e)))?;
+    // Not the safe cast: a value that doesn't fit (a UInt64 above i64::MAX) errors, not null.
+    let array = cast_with_options(
+        array,
+        &DataType::Int64,
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| exec_error(format!("{} is not an integer: {}", label, e)))?;
     Ok(array.as_primitive::<Int64Type>().clone())
 }
 

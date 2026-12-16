@@ -56,8 +56,8 @@ export class SqlQuery {
    * Run the query.
    *
    * @param datasets - The tables, keyed by the names the query uses.
-   * @throws {@link LanceCsrError} with code `InvalidArgument` if the query is invalid, or
-   * `Runtime` if execution fails.
+   * @throws {@link LanceCsrError} with code `InvalidArgument` if the query is invalid or
+   * isn't a read query (`CREATE`, `INSERT`, `COPY` or `SET`), or `Runtime` if execution fails.
    */
   async execute(datasets: Record<string, Dataset>): Promise<Table> {
     const inputs = datasetInputs(datasets);

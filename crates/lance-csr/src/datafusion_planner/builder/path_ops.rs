@@ -274,6 +274,11 @@ impl DataFusionPlanner {
             location: snafu::Location::new(file!(), line!(), column!()),
         };
         let catalog = self.get_catalog()?;
+        if path.shortest.is_some() {
+            for kind in path.segments.iter().flat_map(|s| &s.relationship.types) {
+                self.require_integer_shortest_path_keys(kind)?;
+            }
+        }
         let input = self.build_operator(ctx, input)?;
         if !node_values && path.needs_trail_across_segments() {
             return self.build_overlapping_trail(ctx, &input, path);

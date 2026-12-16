@@ -72,6 +72,16 @@ impl LanceNamespace for DirNamespace {
         }
 
         let table_name = &id[0];
+        // A name is one path segment: `../other` or `a/b` would open a table outside the root.
+        if table_name.is_empty()
+            || table_name.contains(['/', '\\'])
+            || table_name == "."
+            || table_name == ".."
+        {
+            return Err(NamespaceError::invalid_input(format!(
+                "DirNamespace table names can't be empty or contain a path separator, got {table_name:?}"
+            )));
+        }
         let location = format!("{}/{}.lance", self.base_uri, table_name);
 
         let mut response = DescribeTableResponse::new();
@@ -85,6 +95,23 @@ impl LanceNamespace for DirNamespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn describe_table_refuses_names_outside_the_root() {
+        let namespace = DirNamespace::new("/data/tenant_a");
+        for name in ["../tenant_b/person", "a/b", "a\\b", "..", ".", ""] {
+            let mut request = DescribeTableRequest::new();
+            request.id = Some(vec![name.to_string()]);
+            assert!(namespace.describe_table(request).await.is_err(), "{name:?}");
+        }
+        let mut request = DescribeTableRequest::new();
+        request.id = Some(vec!["Device Type..v2".to_string()]);
+        let response = namespace.describe_table(request).await.unwrap();
+        assert_eq!(
+            response.location.as_deref(),
+            Some("/data/tenant_a/Device Type..v2.lance")
+        );
+    }
 
     #[tokio::test]
     async fn describe_table_returns_clean_location() {

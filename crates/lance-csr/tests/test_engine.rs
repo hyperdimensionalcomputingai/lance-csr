@@ -1013,3 +1013,123 @@ async fn collect_typed_relationship() {
         }
     }
 }
+
+/// The search compares keys as i64 and stops at the shortest depth, so string keys and a
+/// minimum above 1 are refused instead of silently matching nothing.
+#[tokio::test]
+async fn shortest_path_refuses_string_keys_and_long_minimums() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+    let users = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(StringArray::from(vec!["u1", "u2", "u3"]))],
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("src_id", DataType::Utf8, false),
+        Field::new("dst_id", DataType::Utf8, false),
+    ]));
+    let follows = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["u1", "u2"])),
+            Arc::new(StringArray::from(vec!["u2", "u3"])),
+        ],
+    )
+    .unwrap();
+    let sources = HashMap::from([
+        ("Person".to_string(), EngineSource::Arrow(users)),
+        ("KNOWS".to_string(), EngineSource::Arrow(follows)),
+    ]);
+    let engine = CypherEngine::new(config(), sources, false).await.unwrap();
+    for returned in ["length(p) AS l", "nodes(p) AS ns"] {
+        let query = format!(
+            "MATCH p=shortestPath((a:Person {{id: 'u1'}})-[:KNOWS*]->(b:Person {{id: 'u3'}})) \
+             RETURN {returned}"
+        );
+        let err = engine.execute(&query, HashMap::new()).await.unwrap_err();
+        assert!(
+            matches!(err, GraphError::UnsupportedFeature { .. })
+                && err.to_string().contains("non-integer key"),
+            "{returned}: {err}"
+        );
+    }
+
+    // 1 -> 2 directly, and 1 -> 3 -> 4 -> 2: a minimum of 2 would have to skip the first.
+    let sources = HashMap::from([
+        ("Person".to_string(), EngineSource::Arrow(people())),
+        (
+            "KNOWS".to_string(),
+            EngineSource::Arrow(knows(&[(1, 2), (1, 3), (3, 4), (4, 2)])),
+        ),
+    ]);
+    let engine = CypherEngine::new(config(), sources, false).await.unwrap();
+    let err = engine
+        .execute(
+            "MATCH p=shortestPath((a:Person {id: 1})-[:KNOWS*2..5]->(b:Person {id: 2})) \
+             RETURN length(p) AS l",
+            HashMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("minimum length above 1"), "{err}");
+    let batch = engine
+        .execute(
+            "MATCH p=shortestPath((a:Person {id: 1})-[:KNOWS*1..5]->(b:Person {id: 2})) \
+             RETURN b.name AS name",
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&batch), ["Bob"]);
+}
+
+#[tokio::test]
+async fn list_indexes_count_negative_positions_from_the_end() {
+    let sources = HashMap::from([
+        ("Person".to_string(), EngineSource::Arrow(people())),
+        ("KNOWS".to_string(), EngineSource::Arrow(knows(&[(1, 2)]))),
+    ]);
+    let engine = CypherEngine::new(config(), sources, false).await.unwrap();
+    let batch = engine
+        .execute(
+            "RETURN [10, 20, 30][0] AS a, [10, 20, 30][2] AS b, [10, 20, 30][3] AS c, \
+             [10, 20, 30][-1] AS d, [10, 20, 30][-3] AS e, [10, 20, 30][-4] AS f",
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    let value = |name: &str| {
+        let column = batch.column_by_name(name).unwrap();
+        let column = arrow::compute::cast(column, &DataType::Int64).unwrap();
+        let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+        column.is_valid(0).then(|| column.value(0))
+    };
+    let got: Vec<_> = ["a", "b", "c", "d", "e", "f"].map(value).into();
+    assert_eq!(got, [Some(10), Some(30), None, Some(30), Some(10), None]);
+}
+
+#[tokio::test]
+async fn order_by_a_comprehension_is_an_error_not_a_panic() {
+    let sources = HashMap::from([
+        ("Person".to_string(), EngineSource::Arrow(people())),
+        ("KNOWS".to_string(), EngineSource::Arrow(knows(&[(1, 2)]))),
+    ]);
+    let engine = CypherEngine::new(config(), sources, false).await.unwrap();
+    for query in [
+        "MATCH (n:Person) RETURN n.name AS name ORDER BY size([x IN [1, 2, 3] WHERE x > n.id])",
+        "MATCH (n:Person) WITH n ORDER BY size([(n)-[:KNOWS]->(m) | m]) RETURN n.name AS name",
+        "MATCH (n:Person) RETURN n.name AS name ORDER BY exists((n)-[:KNOWS]->())",
+    ] {
+        let err = engine.execute(query, HashMap::new()).await.unwrap_err();
+        assert!(err.to_string().contains("in ORDER BY"), "{query}: {err}");
+    }
+    let batch = engine
+        .execute(
+            "MATCH (n:Person) RETURN n.name AS name, size([x IN [1, 2, 3] WHERE x > n.id]) AS s \
+             ORDER BY s, name",
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&batch), ["Carol", "David", "Bob", "Alice"]);
+}

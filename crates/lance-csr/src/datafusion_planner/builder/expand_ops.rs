@@ -646,6 +646,53 @@ impl DataFusionPlanner {
         ))
     }
 
+    /// shortestPath searches over `i64` keys: a string or float key would cast to null and
+    /// silently match nothing, so its relationship and end-node keys must be integers.
+    pub(crate) fn require_integer_shortest_path_keys(&self, rel_type: &str) -> Result<()> {
+        let rel_map = self.get_relationship_mapping(rel_type)?;
+        let catalog = self.get_catalog()?;
+        let mut keys = Vec::new();
+        if let Some(source) = catalog.relationship_source(rel_map.table_name()) {
+            let schema = source.schema();
+            for name in [&rel_map.source_id_field, &rel_map.target_id_field] {
+                keys.push((schema.clone(), name.clone()));
+            }
+        }
+        for label in [&rel_map.source_label, &rel_map.target_label]
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(mapping), Some(source)) = (
+                self.config.get_node_mapping(label),
+                catalog.node_source(label),
+            ) {
+                keys.push((source.schema(), mapping.id_field.clone()));
+            }
+        }
+        for (schema, name) in keys {
+            let Some(field) = schema
+                .fields()
+                .iter()
+                .find(|f| f.name().eq_ignore_case(&name))
+            else {
+                continue;
+            };
+            let data_type = field.data_type();
+            if !crate::csr_expand::is_supported_id_type(data_type)
+                && *data_type != arrow_schema::DataType::UInt64
+            {
+                return Err(crate::error::GraphError::UnsupportedFeature {
+                    feature: format!(
+                        "shortestPath over the non-integer key '{name}' ({data_type}); \
+                         it needs integer node keys"
+                    ),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// A [`crate::shortest_path::ShortestPathNode`] over `input`: the CSR when the engine has
     /// one for this type and direction, else a scan of the relationship's endpoint columns.
     #[allow(clippy::too_many_arguments)]
@@ -664,6 +711,7 @@ impl DataFusionPlanner {
         use crate::shortest_path::{SearchDirection, ShortestPathNode, ShortestPathSpec};
         use datafusion::logical_expr::Extension;
 
+        self.require_integer_shortest_path_keys(rel_type)?;
         let input_plan = self.build_operator(ctx, input)?;
         let rel_map = self.get_relationship_mapping(rel_type)?;
         let table = rel_map.table_name();

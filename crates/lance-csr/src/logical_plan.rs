@@ -2055,6 +2055,15 @@ impl<'a> LogicalPlanner<'a> {
         if rel.variable.is_some() || !rel.properties.is_empty() {
             return Err(unsupported("with a relationship variable or properties"));
         }
+        // The search stops at the shortest depth, so a longer minimum would drop real paths.
+        if rel
+            .length
+            .as_ref()
+            .and_then(|l| l.min)
+            .is_some_and(|min| min > 1)
+        {
+            return Err(unsupported("with a minimum length above 1"));
+        }
         let mut plan = base;
         let mut ends = Vec::with_capacity(2);
         for node in [&path.start_node, &segment.end_node] {

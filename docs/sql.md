@@ -27,11 +27,14 @@ print(result.to_pylist())  # [{'name': 'Bob', 'age': 34}]
 | `explain(datasets)` | The DataFusion logical and physical plans, as text. |
 | `sql()` | The query text. |
 
+Like `SqlEngine`, `SqlQuery` runs only read queries: `CREATE`, `INSERT`, `COPY` and `SET` raise `ValueError`
+before anything runs, so a query can't write files or register new tables.
+
 ## `SqlEngine`: many queries
 
 `SqlEngine` registers the datasets once and keeps them for every query. Lance datasets are scanned in place,
 pinned to the version passed in, with the query's columns and filters pushed into the scan; PyArrow tables are
-held in memory. `$name` parameters take their values from a dict, as in Cypher:
+held in memory. `$name` parameters take their values from a dict and ignore case, as in Cypher:
 
 ```python
 engine = SqlEngine(datasets)
@@ -109,7 +112,7 @@ print(engine.execute("""
 Inside `GRAPH_TABLE`, the `MATCH` pattern, the `WHERE` condition and the `COLUMNS` list are Cypher with SQL's
 quoting: the clause behaves like `MATCH ... WHERE ... RETURN <columns>`, so any pattern supported by
 `CypherEngine.execute` works here, and output columns take their `AS` aliases. One `params` dict serves the SQL
-and every pattern. Only the
+and every pattern, and a list for a pattern doesn't stop the scalar values binding in the SQL. Only the
 clause's shape comes from SQL/PGQ. There is no `CREATE PROPERTY GRAPH`: the graph is the engine's `GraphConfig`,
 and a graph name before `MATCH` is accepted and ignored. `graph_table('<Cypher query>')` is the same table written
 as a function call. Without a `config`, `GRAPH_TABLE` raises `ValueError`.
