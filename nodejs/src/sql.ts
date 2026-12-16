@@ -7,7 +7,12 @@
 import type { Table } from "apache-arrow";
 import * as native from "../native.js";
 import { GraphConfig } from "./config.ts";
-import type { CypherEngine, ExecuteOptions, ExplainOptions } from "./cypher.ts";
+import {
+  CypherEngine,
+  type ExecuteOptions,
+  type ExplainOptions,
+  RecordBatchStream,
+} from "./cypher.ts";
 import {
   type Dataset,
   type Parameter,
@@ -152,8 +157,7 @@ export class SqlEngine {
    * snapshot it holds.
    */
   static fromEngine(engine: CypherEngine): SqlEngine {
-    // Checked structurally: importing CypherEngine here would make the modules circular.
-    if (typeof (engine as { _inner?: unknown })?._inner !== "function") {
+    if (!(engine instanceof CypherEngine)) {
       throw new TypeError("engine must be a CypherEngine");
     }
     return new SqlEngine(native.SqlEngine.fromEngine(engine._inner()));
@@ -161,6 +165,8 @@ export class SqlEngine {
 
   /**
    * Run a SQL query and return the whole result.
+   *
+   * The result is held in memory; use {@link SqlEngine.executeBatches} for large outputs.
    *
    * @param sql - The SQL query.
    * @param params - Values for `$name` parameters, as for `CypherEngine.execute`.
@@ -176,6 +182,31 @@ export class SqlEngine {
     const json = parametersJson(params);
     const timeout = timeoutOption(options.timeoutMs);
     return toTable(await call(() => this.#inner.execute(sql, json, timeout)));
+  }
+
+  /**
+   * Run a SQL query and stream the result as Arrow record batches.
+   *
+   * Batches are computed as they are read. Scans, filters and projections stream with
+   * bounded memory; joins, sorts and aggregations may still buffer. The stream keeps its
+   * snapshot alive, so a concurrent `checkoutLatest` doesn't affect it. Planning errors
+   * reject here; execution errors reject when reading. Breaking out of `for await`, or
+   * calling {@link RecordBatchStream.close}, cancels the remaining work.
+   *
+   * @param sql - The SQL query, as for {@link SqlEngine.execute}.
+   * @param params - Values for `$name` parameters, as for {@link SqlEngine.execute}.
+   * @param options - `timeoutMs`: milliseconds for the whole query, including pauses
+   * between reads.
+   * @returns The result, one batch at a time.
+   */
+  async executeBatches(
+    sql: string,
+    params?: Record<string, Parameter> | null,
+    options: ExecuteOptions = {},
+  ): Promise<RecordBatchStream> {
+    const json = parametersJson(params);
+    const timeout = timeoutOption(options.timeoutMs);
+    return new RecordBatchStream(await call(() => this.#inner.executeBatches(sql, json, timeout)));
   }
 
   /**

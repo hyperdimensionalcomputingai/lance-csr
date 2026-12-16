@@ -174,3 +174,55 @@ def test_timeout():
     with pytest.raises(ValueError):
         engine.execute("SELECT 1", timeout=-1)
     assert engine.execute("SELECT 1 AS n", timeout=5).to_pylist() == [{"n": 1}]
+
+
+def test_execute_batches_streams_and_stops_early(tmp_path):
+    big = pa.table({"id": list(range(20_000)), "val": list(range(20_000))})
+    ds = lance.write_dataset(big, tmp_path / "big.lance")
+    engine = SqlEngine({"big": ds})
+
+    reader = engine.execute_batches("SELECT id, val FROM big")
+    assert isinstance(reader, pa.RecordBatchReader)
+    assert reader.schema.names == ["id", "val"]
+    table = reader.read_all()
+    assert table.num_rows == 20_000
+
+    # Stopping early closes the reader without reading the rest.
+    with engine.execute_batches("SELECT id FROM big") as early:
+        first = early.read_next_batch()
+        assert 0 < first.num_rows < 20_000
+
+    # Read-only checks run before returning a reader.
+    with pytest.raises(ValueError):
+        engine.execute_batches("CREATE TABLE t AS SELECT 1")
+
+
+def test_execute_batches_with_graph_table_params_and_timeout(datasets):
+    engine = SqlEngine(datasets, CONFIG, use_csr=True)
+    reader = engine.execute_batches(
+        FRIENDS_OF_FRIENDS, {"max_age": 40, "MIN_AGE": 28}, timeout=5
+    )
+    assert reader.read_all().to_pylist() == [
+        {"a": "Alice", "c": "Carol", "age": 29},
+        {"a": "Alice", "c": "Dan", "age": 42},
+        {"a": "Bob", "c": "Dan", "age": 42},
+    ]
+    with pytest.raises(TimeoutError):
+        engine.execute_batches(
+            FRIENDS_OF_FRIENDS, {"max_age": 40, "min_age": 0}, timeout=0
+        )
+    with pytest.raises(ValueError):
+        engine.execute_batches("SELECT 1", timeout=-1)
+
+    # A deadline expiring while iterating stops the stream and raises ArrowInvalid.
+    big = pa.table({"x": list(range(2000))})
+    slow = SqlEngine({"a": big, "b": big, "c": big})
+    started = time.monotonic()
+    with pytest.raises((TimeoutError, pa.ArrowInvalid), match="Query timeout exceeded"):
+        with slow.execute_batches(
+            "SELECT a.x FROM a JOIN b ON a.x < b.x JOIN c ON b.x < c.x",
+            timeout=0.2,
+        ) as timed:
+            for _ in timed:
+                pass
+    assert time.monotonic() - started < 5

@@ -14,7 +14,7 @@ from .dialect import SqlDialect
 __all__ = ["SqlDialect", "SqlEngine", "SqlQuery"]
 
 if TYPE_CHECKING:
-    from pyarrow import Table
+    from pyarrow import RecordBatchReader, Table
 
     from ._types import Dataset, Parameter
 
@@ -204,6 +204,9 @@ class SqlEngine:
     ) -> Table:
         """Run a SQL query against the registered datasets.
 
+        The result is held in memory; use
+        [`execute_batches`][lance_csr.SqlEngine.execute_batches] for large outputs.
+
         Parameters
         ----------
         sql : str
@@ -232,6 +235,51 @@ class SqlEngine:
             If execution fails.
         """
         return self._inner.execute(sql, params, timeout=timeout)
+
+    def execute_batches[ParameterT: Parameter](
+        self,
+        sql: str,
+        params: dict[str, ParameterT] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> RecordBatchReader:
+        """Run a SQL query and stream the result as Arrow record batches.
+
+        Batches are computed as the reader is iterated. Scans, filters and projections
+        stream with bounded memory; joins, sorts and aggregations may still buffer.
+        The reader keeps what it reads alive, so a concurrent `checkout_latest()` does
+        not affect it. Planning errors raise here; execution errors raise while reading.
+        Closing or dropping the reader cancels the remaining work.
+
+        Parameters
+        ----------
+        sql : str
+            The SQL query, as for [`execute`][lance_csr.SqlEngine.execute].
+        params : dict[str, Parameter] or None
+            Values for `$name` parameters, as for
+            [`execute`][lance_csr.SqlEngine.execute].
+        timeout : float or None
+            Keyword-only. Seconds for the whole query, including pauses between reads;
+            `None` means no deadline. See
+            [Query deadlines](running-queries.md#query-deadlines).
+
+        Returns
+        -------
+        pyarrow.RecordBatchReader
+            The result, one batch at a time.
+
+        Raises
+        ------
+        ValueError
+            If the query is invalid, would write, uses `GRAPH_TABLE` without a graph,
+            or a parameter has no value.
+        TimeoutError
+            If the deadline passes before the reader is returned. Reading after it
+            passes raises `pyarrow.ArrowInvalid` containing `Query timeout exceeded`.
+        RuntimeError
+            If planning fails.
+        """
+        return self._inner.execute_batches(sql, params, timeout=timeout)
 
     def explain[ParameterT: Parameter](
         self,

@@ -1645,6 +1645,27 @@ impl SqlEngine {
         record_batch_to_python_table(py, &result_batch)
     }
 
+    #[pyo3(signature = (sql, params = None, *, timeout = None))]
+    fn execute_batches(
+        &self,
+        py: Python,
+        sql: &str,
+        params: Option<&Bound<'_, PyDict>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        use arrow::pyarrow::IntoPyArrow;
+
+        let deadline = QueryDeadline::new(timeout)?;
+        deadline.check()?;
+        let params = python_params(params)?;
+        let stream = RT
+            .block_on_until(Some(py), deadline, self.inner.execute_stream(sql, params))?
+            .map_err(graph_error_to_pyerr)?;
+        deadline.check()?;
+        let reader = reader_with_deadline(stream, deadline);
+        Ok(reader.into_pyarrow(py)?.unbind())
+    }
+
     #[pyo3(signature = (sql, params = None, *, analyze = false))]
     fn explain(
         &self,

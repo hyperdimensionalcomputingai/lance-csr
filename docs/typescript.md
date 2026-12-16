@@ -233,7 +233,7 @@ method, so your editor shows the details on hover.
 | `query.variables()`, `node_labels()`, `relationship_types()`, `query_text()`, `parameters()` | `query.variables()`, `nodeLabels()`, `relationshipTypes()`, `queryText()`, `parameters()` |
 | `SqlEngine(datasets, config, use_csr=True)` | `await SqlEngine.create(datasets, { config, useCsr: true })` |
 | `SqlEngine.from_engine(engine)` | `SqlEngine.fromEngine(engine)` |
-| `engine.execute(sql, params, timeout=...)`, `explain(sql, params, analyze=...)` on `SqlEngine` | `await engine.execute(sql, params, { timeoutMs })`, `explain(sql, params, { analyze })` |
+| `engine.execute(sql, params, timeout=...)`, `execute_batches(sql, params, timeout=...)`, `explain(sql, params, analyze=...)` on `SqlEngine` | `await engine.execute(sql, params, { timeoutMs })`, `executeBatches(sql, params, { timeoutMs })`, `explain(sql, params, { analyze })` |
 | `SqlQuery(sql).execute(datasets)`, `.explain(datasets)` | `await new SqlQuery(sql).execute(datasets)`, `.explain(datasets)` |
 | `VectorSearch(column).query_vector(v).metric(m).top_k(k)` | `new VectorSearch(column).queryVector(v).metric(m).topK(k)` |
 | `.include_distance(False)`, `.distance_column_name(n)`, `.use_lance_index(True)` | `.includeDistance(false)`, `.distanceColumnName(n)`, `.useLanceIndex(true)` |

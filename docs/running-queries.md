@@ -134,8 +134,9 @@ not.
 
 ### Streaming with `execute_batches()` { #streaming }
 
-`execute()` holds the whole result table in memory. For large outputs, `execute_batches(query, params=None)`
-returns a `pyarrow.RecordBatchReader` that computes batches as you read them:
+`execute()` is the default and holds the whole result table in memory. For large outputs, or when you want to
+stop after reading the first few thousand rows, `execute_batches(query, params=None)` (available on both
+`CypherEngine` and `SqlEngine`) returns a `pyarrow.RecordBatchReader` that computes batches as you read them:
 
 ```python
 reader = engine.execute_batches("MATCH (p:Person) RETURN p.id AS id, p.name AS name")
@@ -157,7 +158,7 @@ print(rows)  # 4
 
 ### Query deadlines { #query-deadlines }
 
-Pass `timeout=5.0` (seconds) to `execute`, `execute_batches`, `CypherQuery.execute` or `SqlEngine.execute` to set
+Pass `timeout=5.0` (seconds) to `execute`, `execute_batches`, `CypherQuery.execute`, `SqlEngine.execute` or `SqlEngine.execute_batches` to set
 one deadline for planning, execution and, for streams, pauses between reads. The default is `None` (no deadline).
 
 ```python

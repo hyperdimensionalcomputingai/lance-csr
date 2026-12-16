@@ -162,6 +162,15 @@ Results come back as a [`pyarrow.Table`](https://arrow.apache.org/docs/python/ge
 so `to_pylist()`, `to_pydict()`, `to_pandas()` and Polars' `pl.from_arrow()` all work. In Rust, `execute`
 returns an Arrow `RecordBatch`, and in TypeScript an [apache-arrow](https://arrow.apache.org/docs/js/) `Table`.
 
+!!! tip "Streaming large results"
+
+    `execute()` is the default and loads the whole result into memory before returning. Both `CypherEngine`
+    and `SqlEngine` also have a streaming mode (`execute_batches()` in Python, `execute_stream()` in Rust,
+    `executeBatches()` in TypeScript) that yields Arrow record batches on demand. Use it over `execute()` when
+    a query can return millions of rows, when you want to process results as they arrive, or when you only
+    need the first few thousand rows and want closing or dropping the stream to cancel the rest of the scan.
+    See [Streaming with `execute_batches()`](running-queries.md#streaming).
+
 Pass values with `$parameters` instead of formatting them into the query string:
 
 === "Python"

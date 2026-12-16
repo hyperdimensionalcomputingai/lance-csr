@@ -225,6 +225,13 @@ class SqlEngine:
         *,
         timeout: float | None = None,
     ) -> Table: ...
+    def execute_batches(
+        self,
+        sql: str,
+        params: dict[str, _ParameterT] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> RecordBatchReader: ...
     def explain(
         self,
         sql: str,

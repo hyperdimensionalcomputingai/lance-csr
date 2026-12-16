@@ -1219,6 +1219,8 @@ execute(
 
 Run a SQL query and return the whole result.
 
+The result is held in memory; use [SqlEngine.executeBatches](#executebatches-1) for large outputs.
+
 ###### Parameters
 
 | Parameter | Type | Description |
@@ -1235,6 +1237,40 @@ Run a SQL query and return the whole result.
 
 [LanceCsrError](#lancecsrerror) with code `InvalidArgument` if the query is invalid,
 `Timeout` past `timeoutMs`, or `Runtime` if execution fails.
+
+<a id="executebatches-1"></a>
+
+##### executeBatches()
+
+```ts
+executeBatches(
+   sql, 
+   params?, 
+   options?
+): Promise<RecordBatchStream>;
+```
+
+Run a SQL query and stream the result as Arrow record batches.
+
+Batches are computed as they are read. Scans, filters and projections stream with
+bounded memory; joins, sorts and aggregations may still buffer. The stream keeps its
+snapshot alive, so a concurrent `checkoutLatest` doesn't affect it. Planning errors
+reject here; execution errors reject when reading. Breaking out of `for await`, or
+calling [RecordBatchStream.close](#close), cancels the remaining work.
+
+###### Parameters
+
+| Parameter | Type | Description |
+| ------ | ------ | ------ |
+| `sql` | `string` | The SQL query, as for [SqlEngine.execute](#execute-2). |
+| `params?` | `Record`\<`string`, [`Parameter`](#parameter)\> \| `null` | Values for `$name` parameters, as for [SqlEngine.execute](#execute-2). |
+| `options?` | [`ExecuteOptions`](#executeoptions) | `timeoutMs`: milliseconds for the whole query, including pauses between reads. |
+
+###### Returns
+
+`Promise`\<[`RecordBatchStream`](#recordbatchstream)\>
+
+The result, one batch at a time.
 
 <a id="explain-2"></a>
 
