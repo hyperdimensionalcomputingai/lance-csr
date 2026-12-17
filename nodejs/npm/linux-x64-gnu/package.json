@@ -1,6 +1,6 @@
 {
   "name": "lance-csr-linux-x64-gnu",
-  "version": "0.19.2",
+  "version": "0.20.0",
   "cpu": [
     "x64"
   ],
