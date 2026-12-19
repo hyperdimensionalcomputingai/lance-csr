@@ -108,8 +108,19 @@ Use Node.js 22 or later. Prebuilt binaries cover Linux x86-64 and aarch64 (glibc
 
 ### Multi-hop traversal over Arrow tables
 
-Maya met a few people at Maker Night, a small community of makers. She's into photography. Which fellow
-photographers can she reach through at most two friendships?
+Four people and the `KNOWS` relationships between them:
+
+```mermaid
+flowchart LR
+    maya["Maya<br/>age 29"] -- KNOWS --> nina["Nina<br/>age 32"]
+    maya -- KNOWS --> omar["Omar<br/>age 27"]
+    nina -- KNOWS --> pedro["Pedro<br/>age 35"]
+    classDef person fill:#FDF1E7,stroke:#E87516,stroke-width:2px,color:#292929
+    class maya,nina,omar,pedro person
+    linkStyle default stroke:#E87516,stroke-width:2px
+```
+
+Who over 30 can Maya reach in one or two hops?
 
 ```python
 import pyarrow as pa
@@ -117,37 +128,63 @@ from lance_csr import CypherEngine, GraphConfig
 
 tables = {
     "Person": pa.table({
-        "person_id": [1, 2, 3, 4, 5],
-        "name": ["Maya", "Nina", "Omar", "Pedro", "Leo"],
-        "interests": [["photography"], ["photography"], ["photography"], ["robotics"], ["robotics"]],
+        "person_id": [1, 2, 3, 4],
+        "name": ["Maya", "Nina", "Omar", "Pedro"],
+        "age": [29, 32, 27, 35],
     }),
-    # Maya is friends with Nina and Leo, Nina with Omar, and Omar with Pedro.
-    "FRIEND_OF": pa.table({"src_id": [1, 1, 2, 3], "dst_id": [2, 5, 3, 4]}),
+    "KNOWS": pa.table({"src_id": [1, 1, 2], "dst_id": [2, 3, 4]}),
 }
 config = (
     GraphConfig.builder()
     .node_table("Person", "person_id")
-    .rel_table("FRIEND_OF", "Person", "Person", "src_id", "dst_id")
+    .rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")
     .build()
 )
 engine = CypherEngine(config, tables, use_csr=True)
 query = """
-    MATCH (maya:Person {name: 'Maya'})-[:FRIEND_OF*1..2]-(p:Person)
-    WHERE 'photography' IN p.interests
-    RETURN DISTINCT p.name AS name
+    MATCH (maya:Person {name: 'Maya'})-[:KNOWS*1..2]->(p:Person)
+    WHERE p.age > 30
+    RETURN p.name AS name, p.age AS age
     ORDER BY name
 """
-print(engine.execute(query).to_pylist())  # [{'name': 'Nina'}, {'name': 'Omar'}]
+print(engine.execute(query).to_pylist())
+# [{'name': 'Nina', 'age': 32}, {'name': 'Pedro', 'age': 35}]
 ```
 
-Nina is Maya's friend and Omar is a friend of Nina's. Leo is reachable but into robotics, and Pedro is three
-friendships away.
+Maya reaches Nina and Omar in one hop and Pedro in two. Omar is 27, so the `WHERE` clause leaves him out.
 
 `GraphConfig` maps tables to the graph. `node_table("Person", "person_id")` says the `Person` table holds nodes
-keyed by `person_id`. `rel_table("FRIEND_OF", "Person", "Person", "src_id", "dst_id")` says each `FRIEND_OF` row
-links the `Person` in `src_id` to the `Person` in `dst_id`. The keys of `tables` must match these labels and
-relationship types. Each friendship is stored once, so the pattern `-[:FRIEND_OF*1..2]-` has no arrow and
-follows it in either direction.
+keyed by `person_id`. `rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` says each `KNOWS` row links the
+`Person` in `src_id` to the `Person` in `dst_id`. The keys of `tables` must match these labels and relationship
+types.
+
+### Lazy scans over Lance datasets
+
+Arrow tables live in memory. Lance datasets live on disk or in object storage, and lance-csr scans them lazily:
+each query reads only the columns and rows it needs, without loading the tables into memory first.
+
+With `pylance` installed, write the two Arrow tables from the first example to disk once.
+
+```python
+import lance
+
+lance.write_dataset(tables["Person"], "graph/Person.lance")
+lance.write_dataset(tables["KNOWS"], "graph/KNOWS.lance")
+```
+
+Open the graph with the same `config` and run the same query. `DirNamespace` opens each label or
+relationship type as `<name>.lance` in the directory, so `Person` reads `graph/Person.lance`. The directory can
+also be on object storage, such as `s3://bucket/graph`. With `persist_csr=True`, the first engine to open the
+graph saves the index inside `graph/KNOWS.lance`, and later engines load it instead of rebuilding it.
+
+```python
+from lance_csr import DirNamespace
+
+engine = CypherEngine(config, DirNamespace("graph"), use_csr=True, persist_csr=True)
+print(engine.execute(query).to_pylist())
+# [{'name': 'Nina', 'age': 32}, {'name': 'Pedro', 'age': 35}]
+print(engine.csr_stats()["KNOWS"]["update"])  # build on the first run, loaded afterwards
+```
 
 ### Graph algorithms with icebug
 
@@ -161,51 +198,31 @@ community detection and centrality. Algorithms that modify the graph need an
 [editable copy](https://lance-csr.hdclabs.ai/graph-algorithms/#running-algorithms-with-icebug).
 
 Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first). As an example, here's how
-to find who bridges the Maker Night friendships with betweenness centrality, which scores each person by how
-often they lie on the shortest paths between others. Friendships go both ways, so export the graph undirected.
+to run PageRank on the same graph.
 
 ```python
 import icebug as ib
 
-g = engine.export_graph(directed=False)
+g = engine.export_graph()
 graph = ib.Graph.fromCSR(
     n=g.num_nodes,
     directed=g.directed,
     out_indices=g.out_indices,
     out_indptr=g.out_indptr,
+    in_indices=g.in_indices,
+    in_indptr=g.in_indptr,
 )
-betweenness = ib.centrality.Betweenness(graph, normalized=True).run().scores()
-for key, score in zip(g.node_keys, betweenness):
+# Omar and Pedro have no outgoing relationships, so redistribute their rank across all nodes.
+pagerank = ib.centrality.PageRank(
+    graph, distributeSinks=ib.centrality.SinkHandling.DistributeSinks
+)
+for key, score in zip(g.node_keys, pagerank.run().scores()):
     print(key, round(score, 3))
 ```
 
-`g.node_keys` pairs each score with the original `person_id`. Nina (2) scores highest at 0.667, because she's
-the only link between Maya's friends and Omar's. Maya (1) and Omar (3) follow at 0.5, and Pedro (4) and Leo (5)
-score 0.
-
-### Persistent CSR over Lance datasets
-
-With `pylance` installed, write the two Arrow tables from the first example to disk once.
-
-```python
-import lance
-
-lance.write_dataset(tables["Person"], "graph/Person.lance")
-lance.write_dataset(tables["FRIEND_OF"], "graph/FRIEND_OF.lance")
-```
-
-Open the graph with the same `config` and run the same query. `DirNamespace` opens each label or
-relationship type as `<name>.lance` in the directory, so `Person` reads `graph/Person.lance`. With
-`persist_csr=True`, the first engine to open the graph saves the index inside `graph/FRIEND_OF.lance`, and later
-engines load it instead of rebuilding it.
-
-```python
-from lance_csr import DirNamespace
-
-engine = CypherEngine(config, DirNamespace("graph"), use_csr=True, persist_csr=True)
-print(engine.execute(query).to_pylist())  # [{'name': 'Nina'}, {'name': 'Omar'}]
-print(engine.csr_stats()["FRIEND_OF"]["update"])  # build on the first run, loaded afterwards
-```
+`g.node_keys` pairs each score with the original `person_id`. Rank flows along `KNOWS` relationships, so Pedro
+(4), at the end of the longest path, ranks highest at 0.365. Nina (2) and Omar (3) follow at 0.235, and Maya (1),
+whom no one points to, ranks lowest at 0.165.
 
 For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and
 [examples](examples/README.md).
