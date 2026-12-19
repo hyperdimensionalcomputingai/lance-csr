@@ -108,10 +108,12 @@ Use Node.js 22 or later. Prebuilt binaries cover Linux x86-64 and aarch64 (glibc
 
 ### Multi-hop traversal over Arrow tables
 
-The simplest way to start with lance-csr is with in-memory Arrow tables. It can also scan Lance datasets directly
-from disk, as the [next example](#lazy-scans-over-lance-datasets) shows.
+The easiest way to get a feel for lance-csr is to build a tiny graph from in-memory Arrow tables. Once that clicks,
+you can point the same engine at Lance datasets on disk, which we'll do in the
+[next example](#lazy-scans-over-lance-datasets).
 
-Four people and the `KNOWS` relationships between them:
+Let's start with four people. Maya knows Nina and Omar, and Nina knows Pedro. Each person also has an age, which
+we'll use to filter the results. Here's what the graph looks like:
 
 ```mermaid
 flowchart LR
@@ -123,7 +125,9 @@ flowchart LR
     linkStyle default stroke:#E87516,stroke-width:2px
 ```
 
-Who over 30 can Maya reach in one or two hops?
+Now suppose we want to find everyone over 30 whom Maya can reach in one or two hops. We'll keep the people in a
+`Person` table and the relationships in a `KNOWS` table, tell lance-csr how the two fit together, and then ask the
+question in Cypher:
 
 ```python
 import pyarrow as pa
@@ -154,19 +158,23 @@ print(engine.execute(query).to_pylist())
 # [{'name': 'Nina', 'age': 32}, {'name': 'Pedro', 'age': 35}]
 ```
 
-Maya reaches Nina and Omar in one hop and Pedro in two. Omar is 27, so the `WHERE` clause leaves him out.
+Maya knows Nina and Omar directly, and she can reach Pedro through Nina, so all three are within two hops of her.
+Omar is only 27, though, so the `WHERE` clause filters him out and we're left with Nina and Pedro.
 
-`GraphConfig` maps tables to the graph. `node_table("Person", "person_id")` says the `Person` table holds nodes
-keyed by `person_id`. `rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` says each `KNOWS` row links the
-`Person` in `src_id` to the `Person` in `dst_id`. The keys of `tables` must match these labels and relationship
-types.
+It's the `GraphConfig` that tells lance-csr how to read these two ordinary tables as a graph.
+`node_table("Person", "person_id")` says that each row of `Person` is a node, identified by its `person_id`.
+`rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` says that each row of `KNOWS` is a relationship from
+the person in `src_id` to the person in `dst_id`. The names `Person` and `KNOWS` are the ones you'll use in your
+Cypher queries, and they need to match the keys of the `tables` dictionary.
 
 ### Lazy scans over Lance datasets
 
-Arrow tables live in memory. Lance datasets live on disk or in object storage, and lance-csr scans them lazily:
-each query reads only the columns and rows it needs, without loading the tables into memory first.
+Arrow tables are a great way to get started, but they have to fit in memory. As your graph grows, you'll want to
+keep it in Lance datasets on local disk or in object storage, and lance-csr can query those directly. It scans them
+lazily, so each query reads only the columns and rows it needs instead of loading whole tables into memory first.
 
-With `pylance` installed, write the two Arrow tables from the first example to disk once.
+To try it, install `pylance` and write the two tables from the first example to disk. You only need to do this
+once:
 
 ```python
 import lance
@@ -175,10 +183,11 @@ lance.write_dataset(tables["Person"], "graph/Person.lance")
 lance.write_dataset(tables["KNOWS"], "graph/KNOWS.lance")
 ```
 
-Open the graph with the same `config` and run the same query. `DirNamespace` opens each label or
-relationship type as `<name>.lance` in the directory, so `Person` reads `graph/Person.lance`. The directory can
-also be on object storage, such as `s3://bucket/graph`. With `persist_csr=True`, the first engine to open the
-graph saves the index inside `graph/KNOWS.lance`, and later engines load it instead of rebuilding it.
+Now we can open the same graph from disk, with the same `config` and the same query. `DirNamespace` looks for each
+label or relationship type as a `<name>.lance` dataset in the directory, so `Person` is read from
+`graph/Person.lance`. The directory could just as well be on object storage, such as `s3://bucket/graph`. Setting
+`persist_csr=True` also saves the CSR index inside `graph/KNOWS.lance` the first time the graph is opened, so later
+engines can load it rather than rebuild it from scratch:
 
 ```python
 from lance_csr import DirNamespace
@@ -192,16 +201,17 @@ print(engine.csr_stats()["KNOWS"]["update"])  # build on the first run, loaded a
 ### Graph algorithms with icebug
 
 [icebug](https://github.com/Ladybug-Memory/icebug) is a general-purpose graph algorithms library and a fork of
-[NetworKit](https://github.com/networkit/networkit), with a C++ core and Python bindings. Like Lance, icebug
-is Arrow-native. That makes the handoff from lance-csr **zero-copy**. `export_graph()` builds the CSR arrays
-in Arrow, and icebug's `Graph.fromCSR()` reads those same buffers directly.
+[NetworKit](https://github.com/networkit/networkit), with a C++ core and Python bindings. Like Lance, icebug is
+Arrow-native. That makes the handoff from lance-csr **zero-copy**. `export_graph()` builds the CSR arrays in Arrow,
+and icebug's `Graph.fromCSR()` reads those same buffers directly.
 
-You can run any algorithm icebug supports for your graph, from shortest paths and connected components to
-community detection and centrality. Algorithms that modify the graph need an
+You can run any algorithm icebug supports for your graph, from shortest paths and connected components to community
+detection and centrality. Algorithms that modify the graph need an
 [editable copy](https://lance-csr.hdclabs.ai/graph-algorithms/#running-algorithms-with-icebug).
 
-Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first). As an example, here's how
-to run PageRank on the same graph.
+Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first). As an example, let's run PageRank
+on the same graph. PageRank scores each person by the relationships that lead to them, and gives more weight to
+those that come from highly ranked people:
 
 ```python
 import icebug as ib
@@ -223,9 +233,9 @@ for key, score in zip(g.node_keys, pagerank.run().scores()):
     print(key, round(score, 3))
 ```
 
-`g.node_keys` pairs each score with the original `person_id`. Rank flows along `KNOWS` relationships, so Pedro
-(4), at the end of the longest path, ranks highest at 0.365. Nina (2) and Omar (3) follow at 0.235, and Maya (1),
-whom no one points to, ranks lowest at 0.165.
+`g.node_keys` maps each score back to its original `person_id`. Rank flows along the `KNOWS` relationships, so
+Pedro (4), at the end of the longest path, comes out on top at 0.365. Nina (2) and Omar (3) tie at 0.235, and Maya
+(1) ranks lowest at 0.165, since nobody in the graph knows her.
 
 For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and
 [examples](examples/README.md).
