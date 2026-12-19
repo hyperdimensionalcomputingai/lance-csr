@@ -60,8 +60,9 @@ relationships this way. lance-csr builds the same structure over your existing r
   `SqlEngine` can return Arrow batches as they become available with `execute_batches()` in Python.
 - **[Vector search](https://lance-csr.hdclabs.ai/vector-search/).** Combine graph traversal with vector similarity
   filtering or reranking over the same data.
-- **[Graph algorithms](https://lance-csr.hdclabs.ai/graph-algorithms/).** Export a graph or subgraph as CSR
-  arrays to run algorithms locally with icebug, SciPy or igraph, then write node scores back to Lance.
+- **[Graph algorithms](https://lance-csr.hdclabs.ai/graph-algorithms/).** Export a graph or subgraph, run
+  [PageRank](#pagerank-with-icebug) locally with [icebug](https://github.com/Ladybug-Memory/icebug), then
+  write node scores back to Lance. You can also use the exported CSR arrays with SciPy or igraph.
 
 ## Install
 
@@ -131,6 +132,37 @@ query = """
 """
 print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
 ```
+
+### PageRank with icebug
+
+Run PageRank on the same graph without rebuilding it in NetworkX. `export_graph()` builds the incoming and
+outgoing CSR arrays in Arrow. [icebug](https://github.com/Ladybug-Memory/icebug) reads those buffers directly
+with `Graph.fromCSR()`, so the handoff is zero-copy.
+
+Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first).
+
+```python
+import icebug as ib
+
+g = engine.export_graph()
+graph = ib.Graph.fromCSR(
+    n=g.num_nodes,
+    directed=g.directed,
+    out_indices=g.out_indices,
+    out_indptr=g.out_indptr,
+    in_indices=g.in_indices,
+    in_indptr=g.in_indptr,
+)
+# Carol has no outgoing edges, so redistribute her rank across all nodes.
+pagerank = ib.centrality.PageRank(
+    graph, distributeSinks=ib.centrality.SinkHandling.DistributeSinks
+)
+for key, score in zip(g.node_keys, pagerank.run().scores()):
+    print(key, round(score, 3))
+```
+
+`g.node_keys` pairs each score with the original person ID. Carol (3) ranks highest at 0.474, followed by
+Bob (2) at 0.341 and Alice (1) at 0.184.
 
 ### Persistent CSR over Lance datasets
 
