@@ -225,7 +225,7 @@ reproducing the [results](https://lance-csr.hdclabs.ai/benchmarks/).
 - The [local shape suite](python/benchmarks/shapes.py) varies query phrasing and hub degree on a generated synthetic
   graph to catch slowdowns the fixed GDC SNB workloads can miss.
 
-These are independent, unaudited measurements, not GDC Benchmark Results.
+These are independent measurements we assess ourselves, not officially endorsed GDC benchmark results.
 
 ## Contributing
 
