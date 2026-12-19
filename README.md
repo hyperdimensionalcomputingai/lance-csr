@@ -108,34 +108,46 @@ Use Node.js 22 or later. Prebuilt binaries cover Linux x86-64 and aarch64 (glibc
 
 ### Multi-hop traversal over Arrow tables
 
-Alice knows Bob, and Bob knows Carol. Who can Alice reach in one or two hops?
+Maya met a few people at Maker Night, a small community of makers. She's into photography. Which fellow
+photographers can she reach through at most two friendships?
 
 ```python
 import pyarrow as pa
 from lance_csr import CypherEngine, GraphConfig
 
 tables = {
-    "Person": pa.table({"id": [1, 2, 3], "name": ["Alice", "Bob", "Carol"]}),
-    "KNOWS": pa.table({"src": [1, 2], "dst": [2, 3]}),
+    "Person": pa.table({
+        "person_id": [1, 2, 3, 4, 5],
+        "name": ["Maya", "Nina", "Omar", "Pedro", "Leo"],
+        "interests": [["photography"], ["photography"], ["photography"], ["robotics"], ["robotics"]],
+    }),
+    # Maya is friends with Nina and Leo, Nina with Omar, and Omar with Pedro.
+    "FRIEND_OF": pa.table({"src_id": [1, 1, 2, 3], "dst_id": [2, 5, 3, 4]}),
 }
 config = (
     GraphConfig.builder()
-    .node_table("Person", "id")
-    .rel_table("KNOWS", "Person", "Person", "src", "dst")
+    .node_table("Person", "person_id")
+    .rel_table("FRIEND_OF", "Person", "Person", "src_id", "dst_id")
     .build()
 )
 engine = CypherEngine(config, tables, use_csr=True)
 query = """
-    MATCH (a:Person {name: 'Alice'})-[:KNOWS*1..2]->(b:Person)
-    RETURN b.name AS friend
-    ORDER BY friend
+    MATCH (maya:Person {name: 'Maya'})-[:FRIEND_OF*1..2]-(p:Person)
+    WHERE 'photography' IN p.interests
+    RETURN DISTINCT p.name AS name
+    ORDER BY name
 """
-print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
+print(engine.execute(query).to_pylist())  # [{'name': 'Nina'}, {'name': 'Omar'}]
 ```
 
-`GraphConfig` maps tables to the graph. `node_table("Person", "id")` says the `Person` table holds nodes keyed by
-`id`. `rel_table("KNOWS", "Person", "Person", "src", "dst")` says each `KNOWS` row links the `Person` in `src` to
-the `Person` in `dst`. The keys of `tables` must match these labels and relationship types.
+Nina is Maya's friend and Omar is a friend of Nina's. Leo is reachable but into robotics, and Pedro is three
+friendships away.
+
+`GraphConfig` maps tables to the graph. `node_table("Person", "person_id")` says the `Person` table holds nodes
+keyed by `person_id`. `rel_table("FRIEND_OF", "Person", "Person", "src_id", "dst_id")` says each `FRIEND_OF` row
+links the `Person` in `src_id` to the `Person` in `dst_id`. The keys of `tables` must match these labels and
+relationship types. Each friendship is stored once, so the pattern `-[:FRIEND_OF*1..2]-` has no arrow and
+follows it in either direction.
 
 ### Graph algorithms with icebug
 
@@ -149,30 +161,27 @@ community detection and centrality. Algorithms that modify the graph need an
 [editable copy](https://lance-csr.hdclabs.ai/graph-algorithms/#running-algorithms-with-icebug).
 
 Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first). As an example, here's how
-to run PageRank on the same graph we queried above.
+to find who bridges the Maker Night friendships with betweenness centrality, which scores each person by how
+often they lie on the shortest paths between others. Friendships go both ways, so export the graph undirected.
 
 ```python
 import icebug as ib
 
-g = engine.export_graph()
+g = engine.export_graph(directed=False)
 graph = ib.Graph.fromCSR(
     n=g.num_nodes,
     directed=g.directed,
     out_indices=g.out_indices,
     out_indptr=g.out_indptr,
-    in_indices=g.in_indices,
-    in_indptr=g.in_indptr,
 )
-# Carol has no outgoing edges, so redistribute her rank across all nodes.
-pagerank = ib.centrality.PageRank(
-    graph, distributeSinks=ib.centrality.SinkHandling.DistributeSinks
-)
-for key, score in zip(g.node_keys, pagerank.run().scores()):
+betweenness = ib.centrality.Betweenness(graph, normalized=True).run().scores()
+for key, score in zip(g.node_keys, betweenness):
     print(key, round(score, 3))
 ```
 
-`g.node_keys` pairs each score with the original person ID. Carol (3) ranks highest at 0.474, followed by
-Bob (2) at 0.341 and Alice (1) at 0.184.
+`g.node_keys` pairs each score with the original `person_id`. Nina (2) scores highest at 0.667, because she's
+the only link between Maya's friends and Omar's. Maya (1) and Omar (3) follow at 0.5, and Pedro (4) and Leo (5)
+score 0.
 
 ### Persistent CSR over Lance datasets
 
@@ -182,20 +191,20 @@ With `pylance` installed, write the two Arrow tables from the first example to d
 import lance
 
 lance.write_dataset(tables["Person"], "graph/Person.lance")
-lance.write_dataset(tables["KNOWS"], "graph/KNOWS.lance")
+lance.write_dataset(tables["FRIEND_OF"], "graph/FRIEND_OF.lance")
 ```
 
 Open the graph with the same `config` and run the same query. `DirNamespace` opens each label or
 relationship type as `<name>.lance` in the directory, so `Person` reads `graph/Person.lance`. With
-`persist_csr=True`, the first engine to open the graph saves the index inside `graph/KNOWS.lance`, and later
+`persist_csr=True`, the first engine to open the graph saves the index inside `graph/FRIEND_OF.lance`, and later
 engines load it instead of rebuilding it.
 
 ```python
 from lance_csr import DirNamespace
 
 engine = CypherEngine(config, DirNamespace("graph"), use_csr=True, persist_csr=True)
-print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
-print(engine.csr_stats()["KNOWS"]["update"])  # build on the first run, loaded afterwards
+print(engine.execute(query).to_pylist())  # [{'name': 'Nina'}, {'name': 'Omar'}]
+print(engine.csr_stats()["FRIEND_OF"]["update"])  # build on the first run, loaded afterwards
 ```
 
 For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and
