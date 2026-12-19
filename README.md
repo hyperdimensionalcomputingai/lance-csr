@@ -133,6 +133,7 @@ question in Cypher:
 import pyarrow as pa
 from lance_csr import CypherEngine, GraphConfig
 
+# The keys are the node labels and relationship types you'll use in Cypher.
 tables = {
     "Person": pa.table({
         "person_id": [1, 2, 3, 4],
@@ -143,7 +144,9 @@ tables = {
 }
 config = (
     GraphConfig.builder()
+    # Each Person row is a node, identified by its person_id.
     .node_table("Person", "person_id")
+    # Each KNOWS row is a relationship from the Person in src_id to the Person in dst_id.
     .rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")
     .build()
 )
@@ -160,12 +163,6 @@ print(engine.execute(query).to_pylist())
 
 Maya knows Nina and Omar directly, and she can reach Pedro through Nina, so all three are within two hops of her.
 Omar is only 27, though, so the `WHERE` clause filters him out and we're left with Nina and Pedro.
-
-It's the `GraphConfig` that tells lance-csr how to read these two ordinary tables as a graph.
-`node_table("Person", "person_id")` says that each row of `Person` is a node, identified by its `person_id`.
-`rel_table("KNOWS", "Person", "Person", "src_id", "dst_id")` says that each row of `KNOWS` is a relationship from
-the person in `src_id` to the person in `dst_id`. The names `Person` and `KNOWS` are the ones you'll use in your
-Cypher queries, and they need to match the keys of the `tables` dictionary.
 
 ### Lazy scans over Lance datasets
 
