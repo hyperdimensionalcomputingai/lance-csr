@@ -60,9 +60,8 @@ relationships this way. lance-csr builds the same structure over your existing r
   `SqlEngine` can return Arrow batches as they become available with `execute_batches()` in Python.
 - **[Vector search](https://lance-csr.hdclabs.ai/vector-search/).** Combine graph traversal with vector similarity
   filtering or reranking over the same data.
-- **[Graph algorithms](https://lance-csr.hdclabs.ai/graph-algorithms/).** Export a graph or subgraph, run
-  [PageRank](#pagerank-with-icebug) locally with [icebug](https://github.com/Ladybug-Memory/icebug), then
-  write node scores back to Lance. You can also use the exported CSR arrays with SciPy or igraph.
+- **[Graph algorithms](#graph-algorithms-with-icebug).** Export a graph or subgraph, run algorithms locally
+  with [icebug](https://github.com/Ladybug-Memory/icebug) and write node scores or community labels back to Lance.
 
 ## Install
 
@@ -133,13 +132,19 @@ query = """
 print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
 ```
 
-### PageRank with icebug
+### Graph algorithms with icebug
 
-Run PageRank on the same graph without rebuilding it in NetworkX. `export_graph()` builds the incoming and
-outgoing CSR arrays in Arrow. [icebug](https://github.com/Ladybug-Memory/icebug) reads those buffers directly
-with `Graph.fromCSR()`, so the handoff is zero-copy.
+[icebug](https://github.com/Ladybug-Memory/icebug) is a general-purpose graph algorithms library and a fork of
+[NetworKit](https://github.com/networkit/networkit), with a C++ core and Python bindings. Like Lance, icebug
+is Arrow-native. That makes the handoff from lance-csr **zero-copy**. `export_graph()` builds the CSR arrays
+in Arrow, and icebug's `Graph.fromCSR()` reads those same buffers directly.
 
-Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first).
+You can run any algorithm icebug supports for your graph, from shortest paths and connected components to
+community detection and centrality. Algorithms that modify the graph need an
+[editable copy](https://lance-csr.hdclabs.ai/graph-algorithms/#running-algorithms-with-icebug).
+
+Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first). As an example, here's how
+to run PageRank on the same graph we queried above.
 
 ```python
 import icebug as ib
