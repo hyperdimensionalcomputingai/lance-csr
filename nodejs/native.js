@@ -17,6 +17,13 @@ let __napiLoadedBindingTarget = 'native'
 // this loader loaded from one that code outside it put in its place.
 let __napiRequiredNativeBinding = null
 const loadErrors = []
+const __napiStripBuildMetadata = (version) => {
+  if (typeof version !== 'string') {
+    return version
+  }
+  const plusIndex = version.indexOf('+')
+  return plusIndex > 0 ? version.slice(0, plusIndex) : version
+}
 
 const isMusl = () => {
   let musl = false
@@ -97,7 +104,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-android-arm64')
         const bindingPackageVersion = require('lance-csr-android-arm64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -113,7 +120,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-android-arm-eabi')
         const bindingPackageVersion = require('lance-csr-android-arm-eabi/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -134,7 +141,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-win32-x64-gnu')
           const bindingPackageVersion = require('lance-csr-win32-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -150,7 +157,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-win32-x64-msvc')
           const bindingPackageVersion = require('lance-csr-win32-x64-msvc/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -167,7 +174,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-win32-ia32-msvc')
         const bindingPackageVersion = require('lance-csr-win32-ia32-msvc/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -183,7 +190,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-win32-arm64-msvc')
         const bindingPackageVersion = require('lance-csr-win32-arm64-msvc/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -202,7 +209,7 @@ function requireNative() {
     try {
       const binding = require('lance-csr-darwin-universal')
       const bindingPackageVersion = require('lance-csr-darwin-universal/package.json').version
-      if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+      if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
         throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
       }
       return binding
@@ -218,7 +225,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-darwin-x64')
         const bindingPackageVersion = require('lance-csr-darwin-x64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -234,7 +241,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-darwin-arm64')
         const bindingPackageVersion = require('lance-csr-darwin-arm64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -254,7 +261,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-freebsd-x64')
         const bindingPackageVersion = require('lance-csr-freebsd-x64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -270,7 +277,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-freebsd-arm64')
         const bindingPackageVersion = require('lance-csr-freebsd-arm64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -286,7 +293,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-freebsd-ppc64')
         const bindingPackageVersion = require('lance-csr-freebsd-ppc64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -307,7 +314,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-x64-musl')
           const bindingPackageVersion = require('lance-csr-linux-x64-musl/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -323,7 +330,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-x64-gnu')
           const bindingPackageVersion = require('lance-csr-linux-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -341,7 +348,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-arm64-musl')
           const bindingPackageVersion = require('lance-csr-linux-arm64-musl/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -357,7 +364,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-arm64-gnu')
           const bindingPackageVersion = require('lance-csr-linux-arm64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -375,7 +382,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-arm-musleabihf')
           const bindingPackageVersion = require('lance-csr-linux-arm-musleabihf/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -391,7 +398,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-arm-gnueabihf')
           const bindingPackageVersion = require('lance-csr-linux-arm-gnueabihf/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -409,7 +416,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-loong64-musl')
           const bindingPackageVersion = require('lance-csr-linux-loong64-musl/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -425,7 +432,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-loong64-gnu')
           const bindingPackageVersion = require('lance-csr-linux-loong64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -443,7 +450,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-riscv64-musl')
           const bindingPackageVersion = require('lance-csr-linux-riscv64-musl/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -459,7 +466,7 @@ function requireNative() {
         try {
           const binding = require('lance-csr-linux-riscv64-gnu')
           const bindingPackageVersion = require('lance-csr-linux-riscv64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -476,7 +483,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-linux-ppc64-gnu')
         const bindingPackageVersion = require('lance-csr-linux-ppc64-gnu/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -492,7 +499,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-linux-s390x-gnu')
         const bindingPackageVersion = require('lance-csr-linux-s390x-gnu/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -512,7 +519,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-openharmony-arm64')
         const bindingPackageVersion = require('lance-csr-openharmony-arm64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -528,7 +535,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-openharmony-x64')
         const bindingPackageVersion = require('lance-csr-openharmony-x64/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -544,7 +551,7 @@ function requireNative() {
       try {
         const binding = require('lance-csr-openharmony-arm')
         const bindingPackageVersion = require('lance-csr-openharmony-arm/package.json').version
-        if (bindingPackageVersion !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -686,7 +693,7 @@ if (!nativeBinding || forceWasi) {
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('lance-csr-wasm32-wasi/package.json').version
-          if (bindingPackageVersion !== '0.20.0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.20.0') {
             throw new Error(`WASI binding package version mismatch, expected 0.20.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
