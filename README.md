@@ -212,9 +212,11 @@ For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-s
 
 ## Benchmarks
 
-We use three benchmark suites. The first two compare graph engines on the Graph Data Council's Social Network
-Benchmark (GDC SNB) SF1 dataset (3.18M nodes, 17.3M relationships). Each repository includes the queries,
-expected answers and instructions for reproducing the [results](https://lance-csr.hdclabs.ai/benchmarks/).
+We continually improve lance-csr's query planner and internals, and verify every change to them on three benchmark
+suites before it merges, with tables held in memory and read lazily from Lance. The first two run the same queries
+on lance-csr and other graph engines over the Graph Data Council's Social Network Benchmark (GDC SNB) SF1 dataset
+(3.18M nodes, 17.3M relationships). Each repository includes the queries, expected answers and instructions for
+reproducing the [results](https://lance-csr.hdclabs.ai/benchmarks/).
 
 - [graph-benchmark-ldbc-complex](https://github.com/hyperdimensionalcomputingai/graph-benchmark-ldbc-complex)
   runs all 14 SNB Interactive complex read queries (IC1 to IC14).
