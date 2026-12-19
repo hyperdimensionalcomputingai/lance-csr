@@ -16,150 +16,225 @@
 [Documentation](https://lance-csr.hdclabs.ai/) · [Examples](examples/README.md) ·
 [Releases](https://github.com/hyperdimensionalcomputingai/lance-csr/releases) · [Contributing](CONTRIBUTING.md)
 
-lance-csr is a fast graph query engine over [Lance](https://lance.org/) datasets, built in Rust on
-Apache DataFusion, with Python and Node.js bindings. It is a fork of [lance-graph](https://github.com/lance-format/lance-graph)
-and a research test bed: it pushes the limits of CSR indexes and DataFusion on top of the Lance format, with the
-goal of making multi-hop path traversal fast.
+lance-csr is a graph query engine for [Lance](https://lance.org/) datasets and Arrow tables. It supports a
+read-only subset of [openCypher](https://lance-csr.hdclabs.ai/cypher/) and read-only
+[SQL](https://lance-csr.hdclabs.ai/sql/) queries. Built in Rust on Apache DataFusion, it ships with Python
+and Node.js bindings. It's a fork of [lance-graph](https://github.com/lance-format/lance-graph) and a research
+test bed for making multi-hop graph traversal fast with CSR indexes and DataFusion.
 
-A CSR (compressed sparse row) is a compact adjacency format from the sparse-matrix literature. Each node's
-neighbours sit in one contiguous slice of an array, and a second array of offsets says where each slice starts, so
-following a relationship is an array lookup instead of a join. Embedded graph databases such as
+Compressed sparse row (CSR) is a compact adjacency format from the sparse-matrix literature. Each node's
+neighbours sit in one contiguous slice of an array, and a second array of offsets says where each slice starts.
+That lets the engine find a node's neighbours with an array lookup. Embedded graph databases such as
 [Kùzu](https://github.com/kuzudb/kuzu) and [LadybugDB](https://github.com/LadybugDB/ladybug) store their
-relationships this way; lance-csr builds the same structure over relationship tables stored in Lance.
-
-**Documentation:** Visit the [lance-csr documentation site](https://lance-csr.hdclabs.ai/) for getting started,
-Cypher guides, the CSR index, the Python API reference, the TypeScript guide, and benchmarks.
+relationships this way. lance-csr builds the same structure over your existing relationship tables.
 
 ## Goals
 
-lance-csr is built for single-machine execution. It aims to:
-
-- **Provide a fast, lightweight and portable query engine.** An openCypher-compatible engine on top of the Lance
-  format that runs on one machine, inside your process, with no server to operate.
+- **Provide a fast, lightweight and portable query engine.** Run graph queries inside your process on a single
+  machine, with no server to operate.
 - **Enable multimodal knowledge graphs.** Lance stores images, video, audio and other media alongside vectors and
-  structured columns. lance-csr runs fast path traversal queries over those same datasets, so a knowledge graph
-  works on a single copy of the data instead of a second copy in a separate graph database.
+  structured columns. lance-csr traverses those same datasets without copying the data into a separate graph database.
 - **Push the limits of DataFusion for graph traversal.** We want to find out how far DataFusion's execution engine
   can go in powering multi-hop graph traversal, an area with little open-source work so far.
 
-Distributed execution is **out of scope**, and issues and pull requests that target it will be closed. If your use
-case needs distributed graph queries or graph algorithms, that's the kind of engine we're building at HDC Labs:
-[reach out to us](https://hyperdimensionalcomputing.ai/contact/) to learn more.
+> [!NOTE]
+> Distributed execution across multiple machines is **out of scope**, and issues and pull requests that target it
+> will be closed. If you need to distribute graph queries or graph algorithms across a cluster, that's the kind
+> of engine we're building at HDC Labs. [Reach out to us](https://hyperdimensionalcomputing.ai/contact/) to learn more.
 
-## What this fork adds
+## Features
 
-- **CSR traversal** (`use_csr=True`): relationship hops and variable-length paths become array lookups instead of
-  joins, updated incrementally as the Lance datasets change. See [the CSR index](https://lance-csr.hdclabs.ai/csr/).
-- **A Lance-native engine** that reads each table lazily from a pinned Lance snapshot or holds it in memory, and
-  moves to new dataset versions with `checkout_latest()`.
-- **Broader openCypher support**, enough to run the Graph Data Council's Interactive complex queries:
-  `OPTIONAL MATCH`, pattern predicates, chained `WITH`, `UNWIND`, list and pattern comprehensions,
-  `shortestPath`, `$parameters` and more.
-- **Correctness fixes** to behaviour inherited from lance-graph, each with a regression test, and dependencies
-  kept current with Lance, DataFusion and Arrow releases.
+- **[Cypher](https://lance-csr.hdclabs.ai/cypher/).** Use `OPTIONAL MATCH`, variable-length paths, `shortestPath`,
+  comprehensions, `$parameters` and more. Write clauses and `CALL` are unsupported.
+- **[CSR traversal](https://lance-csr.hdclabs.ai/csr/#which-hops-use-it).** With `use_csr=True`, eligible hops
+  use the index. Use integer node IDs and relationship endpoints: signed integers up to `int64`, or unsigned up to
+  `uint32`. Hops with string or `uint64` endpoints
+  or inline relationship property maps fall back to joins. Set `persist_csr=True` on Lance datasets to reuse
+  the index across restarts.
+- **[Lance snapshots](https://lance-csr.hdclabs.ai/lance/).** `CypherEngine` reads each dataset lazily at a pinned
+  version. Call `checkout_latest()` to pick up new writes and refresh the indexes incrementally when possible.
+- **[LanceDB tables](https://lance-csr.hdclabs.ai/lance/#directory-namespaces).** Point `DirNamespace` at a local
+  or object-store directory to open Lance datasets by name, including tables created by LanceDB.
+- **[SQL](https://lance-csr.hdclabs.ai/sql/).** Run read-only SQL over the same tables and match graph patterns
+  inside SQL with `GRAPH_TABLE`.
+- **[Streaming results](https://lance-csr.hdclabs.ai/running-queries/#streaming).** Both `CypherEngine` and
+  `SqlEngine` can return Arrow batches as they become available with `execute_batches()` in Python.
+- **[Vector search](https://lance-csr.hdclabs.ai/vector-search/).** Combine graph traversal with vector similarity
+  filtering or reranking over the same data.
+- **[Graph algorithms](#graph-algorithms-with-icebug).** Export a graph or subgraph, run algorithms locally
+  with [icebug](https://github.com/Ladybug-Memory/icebug) and write node scores or community labels back to Lance.
 
 ## Install
+
+### Python
+
+Install lance-csr in a [uv](https://docs.astral.sh/uv/) project with Python 3.12 or later.
 
 ```bash
 uv add lance-csr
 ```
 
-To write Lance datasets or query them on disk, also add `pylance` (`uv add lance-csr pylance`). lance-csr reads
-Lance with its own built-in Lance library, so it works with any `pylance` version whose file format that library
-can read; see [Lance datasets](https://lance-csr.hdclabs.ai/lance/).
+uv installs PyArrow automatically. This is enough to query Arrow tables or open existing Lance datasets
+by name with [`DirNamespace`](https://lance-csr.hdclabs.ai/lance/#directory-namespaces).
 
-Prebuilt wheels cover Linux x86-64 and aarch64, native Apple Silicon and Windows x86-64 (CPython 3.12+), so no
-Rust toolchain is needed. On Windows, the same command installs the native Windows wheel; you don't need WSL2,
-though lance-csr works there too, with the Linux wheel. From Rust, run `cargo add lance-csr` and see the
-[Rust guide](https://lance-csr.hdclabs.ai/rust/). From Node.js, run `npm install lance-csr apache-arrow` and see
-the [TypeScript guide](https://lance-csr.hdclabs.ai/typescript/). To build from source, see
-[`python/DEVELOPMENT.md`](python/DEVELOPMENT.md).
+To write datasets with `lance.write_dataset()` or open them with `lance.dataset()`, add `pylance` as well.
 
-## Example
-
-```python
-import pyarrow as pa
-from lance_csr import CypherQuery, GraphConfig
-
-people = pa.table({
-    "person_id": [1, 2, 3, 4],
-    "name": ["Alice", "Bob", "Carol", "David"],
-    "age": [28, 34, 29, 42],
-})
-
-config = (
-    GraphConfig.builder()
-    .node_table("Person", "person_id")
-    .build()
-)
-
-query = (
-    CypherQuery("MATCH (p:Person) WHERE p.age > 30 RETURN p.name AS name, p.age AS age")
-    .with_config(config)
-)
-result = query.execute({"Person": people})
-print(result.to_pydict())  # {'name': ['Bob', 'David'], 'age': [34, 42]}
+```bash
+uv add lance-csr pylance
 ```
 
-Lance datasets can be passed in directly, in place of PyArrow tables. A `CypherEngine` reads them lazily, pinned
-to the version you opened, and reuses its catalog and indexes across queries. `use_csr=True` runs relationship hops
-on the CSR index, and `persist_csr=True` stores that index inside each relationship dataset's
-directory, so the next engine loads it instead of rebuilding it.
+Prebuilt wheels cover Linux x86-64 and aarch64 (glibc 2.28+), Apple Silicon (macOS 11+) and native Windows
+x86-64. The x86-64 wheels require AVX2. To build from source, see [Python development](python/DEVELOPMENT.md).
+
+### Rust
+
+```bash
+cargo add lance-csr
+```
+
+Building the crate requires `protoc`. See the [Rust guide](https://lance-csr.hdclabs.ai/rust/) for the async API.
+
+### TypeScript and Node.js
+
+```bash
+npm install lance-csr apache-arrow@21
+```
+
+Use Node.js 22 or later. Prebuilt binaries cover Linux x86-64 and aarch64 (glibc 2.28+) and Apple Silicon
+(macOS 11+). The x86-64 binary requires AVX2. On Windows, use WSL2. See the
+[TypeScript guide](https://lance-csr.hdclabs.ai/typescript/).
+
+## Examples
+
+### Multi-hop traversal over Arrow tables
+
+Maya met a few people at Maker Night, a small community of makers. She's into photography. Which fellow
+photographers can she reach through at most two friendships?
 
 ```python
-import lance
 import pyarrow as pa
 from lance_csr import CypherEngine, GraphConfig
 
-lance.write_dataset(
-    pa.table({"person_id": [1, 2, 3, 4], "name": ["Alice", "Bob", "Carol", "David"]}),
-    "person.lance",
-)
-lance.write_dataset(pa.table({"src": [1, 2, 3], "dst": [2, 3, 4]}), "knows.lance")
-
+tables = {
+    "Person": pa.table({
+        "person_id": [1, 2, 3, 4, 5],
+        "name": ["Maya", "Nina", "Omar", "Pedro", "Leo"],
+        "interests": [["photography"], ["photography"], ["photography"], ["robotics"], ["robotics"]],
+    }),
+    # Maya is friends with Nina and Leo, Nina with Omar, and Omar with Pedro.
+    "FRIEND_OF": pa.table({"src_id": [1, 1, 2, 3], "dst_id": [2, 5, 3, 4]}),
+}
 config = (
     GraphConfig.builder()
     .node_table("Person", "person_id")
-    .rel_table("KNOWS", "Person", "Person", "src", "dst")
+    .rel_table("FRIEND_OF", "Person", "Person", "src_id", "dst_id")
     .build()
 )
-engine = CypherEngine(
-    config,
-    {"Person": lance.dataset("person.lance"), "KNOWS": lance.dataset("knows.lance")},
-    use_csr=True,
-    persist_csr=True,
-)
-result = engine.execute(
-    "MATCH (a:Person {name: 'Alice'})-[:KNOWS*2]->(b:Person) RETURN b.name AS name"
-)
-print(result.to_pydict())  # {'name': ['Carol']}
+engine = CypherEngine(config, tables, use_csr=True)
+query = """
+    MATCH (maya:Person {name: 'Maya'})-[:FRIEND_OF*1..2]-(p:Person)
+    WHERE 'photography' IN p.interests
+    RETURN DISTINCT p.name AS name
+    ORDER BY name
+"""
+print(engine.execute(query).to_pylist())  # [{'name': 'Nina'}, {'name': 'Omar'}]
 ```
 
-After new writes to the datasets, `engine.checkout_latest()` moves the engine to their latest versions.
+Nina is Maya's friend and Omar is a friend of Nina's. Leo is reachable but into robotics, and Pedro is three
+friendships away.
 
-More in the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and the
-[examples](examples/README.md). For plain SQL over the same datasets, see [SQL queries](https://lance-csr.hdclabs.ai/sql/).
+`GraphConfig` maps tables to the graph. `node_table("Person", "person_id")` says the `Person` table holds nodes
+keyed by `person_id`. `rel_table("FRIEND_OF", "Person", "Person", "src_id", "dst_id")` says each `FRIEND_OF` row
+links the `Person` in `src_id` to the `Person` in `dst_id`. The keys of `tables` must match these labels and
+relationship types. Each friendship is stored once, so the pattern `-[:FRIEND_OF*1..2]-` has no arrow and
+follows it in either direction.
+
+### Graph algorithms with icebug
+
+[icebug](https://github.com/Ladybug-Memory/icebug) is a general-purpose graph algorithms library and a fork of
+[NetworKit](https://github.com/networkit/networkit), with a C++ core and Python bindings. Like Lance, icebug
+is Arrow-native. That makes the handoff from lance-csr **zero-copy**. `export_graph()` builds the CSR arrays
+in Arrow, and icebug's `Graph.fromCSR()` reads those same buffers directly.
+
+You can run any algorithm icebug supports for your graph, from shortest paths and connected components to
+community detection and centrality. Algorithms that modify the graph need an
+[editable copy](https://lance-csr.hdclabs.ai/graph-algorithms/#running-algorithms-with-icebug).
+
+Install icebug with `uv add icebug` (on macOS, run `brew install libomp` first). As an example, here's how
+to find who bridges the Maker Night friendships with betweenness centrality, which scores each person by how
+often they lie on the shortest paths between others. Friendships go both ways, so export the graph undirected.
+
+```python
+import icebug as ib
+
+g = engine.export_graph(directed=False)
+graph = ib.Graph.fromCSR(
+    n=g.num_nodes,
+    directed=g.directed,
+    out_indices=g.out_indices,
+    out_indptr=g.out_indptr,
+)
+betweenness = ib.centrality.Betweenness(graph, normalized=True).run().scores()
+for key, score in zip(g.node_keys, betweenness):
+    print(key, round(score, 3))
+```
+
+`g.node_keys` pairs each score with the original `person_id`. Nina (2) scores highest at 0.667, because she's
+the only link between Maya's friends and Omar's. Maya (1) and Omar (3) follow at 0.5, and Pedro (4) and Leo (5)
+score 0.
+
+### Persistent CSR over Lance datasets
+
+With `pylance` installed, write the two Arrow tables from the first example to disk once.
+
+```python
+import lance
+
+lance.write_dataset(tables["Person"], "graph/Person.lance")
+lance.write_dataset(tables["FRIEND_OF"], "graph/FRIEND_OF.lance")
+```
+
+Open the graph with the same `config` and run the same query. `DirNamespace` opens each label or
+relationship type as `<name>.lance` in the directory, so `Person` reads `graph/Person.lance`. With
+`persist_csr=True`, the first engine to open the graph saves the index inside `graph/FRIEND_OF.lance`, and later
+engines load it instead of rebuilding it.
+
+```python
+from lance_csr import DirNamespace
+
+engine = CypherEngine(config, DirNamespace("graph"), use_csr=True, persist_csr=True)
+print(engine.execute(query).to_pylist())  # [{'name': 'Nina'}, {'name': 'Omar'}]
+print(engine.csr_stats()["FRIEND_OF"]["update"])  # build on the first run, loaded afterwards
+```
+
+For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and
+[examples](examples/README.md).
 
 ## Benchmarks
 
-lance-csr's performance is regularly measured against other graph engines on the Graph Data Council's SNB SF1 dataset (3.18M nodes, 17.3M
-relationships). The runners, queries, expected answers and results live in two repositories, whose READMEs explain
-how to reproduce the runs:
+We continually improve lance-csr's query planner and internals, and verify every change to them on three benchmark
+suites before it merges, with tables held in memory and read lazily from Lance. The first two run the same queries
+on lance-csr and other graph engines over the Graph Data Council's Social Network Benchmark (GDC SNB) SF1 dataset
+(3.18M nodes, 17.3M relationships). Each repository includes the queries, expected answers and instructions for
+reproducing the [results](https://lance-csr.hdclabs.ai/benchmarks/).
 
-- [graph-benchmark-ldbc-complex](https://github.com/hyperdimensionalcomputingai/graph-benchmark-ldbc-complex): the
-  14 SNB Interactive complex read queries (IC1 to IC14).
-- [graph-benchmark-ldbc](https://github.com/hyperdimensionalcomputingai/graph-benchmark-ldbc): 30 custom Cypher
-  queries.
+- [graph-benchmark-ldbc-complex](https://github.com/hyperdimensionalcomputingai/graph-benchmark-ldbc-complex)
+  runs all 14 SNB Interactive complex read queries (IC1 to IC14).
+- [graph-benchmark-ldbc](https://github.com/hyperdimensionalcomputingai/graph-benchmark-ldbc)
+  runs 30 custom Cypher queries.
+- The [local shape suite](python/benchmarks/shapes.py) varies query phrasing and hub degree on a generated synthetic
+  graph to catch slowdowns the fixed GDC SNB workloads can miss.
 
-These are independent, unaudited measurements, not GDC Benchmark Results.
+These are independent measurements we assess ourselves, not officially endorsed GDC benchmark results.
 
 ## Contributing
 
-Contributions within the [project's goals](#goals) are welcome, from humans who understand the outputs of their coding agents. Every
-pull request should explain the problem it solves and back it up with evidence: a regression test for a bug fix,
-and results from all three benchmark suites (the two SNB suites above and the shape suite in
-`python/benchmarks/shapes.py`) for a code change. [`CONTRIBUTING.md`](CONTRIBUTING.md) explains what to
-include and how to measure your branch against `main`. If you're unsure whether an idea is suitable, please open an issue first.
+Contributions within the [project's goals](#goals) are welcome from humans who understand the outputs of their
+coding agents. Explain the problem your pull request solves. For a bug fix, include a regression test that fails
+on `main`. For any claim about performance, compare your branch with `main` on all three suites in both
+`memory` and `lazy` modes. See [CONTRIBUTING.md](CONTRIBUTING.md#what-evidence-each-change-needs) for the
+evidence each change needs and how to run the benchmarks. If you're unsure whether an idea is suitable, please
+open an issue first.
 
 ## Credits
 
