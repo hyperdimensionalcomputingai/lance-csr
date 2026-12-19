@@ -36,7 +36,7 @@ disk, also add `pylance` (`uv add lance-csr pylance`); see [Lance datasets](lanc
 !!! tip "Using Rust or TypeScript?"
 
     The same engine is on crates.io: run `cargo add lance-csr` and see [Using from Rust](rust.md). For
-    Node.js, run `npm install lance-csr apache-arrow` and see [Using from TypeScript](typescript.md). The
+    Node.js, run `npm install lance-csr apache-arrow@21` and see [Using from TypeScript](typescript.md). The
     TypeScript tabs below show the same steps.
 
 !!! note "Docs track the `main` branch"

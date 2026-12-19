@@ -47,7 +47,8 @@ relationships this way. lance-csr builds the same structure over your existing r
 - **[Cypher](https://lance-csr.hdclabs.ai/cypher/).** Use `OPTIONAL MATCH`, variable-length paths, `shortestPath`,
   comprehensions, `$parameters` and more. Write clauses and `CALL` are unsupported.
 - **[CSR traversal](https://lance-csr.hdclabs.ai/csr/#which-hops-use-it).** With `use_csr=True`, eligible hops
-  use the index. Use integer node IDs and relationship endpoints, such as `int64`. Hops with string endpoints
+  use the index. Use integer node IDs and relationship endpoints: signed integers up to `int64`, or unsigned up to
+  `uint32`. Hops with string or `uint64` endpoints
   or inline relationship property maps fall back to joins. Set `persist_csr=True` on Lance datasets to reuse
   the index across restarts.
 - **[Lance snapshots](https://lance-csr.hdclabs.ai/lance/).** `CypherEngine` reads each dataset lazily at a pinned
@@ -132,6 +133,10 @@ query = """
 print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
 ```
 
+`GraphConfig` maps tables to the graph. `node_table("Person", "id")` says the `Person` table holds nodes keyed by
+`id`. `rel_table("KNOWS", "Person", "Person", "src", "dst")` says each `KNOWS` row links the `Person` in `src` to
+the `Person` in `dst`. The keys of `tables` must match these labels and relationship types.
+
 ### Graph algorithms with icebug
 
 [icebug](https://github.com/Ladybug-Memory/icebug) is a general-purpose graph algorithms library and a fork of
@@ -180,14 +185,17 @@ lance.write_dataset(tables["Person"], "graph/Person.lance")
 lance.write_dataset(tables["KNOWS"], "graph/KNOWS.lance")
 ```
 
-Open the graph with the same `config` and run the same query. With `persist_csr=True`, the engine saves
-the index inside `graph/KNOWS.lance` on the first run and loads it on subsequent runs.
+Open the graph with the same `config` and run the same query. `DirNamespace` opens each label or
+relationship type as `<name>.lance` in the directory, so `Person` reads `graph/Person.lance`. With
+`persist_csr=True`, the first engine to open the graph saves the index inside `graph/KNOWS.lance`, and later
+engines load it instead of rebuilding it.
 
 ```python
 from lance_csr import DirNamespace
 
 engine = CypherEngine(config, DirNamespace("graph"), use_csr=True, persist_csr=True)
 print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
+print(engine.csr_stats()["KNOWS"]["update"])  # build on the first run, loaded afterwards
 ```
 
 For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and

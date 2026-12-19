@@ -253,8 +253,8 @@ scores = pa.table({"id": g.node_keys, "pagerank": pagerank.run().scores()})
 
 !!! note "Installing icebug"
 
-    `icebug` is an optional third-party package (`uv add icebug`). Version 13.6 requires `pyarrow==26.0.1`, needs
-    `networkx` installed to import, and on macOS requires Homebrew OpenMP (`brew install libomp`).
+    `icebug` is an optional third-party package (`uv add icebug`). Version 13.6 requires `pyarrow==26.0.1` and,
+    on macOS, Homebrew OpenMP (`brew install libomp`).
 
 ### Weighted algorithms in icebug
 
