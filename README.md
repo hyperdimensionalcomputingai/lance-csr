@@ -108,6 +108,9 @@ Use Node.js 22 or later. Prebuilt binaries cover Linux x86-64 and aarch64 (glibc
 
 ### Multi-hop traversal over Arrow tables
 
+The simplest way to start with lance-csr is with in-memory Arrow tables. It can also scan Lance datasets directly
+from disk, as the [next example](#lazy-scans-over-lance-datasets) shows.
+
 Four people and the `KNOWS` relationships between them:
 
 ```mermaid
