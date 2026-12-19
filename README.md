@@ -126,8 +126,11 @@ flowchart LR
 ```
 
 Now suppose we want to find everyone over 30 whom Maya can reach in one or two hops. We'll keep the people in a
-`Person` table and the relationships in a `KNOWS` table, tell lance-csr how the two fit together, and then ask the
-question in Cypher:
+`Person` table and the relationships in a `KNOWS` table, and then ask the question in Cypher.
+
+The key piece that connects them is `GraphConfig`. It tells lance-csr which tables hold nodes, which hold
+relationships and which columns link them, so you can query ordinary tables as a graph without copying them
+anywhere:
 
 ```python
 import pyarrow as pa
