@@ -171,28 +171,23 @@ Bob (2) at 0.341 and Alice (1) at 0.184.
 
 ### Persistent CSR over Lance datasets
 
-With `pylance` installed, continue with the same `tables`, `config` and `query`. This example writes the graph
-to a temporary directory so you can rerun it safely. With `persist_csr=True`, the first engine saves the index
-inside `KNOWS.lance` and the next engine loads it.
+With `pylance` installed, write the two Arrow tables from the first example to disk once.
 
 ```python
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
 import lance
+
+lance.write_dataset(tables["Person"], "graph/Person.lance")
+lance.write_dataset(tables["KNOWS"], "graph/KNOWS.lance")
+```
+
+Open the graph with the same `config` and run the same query. With `persist_csr=True`, the engine saves
+the index inside `graph/KNOWS.lance` on the first run and loads it on subsequent runs.
+
+```python
 from lance_csr import DirNamespace
 
-with TemporaryDirectory() as directory:
-    for name, table in tables.items():
-        lance.write_dataset(table, Path(directory) / f"{name}.lance")
-
-    namespace = DirNamespace(directory)
-    engine = CypherEngine(config, namespace, use_csr=True, persist_csr=True)
-    print(engine.csr_stats()["KNOWS"]["update"])  # build
-
-    reopened = CypherEngine(config, namespace, use_csr=True, persist_csr=True)
-    print(reopened.csr_stats()["KNOWS"]["update"])  # loaded
-    print(reopened.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
+engine = CypherEngine(config, DirNamespace("graph"), use_csr=True, persist_csr=True)
+print(engine.execute(query).to_pylist())  # [{'friend': 'Bob'}, {'friend': 'Carol'}]
 ```
 
 For more, see the [getting started guide](https://lance-csr.hdclabs.ai/getting-started/) and
