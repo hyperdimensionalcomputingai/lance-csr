@@ -222,7 +222,7 @@ reproducing the [results](https://lance-csr.hdclabs.ai/benchmarks/).
   runs all 14 SNB Interactive complex read queries (IC1 to IC14).
 - [graph-benchmark-ldbc](https://github.com/hyperdimensionalcomputingai/graph-benchmark-ldbc)
   runs 30 custom Cypher queries.
-- The [local shape suite](python/benchmarks/shapes.py) varies query phrasing and hub degree on a generated
+- The [local shape suite](python/benchmarks/shapes.py) varies query phrasing and hub degree on a generated synthetic
   graph to catch slowdowns the fixed GDC SNB workloads can miss.
 
 These are independent, unaudited measurements, not GDC Benchmark Results.
