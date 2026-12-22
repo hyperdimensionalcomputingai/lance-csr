@@ -317,7 +317,9 @@ fn u32_to_u64_buffer(buf: ScalarBuffer<u32>) -> Option<ScalarBuffer<u64>> {
         }
     }
     let out: Vec<u64> = buf
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
         .collect();
     Some(out.into())
