@@ -776,6 +776,8 @@ impl BatchExpansion {
     }
 
     /// Keep coroutine state outside the scan while counting deleted occurrences as work.
+    // Inlined into the async caller, this loop ran LDBC Q28 and Q30 over 20% slower on Rust 1.99.1.
+    #[inline(never)]
     fn fill_chunk<const ROWS: bool, const CLOSING: bool>(
         &mut self,
         adjacency: &Neighbors,
