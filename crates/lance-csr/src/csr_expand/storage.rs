@@ -36,13 +36,13 @@ fn map_bytes(entries: usize) -> usize {
     buckets.saturating_mul(17)
 }
 
-/// Dense key span when a `Vec<u32>` slot array is no larger than `FastMap<i64, u64>`.
-fn slots_span(min: i64, max: i64, count: usize) -> Option<usize> {
+/// Dense key span when a `Vec` of `elem_size`-byte slots is no larger than `FastMap<i64, u64>`.
+fn slots_span(min: i64, max: i64, count: usize, elem_size: usize) -> Option<usize> {
     if count == 0 {
         return None;
     }
     let span = usize::try_from(max.abs_diff(min)).ok()?.checked_add(1)?;
-    let bytes = span.checked_mul(std::mem::size_of::<u32>())?;
+    let bytes = span.checked_mul(elem_size)?;
     (bytes <= map_bytes(count)).then_some(span)
 }
 
@@ -54,19 +54,26 @@ enum Positions {
         min: i64,
         rows: Vec<u32>,
     },
+    /// Dense array indexed by `id - min` for wide `u64` row ids; `u64::MAX` marks an absent id.
+    Slots64 {
+        min: i64,
+        rows: Vec<u64>,
+    },
 }
 
 impl Positions {
     fn from_pairs(pairs: &[(i64, u64)]) -> Option<Self> {
         let (mut min, mut max) = (i64::MAX, i64::MIN);
         let mut narrow = true;
+        let mut fits_u64 = true;
         for &(key, row) in pairs {
             min = min.min(key);
             max = max.max(key);
             narrow &= row < u64::from(u32::MAX);
+            fits_u64 &= row != u64::MAX;
         }
         if narrow {
-            if let Some(span) = slots_span(min, max, pairs.len()) {
+            if let Some(span) = slots_span(min, max, pairs.len(), std::mem::size_of::<u32>()) {
                 let mut rows = vec![u32::MAX; span];
                 for &(key, row) in pairs {
                     let slot = &mut rows[key.abs_diff(min) as usize];
@@ -76,6 +83,18 @@ impl Positions {
                     *slot = row as u32;
                 }
                 return Some(Self::Slots { min, rows });
+            }
+        } else if fits_u64 {
+            if let Some(span) = slots_span(min, max, pairs.len(), std::mem::size_of::<u64>()) {
+                let mut rows = vec![u64::MAX; span];
+                for &(key, row) in pairs {
+                    let slot = &mut rows[key.abs_diff(min) as usize];
+                    if *slot != u64::MAX {
+                        return None;
+                    }
+                    *slot = row;
+                }
+                return Some(Self::Slots64 { min, rows });
             }
         }
         let mut map = FastMap::with_capacity_and_hasher(pairs.len(), Default::default());
@@ -99,6 +118,14 @@ impl Positions {
                 let row = *rows.get(i)?;
                 (row != u32::MAX).then_some(u64::from(row))
             }
+            Self::Slots64 { min, rows } => {
+                if key < *min {
+                    return None;
+                }
+                let i = usize::try_from(key.abs_diff(*min)).ok()?;
+                let row = *rows.get(i)?;
+                (row != u64::MAX).then_some(row)
+            }
         }
     }
 }
@@ -119,22 +146,91 @@ mod position_tests {
         assert_eq!(dense.get(i64::MIN), None);
         assert_eq!(dense.get(i64::MAX), None);
 
-        // Duplicate keys reject in both Slots and Map layouts.
+        // Duplicate keys reject in Slots, Slots64, and Map layouts.
         assert!(Positions::from_pairs(&[(1, 0), (1, 1)]).is_none());
+        assert!(
+            Positions::from_pairs(&[(1, u64::from(u32::MAX)), (1, (1u64 << 32) | 1)]).is_none()
+        );
         assert!(Positions::from_pairs(&[(i64::MIN, 0), (i64::MAX, 1), (i64::MAX, 2)]).is_none());
 
-        // Row positions >= u32::MAX stay in Map so u32::MAX remains an unambiguous empty sentinel.
-        for row in [u64::from(u32::MAX), u64::MAX] {
-            let wide = Positions::from_pairs(&[(-1, row)]).unwrap();
-            assert!(matches!(wide, Positions::Map(_)));
-            assert_eq!(wide.get(-1), Some(row));
-        }
+        // Dense keys with row positions >= u32::MAX (e.g. multi-fragment _rowid) use Slots64.
+        let wide_row = u64::from(u32::MAX);
+        let wide_dense = Positions::from_pairs(&[(-1, wide_row)]).unwrap();
+        assert!(matches!(wide_dense, Positions::Slots64 { .. }));
+        assert_eq!(wide_dense.get(-1), Some(wide_row));
+        assert_eq!(wide_dense.get(0), None);
+
+        // u64::MAX stays in Map so u64::MAX remains an unambiguous empty sentinel in Slots64.
+        let sentinel = Positions::from_pairs(&[(-1, u64::MAX)]).unwrap();
+        assert!(matches!(sentinel, Positions::Map(_)));
+        assert_eq!(sentinel.get(-1), Some(u64::MAX));
 
         // Sparse keys stay in Map.
         let sparse = Positions::from_pairs(&[(i64::MIN, 1), (i64::MAX, 2)]).unwrap();
         assert!(matches!(sparse, Positions::Map(_)));
         assert_eq!(sparse.get(i64::MIN), Some(1));
         assert_eq!(sparse.get(i64::MAX), Some(2));
+    }
+
+    #[test]
+    fn slots64_handles_multi_fragment_rowids_holes_and_density_gate() {
+        let r0 = 1u64 << 32;
+        let r1 = (2u64 << 32) | 5;
+        let r2 = (3u64 << 32) | 9;
+        let dense = Positions::from_pairs(&[(-2, r0), (0, r1), (3, r2)]).unwrap();
+        assert!(matches!(dense, Positions::Slots64 { .. }));
+        assert_eq!(dense.get(-3), None);
+        assert_eq!(dense.get(-2), Some(r0));
+        assert_eq!(dense.get(-1), None);
+        assert_eq!(dense.get(0), Some(r1));
+        assert_eq!(dense.get(1), None);
+        assert_eq!(dense.get(2), None);
+        assert_eq!(dense.get(3), Some(r2));
+        assert_eq!(dense.get(4), None);
+        assert_eq!(dense.get(i64::MIN), None);
+        assert_eq!(dense.get(i64::MAX), None);
+
+        // 2 entries => map_bytes(2) = 8 * 17 = 136 B.
+        // span = 18: 18 * 4 = 72 <= 136 (Slots), 18 * 8 = 144 > 136 (Map for wide rows).
+        let narrow_border = Positions::from_pairs(&[(0, 1), (17, 2)]).unwrap();
+        assert!(matches!(narrow_border, Positions::Slots { .. }));
+        let wide_border = Positions::from_pairs(&[(0, r0), (17, r1)]).unwrap();
+        assert!(matches!(wide_border, Positions::Map(_)));
+        assert_eq!(wide_border.get(0), Some(r0));
+        assert_eq!(wide_border.get(17), Some(r1));
+    }
+
+    #[test]
+    fn resolve_chunk_compacts_slots64_with_nonzero_start() {
+        use super::{MemoryTable, NodeRows, TableData};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let r0 = 1u64 << 32;
+        let r1 = (2u64 << 32) | 5;
+        let r2 = (3u64 << 32) | 9;
+        let positions = Positions::from_pairs(&[(-2, r0), (0, r1), (3, r2)]).unwrap();
+        assert!(matches!(positions, Positions::Slots64 { .. }));
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let node_rows = NodeRows {
+            positions,
+            count: 3,
+            data: TableData::Memory(MemoryTable::from_batches(vec![])),
+            schema,
+            id_index: 0,
+            fetched_cells: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        // Prefix entries [0..2] must stay untouched when start = 2.
+        let mut rows = vec![10, 11, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+        let mut neighbors = vec![99, 100, -3, -2, -1, 0, 0, 4, i64::MIN, i64::MAX, 3];
+        let mut target_positions = vec![777];
+        node_rows.resolve_chunk(&mut rows, &mut neighbors, &mut target_positions, 2);
+
+        assert_eq!(rows, vec![10, 11, 21, 23, 24, 28]);
+        assert_eq!(neighbors, vec![99, 100, -2, 0, 0, 3]);
+        assert_eq!(target_positions, vec![777, r0, r1, r1, r2]);
     }
 }
 
@@ -377,7 +473,7 @@ impl NodeRows {
         }
         let narrow = (total_rows as u64) < u64::from(u32::MAX);
         let positions = if narrow {
-            if let Some(span) = slots_span(min, max, count) {
+            if let Some(span) = slots_span(min, max, count, std::mem::size_of::<u32>()) {
                 let mut rows = vec![u32::MAX; span];
                 let mut offset = 0u64;
                 for batch in &batches {
@@ -489,6 +585,27 @@ impl NodeRows {
                                     neighbors[write] = id;
                                 }
                                 target_positions.push(u64::from(pos));
+                                write += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Positions::Slots64 { min, rows: slots } => {
+                let min = *min;
+                let max_idx = slots.len() as u64;
+                for read in start..len {
+                    let id = neighbors[read];
+                    if id >= min {
+                        let idx = id.abs_diff(min);
+                        if idx < max_idx {
+                            let pos = slots[idx as usize];
+                            if pos != u64::MAX {
+                                if write != read {
+                                    rows[write] = rows[read];
+                                    neighbors[write] = id;
+                                }
+                                target_positions.push(pos);
                                 write += 1;
                             }
                         }
