@@ -1,7 +1,7 @@
 name: Weekly shape correctness
 on:
   schedule:
-    - cron: '0 5 * * 1'
+    - cron: '17 5 * * 3'
   workflow_dispatch:
     inputs:
       size:
