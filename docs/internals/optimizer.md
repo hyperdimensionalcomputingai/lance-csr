@@ -62,9 +62,16 @@ ProjectionExec: expr=[b__name@2 as b.name, c__name@3 as c.name]
 
 A property stays with its hop when the sort or an operator below it reads it, when a sort key is computed
 (`ORDER BY count(*)`) rather than a renamed column, or when another operator below adds a column of the same name, as
-the branches of a `UNION` do, or a variable bound again after `WITH` to a node of another label. Only a top-k sort moves properties. A filter can keep almost every row: the filter that
-keeps a pattern's relationships distinct sits above every multi-hop pattern and removes almost none, so a lookup after
-it would read nearly the same rows the hop did.
+the branches of a `UNION` do, or a variable bound again after `WITH` to a node of another label. When a top-k sort sits
+directly over a `CsrExpand` or `Filter` chain with no intervening `Projection`, the rule applies the same rewrite using
+the sort's existing keys and adds a trailing projection if needed to preserve the column order.
+
+The rule also hoists unread wide target properties from ancestor hops above a reducing `CsrExpand` (a non-outer,
+non-degree hop with a pushed `target_filter`, `edge_filter`, or `closing_column`), fetching them with a `NodeLookup`
+keyed by id after the hop discards non-matching rows. Columns read by the reducing hop itself, by operators below it,
+or added by that hop's own target lookup stay inline (the hop already filters its own target columns lazily). Standalone
+filters still do not trigger late lookup: the filter that keeps a pattern's relationships distinct sits above every
+multi-hop pattern and removes almost no rows, so a lookup after it would read nearly the same rows the hop did.
 
 Pruning stops at any operator that doesn't report which input columns it reads (through `necessary_children_exprs`):
 everything below it keeps all its columns. Every lance-csr extension node (`CsrExpand`, `NodeLookup`, `PathExists`,
@@ -113,15 +120,19 @@ match. Only the order of work changes.
 The same rewrite chooses the order of the hops after the start, using each relationship's conditional mean fan-out
 (edges divided by distinct source or target ids, collected when the engine is built) and endpoint coverage (distinct
 source or target ids divided by the endpoint label's row count, clamped to `[0, 1]`). Of the hops that touch a bound
-node, it takes a closing edge first, one whose two ends are both bound, because that can only remove rows, and orients
-it from the end with the smaller conditional mean fan-out (falling back to the current node on a tie or when statistics
+node, it takes a closing edge first, one whose two ends are both bound, because that can only remove rows. Among ready
+closing edges, it orders by the smaller of the two endpoints' conditional mean fan-outs (`min(from_out, from_in)`), with
+closing edges that lack statistics placed after those with statistics, but still strictly before open hops. Each closing edge is oriented
+from the end with the smaller conditional mean fan-out (falling back to the current node on a tie or when statistics
 are missing) so it does not scan a hub's list unnecessarily, even when the edges stay in their written order. Otherwise
 it takes the hop with the smallest expected fan-out from its bound end, so rows multiply as late as possible. For the
 initial expansion from an unfiltered node scan, where every node of the label is visited once, that estimate weights
 conditional fan-out by endpoint coverage (`fan_out * coverage = edges / node_rows`) so globally sparse hops prune rows
 early. After a predicate or an earlier hop has narrowed the input, the reached nodes need not follow the label's overall
 participation rate, so filtered starts and subsequent hops use conditional mean fan-out alone. A tie goes to the hop
-that continues the current path, then to the written order. Patterns that repeat an inline property key or conflict on a
+that continues the current path, then to the written order. When `PatternGraph` assigns internal `_anon_N` names to
+anonymous nodes, it reserves all explicit pattern variables (from `pattern_variables()`) so generated names never
+collide with user-written variables. Patterns that repeat an inline property key or conflict on a
 label for the same variable are left as written so every constraint stays intact. In
 `MATCH (a:Account {name: $n})-[:T]->(b), (b)<-[:T]-(c), (c)<-[:S]-(a)`, with one `S` edge per account and about
 twelve `T` edges, the walk takes `a`'s `S` edge to `c` first, then `c`'s `T` edges to `b`, and checks the `T`

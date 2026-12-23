@@ -99,9 +99,11 @@ hoists the source, target, and node-position layout dispatch outside the inner p
 ## The node index
 
 `NodeRows` maps each key of one node label to its Lance row id, or to its row index for an in-memory table. It is built
-by scanning only the id column, reusing a single temporary buffer across labels. When all row positions fit in `u32`
-and a flat `u32` array indexed by `key - min` is no larger than a hash map, `NodeRows` stores that flat array
-(`Slots`, with `u32::MAX` marking holes); otherwise it keeps an `ahash` map (`Map`). In-memory multi-batch Arrow
+by scanning only the id column, reusing a single temporary buffer across labels. When a flat array indexed by `key - min`
+fits within the estimated size of a `FastMap<i64, u64>` (`map_bytes(count)`): if all row positions fit in `u32` (strictly
+below `u32::MAX`), `NodeRows` stores `Slots` (`Vec<u32>`, with `u32::MAX` marking holes); otherwise, if no row position
+equals `u64::MAX` and `span * 8 <= map_bytes(count)`, it stores `Slots64` (`Vec<u64>`, with `u64::MAX` marking holes).
+Otherwise it keeps `Map` (`FastMap<i64, u64>`). In-memory multi-batch Arrow
 inputs stay as zero-copy chunks rather than being concatenated into one batch. A label whose ids aren't integers, or
 aren't unique, gets no node index: a duplicate id matches several rows in a join, which a single position can't
 reproduce. The node index depends only on its node table, so edge commits update only the adjacency and node commits
