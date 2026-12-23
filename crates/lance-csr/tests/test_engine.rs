@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -1132,4 +1132,213 @@ async fn order_by_a_comprehension_is_an_error_not_a_panic() {
         .await
         .unwrap();
     assert_eq!(names(&batch), ["Carol", "David", "Bob", "Alice"]);
+}
+
+fn int_edges(src: Vec<i64>, dst: Vec<i64>) -> EngineSource {
+    EngineSource::Arrow(
+        RecordBatch::try_from_iter([
+            ("src", Arc::new(Int64Array::from(src)) as ArrayRef),
+            ("dst", Arc::new(Int64Array::from(dst)) as ArrayRef),
+        ])
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn conflicting_inline_properties_on_same_variable_return_no_rows() {
+    let config = GraphConfig::builder()
+        .node_table("N", "id")
+        .rel_table("R", "N", "N", "src", "dst")
+        .rel_table("S", "N", "N", "src", "dst")
+        .build()
+        .unwrap();
+    let nodes = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from(vec![1_i64, 2])) as ArrayRef,
+    )])
+    .unwrap();
+    let sources = HashMap::from([
+        ("N".to_string(), EngineSource::Arrow(nodes)),
+        ("R".to_string(), int_edges(vec![1, 2], vec![2, 1])),
+        ("S".to_string(), int_edges(vec![1], vec![2])),
+    ]);
+    let engine = CypherEngine::new(config, sources, true).await.unwrap();
+
+    for query in [
+        "MATCH (n:N {id: 2})-[:R]->(x:N), (n:N {id: 1})-[:S]->(y:N) RETURN n.id",
+        "MATCH (a:N)-[:R]->(n:N {id: 2}), (n:N {id: 1})-[:S]->(y:N) RETURN n.id",
+    ] {
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(
+            batch.num_rows(),
+            0,
+            "{query} must preserve both constraints"
+        );
+    }
+}
+
+#[tokio::test]
+async fn coverage_only_applies_to_initial_unfiltered_scan_not_hub_after_hop_or_filter() {
+    let config = GraphConfig::builder()
+        .node_table("N", "id")
+        .rel_table("P", "N", "N", "src", "dst")
+        .rel_table("Dense", "N", "N", "src", "dst")
+        .rel_table("Sparse", "N", "N", "src", "dst")
+        .build()
+        .unwrap();
+    let nodes = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from((0_i64..1000).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    // Hub 0 has 100 incoming P edges, 100 outgoing Sparse edges, and no Dense edge.
+    // Node 1 has 1 incoming P edge, 1 Dense edge, and 1 Sparse edge.
+    // Globally: Dense has fan-out 1.0 (coverage 0.999); Sparse has fan-out 50.5 (coverage 0.002).
+    let mut hub = vec![0_i64; 100];
+    hub.push(1);
+    let sources = HashMap::from([
+        ("N".to_string(), EngineSource::Arrow(nodes)),
+        ("P".to_string(), int_edges((2..103).collect(), hub.clone())),
+        (
+            "Dense".to_string(),
+            int_edges((1..1000).collect(), (0..999).collect()),
+        ),
+        ("Sparse".to_string(), int_edges(hub, (2..103).collect())),
+    ]);
+    let engine = CypherEngine::new(config, sources, true).await.unwrap();
+
+    let csr_lines = |plan: &str| -> Vec<String> {
+        // DataFusion plans print bottom-to-top; reverse so index 0 is the first expansion.
+        let mut lines: Vec<String> = plan
+            .lines()
+            .filter(|l| l.contains("CsrExpandExec"))
+            .map(str::to_string)
+            .collect();
+        lines.reverse();
+        lines
+    };
+
+    // Unfiltered query reaching the hub through P: the second hop must use conditional
+    // fan-out and expand Dense (1.0) before Sparse (50.5).
+    let after_hop =
+        "MATCH (a:N)-[:P]->(b:N)-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) RETURN a.id, c.id, d.id";
+    let res = engine.execute(after_hop, HashMap::new()).await.unwrap();
+    assert_eq!(res.num_rows(), 1);
+    let plan = engine.explain(after_hop, HashMap::new()).await.unwrap();
+    let expands = csr_lines(&plan);
+    assert_eq!(expands.len(), 3, "{plan}");
+    assert!(expands[0].contains("take=b["), "{expands:?}");
+    assert!(expands[1].contains("take=d["), "{expands:?}");
+    assert!(expands[2].contains("take=c["), "{expands:?}");
+
+    // Filtered start at the hub: must also use conditional fan-out and expand Dense first.
+    let filtered_hub =
+        "MATCH (b:N {id: 0})-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) RETURN c.id, d.id";
+    let res = engine.execute(filtered_hub, HashMap::new()).await.unwrap();
+    assert_eq!(res.num_rows(), 0);
+    let plan = engine.explain(filtered_hub, HashMap::new()).await.unwrap();
+    let expands = csr_lines(&plan);
+    assert_eq!(expands.len(), 2, "{plan}");
+    assert!(expands[0].contains("take=d["), "{expands:?}");
+    assert!(expands[1].contains("take=c["), "{expands:?}");
+
+    // Unfiltered start on N: the initial expansion scans all of N, so coverage weighting
+    // applies and expands Sparse (0.101) before Dense (0.999).
+    let unfiltered_start =
+        "MATCH (b:N)-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) RETURN b.id, c.id, d.id";
+    let res = engine
+        .execute(unfiltered_start, HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(res.num_rows(), 1);
+    let plan = engine
+        .explain(unfiltered_start, HashMap::new())
+        .await
+        .unwrap();
+    let expands = csr_lines(&plan);
+    assert_eq!(expands.len(), 2, "{plan}");
+    assert!(expands[0].contains("take=c["), "{expands:?}");
+    assert!(expands[1].contains("take=d["), "{expands:?}");
+}
+
+#[tokio::test]
+async fn closing_edge_orientation_is_independent_of_query_phrasing() {
+    let config = GraphConfig::builder()
+        .node_table("Person", "id")
+        .node_table("Comment", "id")
+        .node_table("Post", "id")
+        .rel_table("commentHasCreator", "Comment", "Person", "src", "dst")
+        .rel_table("postHasCreator", "Post", "Person", "src", "dst")
+        .rel_table("replyOfPost", "Comment", "Post", "src", "dst")
+        .build()
+        .unwrap();
+    // 40 comments created by 2 persons (incoming fan-out 20.0, outgoing fan-out 1.0).
+    // Half the comments (0..20) reply to posts (coverage 0.5).
+    let people = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from(vec![0_i64, 1])) as ArrayRef,
+    )])
+    .unwrap();
+    let comments = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from((0_i64..40).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    let posts = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from((0_i64..20).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    let comment_creators: Vec<i64> = (0_i64..40).map(|i| i % 2).collect();
+    let post_creators: Vec<i64> = (0_i64..20)
+        .map(|i| if i < 10 { i % 2 } else { (i + 1) % 2 })
+        .collect();
+    let sources = HashMap::from([
+        ("Person".to_string(), EngineSource::Arrow(people)),
+        ("Comment".to_string(), EngineSource::Arrow(comments)),
+        ("Post".to_string(), EngineSource::Arrow(posts)),
+        (
+            "commentHasCreator".to_string(),
+            int_edges((0..40).collect(), comment_creators),
+        ),
+        (
+            "postHasCreator".to_string(),
+            int_edges((0..20).collect(), post_creators),
+        ),
+        (
+            "replyOfPost".to_string(),
+            int_edges((0..20).collect(), (0..20).collect()),
+        ),
+    ]);
+    let engine = CypherEngine::new(config, sources, true).await.unwrap();
+
+    for pattern in [
+        "(c:Comment)-[:commentHasCreator]->(creator:Person), (c)-[:replyOfPost]->(post:Post)-[:postHasCreator]->(creator)",
+        "(c:Comment)-[:replyOfPost]->(post:Post)-[:postHasCreator]->(creator:Person)<-[:commentHasCreator]-(c)",
+        "(c:Comment)-[:replyOfPost]->(post:Post)-[:postHasCreator]->(creator:Person), (c)-[:commentHasCreator]->(creator)",
+    ] {
+        let query = format!("MATCH {pattern} RETURN COUNT(DISTINCT c.id) AS n");
+        let batch = engine.execute(&query, HashMap::new()).await.unwrap();
+        let count = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 10, "{query}");
+
+        let plan = engine.explain(&query, HashMap::new()).await.unwrap();
+        let mut expands: Vec<&str> = plan
+            .lines()
+            .filter(|l| l.contains("CsrExpandExec"))
+            .collect();
+        expands.reverse();
+        assert_eq!(expands.len(), 3, "{query}:\n{plan}");
+        assert!(expands[0].contains("take=post["), "{query}: {expands:?}");
+        assert!(expands[1].contains("take=creator["), "{query}: {expands:?}");
+        assert!(
+            expands[2].contains("key=c__id") && expands[2].contains("match=creator__id"),
+            "{query}: expected closing edge to walk from c to creator, got {expands:?}"
+        );
+    }
 }

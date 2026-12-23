@@ -355,8 +355,8 @@ impl CypherQuery {
         self
     }
 
-    /// Endpoint coverage per relationship type and direction, weighting hop ordering by
-    /// `fan_out * coverage` (see [`crate::logical_plan::FanOut`]).
+    /// Endpoint coverage per relationship type and direction, weighting the initial expansion
+    /// from an unfiltered node scan by `fan_out * coverage` (see [`crate::logical_plan::FanOut`]).
     pub fn with_coverage(mut self, coverage: crate::logical_plan::FanOut) -> Self {
         self.cached_plan = None;
         self.coverage = Some(coverage);

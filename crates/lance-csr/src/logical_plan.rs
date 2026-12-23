@@ -346,7 +346,8 @@ impl<'a> LogicalPlanner<'a> {
         self
     }
 
-    /// Use `coverage` to weight hop ordering by `fan_out * coverage`.
+    /// Use `coverage` to weight the initial expansion from an unfiltered node scan by
+    /// `fan_out * coverage`.
     pub fn with_coverage(mut self, coverage: Option<&'a FanOut>) -> Self {
         self.coverage = coverage;
         self

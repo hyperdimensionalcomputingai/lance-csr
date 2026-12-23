@@ -42,9 +42,10 @@ enum Selectivity {
 /// The patterns rewritten to start at their most selective node, with hops in the order
 /// [`PatternGraph::next_edge`] picks, or `None` to keep them.
 ///
-/// Returns `None` (plan as written) when neither the start nor the hop order differs from
-/// the text, or when the patterns are outside what this rewrite handles: variable-length
-/// segments, more than one connected component, or bare node patterns.
+/// Returns `None` (plan as written) when neither the start, the hop order, nor any chosen
+/// edge orientation differs from the text, or when the patterns are outside what this
+/// rewrite handles: variable-length segments, more than one connected component, bare node
+/// patterns, or repeated inline property keys / conflicting labels on the same variable.
 pub(crate) fn reorder_patterns(
     patterns: &[GraphPattern],
     filter: Option<&BooleanExpression>,
@@ -80,15 +81,18 @@ pub(crate) fn reorder_patterns(
     if start == textual_start && fan_out.is_none() {
         return None;
     }
-    let (paths, order) = graph.traverse_from(start, fan_out, coverage);
-    if start == textual_start && order.is_sorted() {
+    let start_unfiltered = scores[start] == Selectivity::None;
+    let (paths, order, orientation_changed) =
+        graph.traverse_from(start, start_unfiltered, fan_out, coverage);
+    if start == textual_start && order.is_sorted() && !orientation_changed {
         return None;
     }
     Some(paths)
 }
 
-/// Mean fan-out of `relationship` walked from its left end (`forward`) or its right end,
-/// summed over its types; `None` when a type has no statistics.
+/// Conditional mean fan-out (`edges / distinct_endpoints`) of `relationship` walked from its
+/// left end (`forward`) or its right end, summed over its types; `None` when a type has no
+/// statistics.
 pub(crate) fn hop_fan_out(
     fan_out: &FanOut,
     relationship: &RelationshipPattern,
@@ -97,9 +101,13 @@ pub(crate) fn hop_fan_out(
     hop_effective_fan_out(fan_out, None, relationship, forward)
 }
 
-/// Mean output rows per input row of the bound endpoint, multiplying each type's
-/// conditional fan-out by its source coverage (defaulting missing coverage to `1.0`).
-/// Returns `None` when a type has no fan-out statistics.
+/// Mean output rows per input row of the bound endpoint.
+///
+/// When `coverage` is `Some`, each type's conditional fan-out is multiplied by its label-wide
+/// source coverage (`distinct_endpoints / node_rows`, defaulting missing entries to `1.0`),
+/// giving `edges / node_rows` for an unfiltered full label scan. When `coverage` is `None`,
+/// returns the conditional mean fan-out among participating endpoints. Returns `None` when a
+/// type has no fan-out statistics.
 fn hop_effective_fan_out(
     fan_out: &FanOut,
     coverage: Option<&FanOut>,
@@ -464,8 +472,9 @@ struct Edge {
 }
 
 impl PatternGraph {
-    /// `None` for shapes this rewrite does not handle: bare node patterns and
-    /// variable-length segments.
+    /// `None` for shapes this rewrite does not handle: bare node patterns,
+    /// variable-length segments, or repeated mentions of a variable with overlapping
+    /// inline property keys or conflicting labels.
     fn from_patterns(patterns: &[GraphPattern]) -> Option<Self> {
         let mut graph = Self {
             nodes: Vec::new(),
@@ -475,12 +484,12 @@ impl PatternGraph {
             let GraphPattern::Path(path) = pattern else {
                 return None;
             };
-            let mut from = graph.add_node(&path.start_node);
+            let mut from = graph.add_node(&path.start_node)?;
             for segment in &path.segments {
                 if segment.relationship.length.is_some() {
                     return None;
                 }
-                let to = graph.add_node(&segment.end_node);
+                let to = graph.add_node(&segment.end_node)?;
                 graph.edges.push(Edge {
                     from,
                     relationship: segment.relationship.clone(),
@@ -493,7 +502,11 @@ impl PatternGraph {
     }
 
     /// Register a mention of a node and return its variable, naming anonymous nodes.
-    fn add_node(&mut self, node: &NodePattern) -> String {
+    ///
+    /// Returns `None` when a repeated mention repeats an inline property key already present
+    /// on this variable or specifies a conflicting label, because merging into a single
+    /// `NodePattern` cannot preserve both constraints.
+    fn add_node(&mut self, node: &NodePattern) -> Option<String> {
         let variable = node
             .variable
             .clone()
@@ -504,6 +517,19 @@ impl PatternGraph {
             .find(|n| n.variable.as_deref() == Some(&variable))
         {
             Some(existing) => {
+                if !existing.labels.is_empty()
+                    && !node.labels.is_empty()
+                    && !existing.labels[0].eq_ignore_ascii_case(&node.labels[0])
+                {
+                    return None;
+                }
+                if node
+                    .properties
+                    .keys()
+                    .any(|key| existing.properties.contains_key(key))
+                {
+                    return None;
+                }
                 if existing.labels.is_empty() {
                     existing.labels = node.labels.clone();
                 }
@@ -514,7 +540,7 @@ impl PatternGraph {
                 ..node.clone()
             }),
         }
-        variable
+        Some(variable)
     }
 
     fn is_connected(&self) -> bool {
@@ -540,13 +566,22 @@ impl PatternGraph {
     /// Re-emit every edge as paths that each start at an already-bound variable,
     /// beginning at `start`, taking edges in the order [`Self::next_edge`] picks. A path
     /// keeps extending while the next edge leaves its last node. Also returns the edges'
-    /// indices in the order taken.
+    /// indices in the order taken and whether any edge's chosen orientation changed from
+    /// how it was written.
+    ///
+    /// Endpoint coverage weighting is applied only to the initial expansion from an
+    /// unfiltered node scan (`start_unfiltered && order.is_empty()`), where every node of
+    /// the label is scanned once so `fan_out * coverage = edges / node_rows` estimates the
+    /// first hop's output cardinality. Subsequent expansions and filtered starts retain
+    /// conditional mean fan-out, because reached or filtered subsets can have a very
+    /// different participation rate from the label as a whole.
     fn traverse_from(
         &self,
         start: &str,
+        start_unfiltered: bool,
         fan_out: Option<&FanOut>,
         coverage: Option<&FanOut>,
-    ) -> (Vec<GraphPattern>, Vec<usize>) {
+    ) -> (Vec<GraphPattern>, Vec<usize>, bool) {
         let mut bound: HashSet<String> = HashSet::from([start.to_string()]);
         let mut used = vec![false; self.edges.len()];
         let mut order = Vec::new();
@@ -575,7 +610,14 @@ impl PatternGraph {
         let mut current = start.to_string();
         let mut start_node = self.node(start).clone();
         let mut segments = Vec::new();
-        while let Some(i) = self.next_edge(&current, &bound, &used, fan_out, coverage) {
+        let mut orientation_changed = false;
+        while let Some(i) = self.next_edge(
+            &current,
+            &bound,
+            &used,
+            fan_out,
+            coverage.filter(|_| start_unfiltered && order.is_empty()),
+        ) {
             used[i] = true;
             order.push(i);
             let edge = &self.edges[i];
@@ -584,20 +626,24 @@ impl PatternGraph {
             // on a tie / missing stats, walk from the current node when the edge touches it.
             let prefer_current =
                 edge.from == current || (edge.to != current && bound.contains(edge.from.as_str()));
-            let forward = if bound.contains(edge.from.as_str()) && bound.contains(edge.to.as_str())
-            {
+            let both_bound = bound.contains(edge.from.as_str()) && bound.contains(edge.to.as_str());
+            let (forward, edge_flipped) = if both_bound {
                 match fan_out.and_then(|f| {
                     Some((
                         hop_fan_out(f, &edge.relationship, true)?,
                         hop_fan_out(f, &edge.relationship, false)?,
                     ))
                 }) {
-                    Some((from_out, from_in)) if from_out != from_in => from_out < from_in,
-                    _ => prefer_current,
+                    Some((from_out, from_in)) if from_out != from_in => {
+                        let forward = from_out < from_in;
+                        (forward, !forward)
+                    }
+                    _ => (prefer_current, false),
                 }
             } else {
-                prefer_current
+                (prefer_current, !prefer_current)
             };
+            orientation_changed |= edge_flipped;
             let (from, relationship, next) = if forward {
                 (&edge.from, edge.relationship.clone(), &edge.to)
             } else {
@@ -620,15 +666,16 @@ impl PatternGraph {
         if !segments.is_empty() {
             paths.push(finish(start_node, segments));
         }
-        (paths, order)
+        (paths, order, orientation_changed)
     }
 
     /// The next unused edge with a bound end.
     ///
     /// With fan-out statistics: a closing edge (both ends bound) first, since it only
-    /// removes rows, then the edge with the smallest effective mean fan-out
-    /// (`fan_out * coverage`) from its bound end, so rows multiply as late as possible.
-    /// Without them, or on a tie: an edge leaving the current node, then textual order.
+    /// removes rows, then the edge with the smallest mean fan-out from its bound end
+    /// (weighted by `coverage` when provided for an unfiltered initial scan, conditional
+    /// fan-out otherwise), so rows multiply as late as possible. Without them, or on a tie:
+    /// an edge leaving the current node, then textual order.
     fn next_edge(
         &self,
         current: &str,
@@ -1018,6 +1065,197 @@ mod tests {
             hop_effective_fan_out(&empty, Some(&coverage), &rel, true),
             None
         );
+    }
+
+    #[test]
+    fn coverage_applies_only_to_initial_unfiltered_scan() {
+        // Dense has conditional fan-out 1.0 (coverage 1.0 -> effective 1.0).
+        // Sparse has conditional fan-out 500.5 (coverage 0.0002 -> effective 0.1001).
+        let fan_out: FanOut = [
+            (("p".to_string(), true), 1.0),
+            (("p".to_string(), false), 500.5),
+            (("dense".to_string(), true), 1.0),
+            (("dense".to_string(), false), 1.0),
+            (("sparse".to_string(), true), 500.5),
+            (("sparse".to_string(), false), 1.0),
+        ]
+        .into();
+        let coverage: FanOut = [
+            (("p".to_string(), true), 0.1),
+            (("dense".to_string(), true), 0.9999),
+            (("sparse".to_string(), true), 0.0002),
+        ]
+        .into();
+        let run = |cypher: &str| {
+            let ast = parse_cypher_query(cypher).unwrap();
+            let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+                panic!("expected MATCH");
+            };
+            let filter = ast.where_clause.as_ref().map(|w| &w.expression);
+            reorder_patterns(
+                &clause.patterns,
+                filter,
+                &config(),
+                Some(&fan_out),
+                Some(&coverage),
+            )
+            .map(|ps| describe(&ps))
+        };
+
+        // Unfiltered query reaching b after hop P: second expansion must use conditional
+        // fan-out (Dense 1.0 < Sparse 500.5), keeping Dense first and reordering Sparse first.
+        assert_eq!(
+            run("MATCH (a:N)-[:P]->(b:N)-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) RETURN a, c, d"),
+            None
+        );
+        assert_eq!(
+            run("MATCH (a:N)-[:P]->(b:N)-[:Sparse]->(c:N), (b)-[:Dense]->(d:N) RETURN a, c, d")
+                .as_deref(),
+            Some("a>b>d,b>c")
+        );
+
+        // Filtered start at b (inline property or WHERE): must use conditional fan-out.
+        assert_eq!(
+            run("MATCH (b:N {id: 0})-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) RETURN c, d"),
+            None
+        );
+        assert_eq!(
+            run("MATCH (b:N)-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) WHERE b.id = 0 RETURN c, d"),
+            None
+        );
+        assert_eq!(
+            run("MATCH (b:N {id: 0})-[:Sparse]->(c:N), (b)-[:Dense]->(d:N) RETURN c, d").as_deref(),
+            Some("b>d,b>c")
+        );
+
+        // Unfiltered start at b: initial full label scan uses coverage (Sparse 0.1001 < Dense 0.9999).
+        assert_eq!(
+            run("MATCH (b:N)-[:Dense]->(d:N), (b)-[:Sparse]->(c:N) RETURN b, c, d").as_deref(),
+            Some("b>c,b>d")
+        );
+    }
+
+    #[test]
+    fn repeated_inline_property_keys_and_conflicting_labels_skip_rewrite() {
+        let fan_out: FanOut = [
+            (("r".to_string(), true), 1.0),
+            (("s".to_string(), true), 1.0),
+            (("hasmember".to_string(), true), 50.0),
+            (("hastype".to_string(), true), 1.0),
+        ]
+        .into();
+        let coverage: FanOut = [
+            (("r".to_string(), true), 1.0),
+            (("s".to_string(), true), 0.5),
+        ]
+        .into();
+        let run = |cypher: &str| {
+            let ast = parse_cypher_query(cypher).unwrap();
+            let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+                panic!("expected MATCH");
+            };
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&fan_out),
+                Some(&coverage),
+            )
+            .map(|ps| describe(&ps))
+        };
+
+        // Repeated inline property key on the same variable must not overwrite the first constraint.
+        assert_eq!(
+            run("MATCH (n:N {id: 2})-[:R]->(x:N), (n:N {id: 1})-[:S]->(y:N) RETURN n.id"),
+            None
+        );
+        assert_eq!(
+            run("MATCH (a:N)-[:R]->(n:N {id: 2}), (n:N {id: 1})-[:S]->(y:N) RETURN n.id"),
+            None
+        );
+        // Conflicting labels on the same variable must be left for the planner to reject.
+        assert_eq!(
+            run("MATCH (n:Forum)-[:hasMember]->(p:Person), (n:Tag)-[:hasType]->(tc:Tagclass) RETURN n"),
+            None
+        );
+        // Distinct property keys on repeated mentions of the same variable still merge and reorder.
+        assert_eq!(
+            run("MATCH (a:Forum)-[:hasMember]->(p:Person {name: 'x'}), (p:Person {id: 1})-[:hasType]->(t:Tag) RETURN p")
+                .as_deref(),
+            Some("p>t,p<a")
+        );
+    }
+
+    #[test]
+    fn closing_edge_orientation_works_even_when_edge_order_is_sorted() {
+        let fan_out: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("commenthascreator".to_string(), false), 200.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        let coverage: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("replyofpost".to_string(), true), 0.5),
+            (("posthascreator".to_string(), true), 1.0),
+        ]
+        .into();
+        let run = |cypher: &str, f: &FanOut| {
+            let ast = parse_cypher_query(cypher).unwrap();
+            let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+                panic!("expected MATCH");
+            };
+            reorder_patterns(&clause.patterns, None, &config(), Some(f), Some(&coverage))
+                .map(|ps| describe(&ps))
+        };
+
+        // Chained spelling: edges are already in [0, 1, 2] order, but the closing edge
+        // `<-[:commentHasCreator]-(c)` is written from the high-degree `creator` end.
+        // Rewriting must flip it to `c>creator` instead of returning None.
+        let chained = "MATCH (c:Comment)-[:replyOfPost]->(post:Post)\
+                       -[:postHasCreator]->(creator:Person)<-[:commentHasCreator]-(c) \
+                       RETURN count(c)";
+        assert_eq!(
+            run(chained, &fan_out).as_deref(),
+            Some("c>post>creator,c>creator")
+        );
+
+        // Comma spelling already walking the closing edge from `c`: kept as written (None).
+        let already_cheap = "MATCH (c:Comment)-[:replyOfPost]->(post:Post)\
+                             -[:postHasCreator]->(creator:Person), \
+                             (c)-[:commentHasCreator]->(creator) RETURN count(c)";
+        assert_eq!(run(already_cheap, &fan_out), None);
+
+        // Reversed asymmetry: if `creator` were cheaper, the comma spelling flips to `creator<c`.
+        let reversed_asym: FanOut = [
+            (("commenthascreator".to_string(), true), 200.0),
+            (("commenthascreator".to_string(), false), 1.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        assert_eq!(
+            run(already_cheap, &reversed_asym).as_deref(),
+            Some("c>post>creator<c")
+        );
+
+        // Tied or missing closing-edge stats on sorted phrasings keep the text as written.
+        let tied: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("commenthascreator".to_string(), false), 1.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        assert_eq!(run(chained, &tied), None);
+        assert_eq!(run(already_cheap, &tied), None);
     }
 
     fn implied(predicate: &str) -> Vec<BooleanExpression> {
