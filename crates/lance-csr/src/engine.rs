@@ -469,12 +469,23 @@ fn configured_query(
     let query = CypherQuery::new(text)?
         .with_config(config.clone())
         .with_fan_out(state.fan_out())
+        .with_coverage(state.coverage())
         .with_checked_sources();
     Ok(if use_csr {
         query.with_adjacency(state.adjacency_catalog())
     } else {
         query
     })
+}
+
+/// Relationship metadata and endpoint distinct counts used to compute source coverage.
+#[derive(Clone)]
+struct CoverageInputs {
+    rel_type: String,
+    source_label: Option<String>,
+    distinct_src: Option<usize>,
+    target_label: Option<String>,
+    distinct_dst: Option<usize>,
 }
 
 /// Distinct counts for one dataset's node-id and edge-endpoint columns.
@@ -486,6 +497,10 @@ struct KeyStatsEntry {
     distinct: HashMap<String, usize>,
     /// For a relationship dataset: mean fan-out by direction (outgoing, incoming).
     fan_out: Option<(String, f64, f64)>,
+    /// For a node dataset: total row count, used as the coverage denominator.
+    node_rows: Option<usize>,
+    /// For a relationship dataset: labels and distinct endpoint counts for coverage.
+    coverage_inputs: Option<CoverageInputs>,
 }
 
 /// Id -> row index for one node table, plus the source it came from.
@@ -647,6 +662,21 @@ impl EngineState {
                 ]
             })
             .collect()
+    }
+
+    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
+    fn coverage(&self) -> FanOut {
+        let node_rows: HashMap<String, usize> = self
+            .key_stats
+            .iter()
+            .filter_map(|(name, entry)| entry.node_rows.map(|rows| (name.to_lowercase(), rows)))
+            .collect();
+        compute_coverage(
+            &node_rows,
+            self.key_stats
+                .values()
+                .filter_map(|entry| entry.coverage_inputs.as_ref()),
+        )
     }
 
     fn adjacency_catalog(&self) -> AdjacencyCatalog {
@@ -1222,14 +1252,17 @@ async fn build_key_statistics(
         };
         let mut distinct = HashMap::new();
         let mut to_count = Vec::new();
-        // Relationship type and endpoint columns, for the fan-out once counts are known.
+        let mut node_rows = None;
+        // Relationship type, endpoint columns, and endpoint labels for fan-out and coverage.
         let mut endpoints = None;
         for (_, mapping) in config.iter_node_mappings() {
             if !mapping.label.eq_ignore_ascii_case(name) {
                 continue;
             }
             if let Some(id) = column(&mapping.id_field) {
-                distinct.insert(id.name().clone(), source.num_rows(name).await?);
+                let rows = source.num_rows(name).await?;
+                distinct.insert(id.name().clone(), rows);
+                node_rows = Some(rows);
             }
         }
         for (_, mapping) in config.iter_relationship_mappings() {
@@ -1246,6 +1279,8 @@ async fn build_key_statistics(
                 config.relationship_plan_type(mapping).to_lowercase(),
                 src.name().clone(),
                 dst.name().clone(),
+                mapping.source_label.clone(),
+                mapping.target_label.clone(),
             ));
             match csr.get(mapping.table_name()) {
                 // Built from this same snapshot in this `checkout_latest()`, so its counts are current.
@@ -1289,13 +1324,28 @@ async fn build_key_statistics(
             .map_err(|e| exec_error(format!("Failed to count join keys of {}: {}", name, e)))?;
             distinct.extend(to_count.into_iter().zip(counts));
         }
-        let fan_out = match endpoints {
-            Some((rel_type, src, dst)) if distinct.contains_key(&src) => {
-                let edges = source.num_rows(name).await? as f64;
-                let per = |c: &str| edges / distinct.get(c).copied().unwrap_or(1).max(1) as f64;
-                Some((rel_type, per(&src), per(&dst)))
+        let (fan_out, coverage_inputs) = match endpoints {
+            Some((rel_type, src, dst, source_label, target_label)) => {
+                let fan_out = if distinct.contains_key(&src) {
+                    let edges = source.num_rows(name).await? as f64;
+                    let per = |c: &str| edges / distinct.get(c).copied().unwrap_or(1).max(1) as f64;
+                    Some((rel_type.clone(), per(&src), per(&dst)))
+                } else {
+                    None
+                };
+                let distinct_src = distinct.get(&src).copied();
+                let distinct_dst = distinct.get(&dst).copied();
+                let coverage_inputs =
+                    (distinct_src.is_some() || distinct_dst.is_some()).then_some(CoverageInputs {
+                        rel_type,
+                        source_label,
+                        distinct_src,
+                        target_label,
+                        distinct_dst,
+                    });
+                (fan_out, coverage_inputs)
             }
-            _ => None,
+            None => (None, None),
         };
         if !distinct.is_empty() {
             entries.insert(
@@ -1304,11 +1354,43 @@ async fn build_key_statistics(
                     source: source.clone(),
                     distinct,
                     fan_out,
+                    node_rows,
+                    coverage_inputs,
                 },
             );
         }
     }
     Ok(entries)
+}
+
+/// Compute per-`(rel_type, outgoing)` endpoint coverage clamped to `[0.0, 1.0]`.
+///
+/// Unlabeled mappings, missing node counts, and zero-row endpoint labels are omitted
+/// so callers default them to `1.0`.
+fn compute_coverage<'a>(
+    node_rows: &HashMap<String, usize>,
+    inputs: impl Iterator<Item = &'a CoverageInputs>,
+) -> FanOut {
+    inputs
+        .flat_map(|item| {
+            let ratio = |distinct: Option<usize>, label: Option<&String>| {
+                let distinct = distinct?;
+                let rows = *node_rows.get(&label?.to_lowercase())?;
+                if rows == 0 {
+                    return None;
+                }
+                Some((distinct as f64 / rows as f64).clamp(0.0, 1.0))
+            };
+            [
+                ratio(item.distinct_src, item.source_label.as_ref())
+                    .map(|c| ((item.rel_type.clone(), true), c)),
+                ratio(item.distinct_dst, item.target_label.as_ref())
+                    .map(|c| ((item.rel_type.clone(), false), c)),
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .collect()
 }
 
 /// Most stored CSRs decoding at once; below this, one per core.
@@ -3726,5 +3808,46 @@ mod tests {
             .execute_stream(sql, params(&[("start", 1.into())]))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn compute_coverage_clamps_and_omits_missing_or_zero_rows() {
+        let node_rows: HashMap<String, usize> = [
+            ("comment".to_string(), 200),
+            ("post".to_string(), 50),
+            ("empty".to_string(), 0),
+        ]
+        .into();
+        let inputs = [
+            CoverageInputs {
+                rel_type: "replyofpost".to_string(),
+                source_label: Some("Comment".to_string()),
+                distinct_src: Some(100),
+                target_label: Some("Post".to_string()),
+                // Dangling/duplicate ids exceed node count -> clamped to 1.0.
+                distinct_dst: Some(80),
+            },
+            CoverageInputs {
+                rel_type: "hasempty".to_string(),
+                source_label: Some("Empty".to_string()),
+                distinct_src: Some(10),
+                target_label: Some("Missing".to_string()),
+                distinct_dst: Some(5),
+            },
+            CoverageInputs {
+                rel_type: "unlabeled".to_string(),
+                source_label: None,
+                distinct_src: Some(10),
+                target_label: Some("Post".to_string()),
+                distinct_dst: None,
+            },
+        ];
+        let coverage = compute_coverage(&node_rows, inputs.iter());
+        assert_eq!(coverage.get(&("replyofpost".to_string(), true)), Some(&0.5));
+        assert_eq!(
+            coverage.get(&("replyofpost".to_string(), false)),
+            Some(&1.0)
+        );
+        assert_eq!(coverage.len(), 2);
     }
 }

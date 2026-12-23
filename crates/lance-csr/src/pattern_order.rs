@@ -50,6 +50,7 @@ pub(crate) fn reorder_patterns(
     filter: Option<&BooleanExpression>,
     config: &GraphConfig,
     fan_out: Option<&FanOut>,
+    coverage: Option<&FanOut>,
 ) -> Option<Vec<GraphPattern>> {
     if patterns.iter().any(|p| matches!(p, GraphPattern::Path(path) if path.variable.is_some() || path.shortest.is_some())) { return None; }
     let graph = PatternGraph::from_patterns(patterns)?;
@@ -79,7 +80,7 @@ pub(crate) fn reorder_patterns(
     if start == textual_start && fan_out.is_none() {
         return None;
     }
-    let (paths, order) = graph.traverse_from(start, fan_out);
+    let (paths, order) = graph.traverse_from(start, fan_out, coverage);
     if start == textual_start && order.is_sorted() {
         return None;
     }
@@ -93,8 +94,23 @@ pub(crate) fn hop_fan_out(
     relationship: &RelationshipPattern,
     forward: bool,
 ) -> Option<f64> {
+    hop_effective_fan_out(fan_out, None, relationship, forward)
+}
+
+/// Mean output rows per input row of the bound endpoint, multiplying each type's
+/// conditional fan-out by its source coverage (defaulting missing coverage to `1.0`).
+/// Returns `None` when a type has no fan-out statistics.
+fn hop_effective_fan_out(
+    fan_out: &FanOut,
+    coverage: Option<&FanOut>,
+    relationship: &RelationshipPattern,
+    forward: bool,
+) -> Option<f64> {
     let get = |rel_type: &String, outgoing: bool| {
-        fan_out.get(&(rel_type.to_lowercase(), outgoing)).copied()
+        let key = (rel_type.to_lowercase(), outgoing);
+        let fan = fan_out.get(&key).copied()?;
+        let cov = coverage.and_then(|c| c.get(&key).copied()).unwrap_or(1.0);
+        Some(fan * cov)
     };
     let mut total = None;
     for rel_type in &relationship.types {
@@ -529,6 +545,7 @@ impl PatternGraph {
         &self,
         start: &str,
         fan_out: Option<&FanOut>,
+        coverage: Option<&FanOut>,
     ) -> (Vec<GraphPattern>, Vec<usize>) {
         let mut bound: HashSet<String> = HashSet::from([start.to_string()]);
         let mut used = vec![false; self.edges.len()];
@@ -558,13 +575,29 @@ impl PatternGraph {
         let mut current = start.to_string();
         let mut start_node = self.node(start).clone();
         let mut segments = Vec::new();
-        while let Some(i) = self.next_edge(&current, &bound, &used, fan_out) {
+        while let Some(i) = self.next_edge(&current, &bound, &used, fan_out, coverage) {
             used[i] = true;
             order.push(i);
             let edge = &self.edges[i];
-            // Walk from the current node when the edge touches it, else from a bound end.
-            let forward =
+            // Walk closing edges from the lower conditional fan-out endpoint so a hub's
+            // adjacency list is never scanned when the other end is cheap. Otherwise, or
+            // on a tie / missing stats, walk from the current node when the edge touches it.
+            let prefer_current =
                 edge.from == current || (edge.to != current && bound.contains(edge.from.as_str()));
+            let forward = if bound.contains(edge.from.as_str()) && bound.contains(edge.to.as_str())
+            {
+                match fan_out.and_then(|f| {
+                    Some((
+                        hop_fan_out(f, &edge.relationship, true)?,
+                        hop_fan_out(f, &edge.relationship, false)?,
+                    ))
+                }) {
+                    Some((from_out, from_in)) if from_out != from_in => from_out < from_in,
+                    _ => prefer_current,
+                }
+            } else {
+                prefer_current
+            };
             let (from, relationship, next) = if forward {
                 (&edge.from, edge.relationship.clone(), &edge.to)
             } else {
@@ -593,15 +626,16 @@ impl PatternGraph {
     /// The next unused edge with a bound end.
     ///
     /// With fan-out statistics: a closing edge (both ends bound) first, since it only
-    /// removes rows, then the edge with the smallest mean fan-out from its bound end, so
-    /// rows multiply as late as possible. Without them, or on a tie: an edge leaving the
-    /// current node, then textual order.
+    /// removes rows, then the edge with the smallest effective mean fan-out
+    /// (`fan_out * coverage`) from its bound end, so rows multiply as late as possible.
+    /// Without them, or on a tie: an edge leaving the current node, then textual order.
     fn next_edge(
         &self,
         current: &str,
         bound: &HashSet<String>,
         used: &[bool],
         fan_out: Option<&FanOut>,
+        coverage: Option<&FanOut>,
     ) -> Option<usize> {
         let rank = |e: &Edge| {
             let (from, to) = (
@@ -612,7 +646,8 @@ impl PatternGraph {
                 None => 0.0,
                 Some(_) if from && to => -1.0,
                 // An edge without statistics goes after every edge with them.
-                Some(f) => hop_fan_out(f, &e.relationship, from).unwrap_or(f64::INFINITY),
+                Some(f) => hop_effective_fan_out(f, coverage, &e.relationship, from)
+                    .unwrap_or(f64::INFINITY),
             };
             (cost, e.from != current && e.to != current)
         };
@@ -674,7 +709,7 @@ mod tests {
             panic!("expected MATCH");
         };
         let filter = ast.where_clause.as_ref().map(|w| &w.expression);
-        reorder_patterns(&clause.patterns, filter, &config(), None).map(|ps| describe(&ps))
+        reorder_patterns(&clause.patterns, filter, &config(), None, None).map(|ps| describe(&ps))
     }
 
     /// `a>b,b<c` style summary: start variable then each hop's direction and end.
@@ -740,7 +775,7 @@ mod tests {
         let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
             panic!();
         };
-        let out = reorder_patterns(&clause.patterns, None, &config(), None).unwrap();
+        let out = reorder_patterns(&clause.patterns, None, &config(), None, None).unwrap();
         let GraphPattern::Path(path) = &out[0] else {
             panic!()
         };
@@ -783,21 +818,206 @@ mod tests {
             let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
                 panic!("expected MATCH");
             };
-            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out))
+            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out), None)
                 .map(|ps| describe(&ps))
         };
         // The start stays at the anchor; its tags (2) come before its members (50).
         let star = "MATCH (f:Forum {id: 1})-[:hasMember]->(p:Person), (f)-[:forumHasTag]->(t:Tag) RETURN p, t";
         assert_eq!(reorder(star).as_deref(), Some("f>t,f>p"));
         // Once `t` is bound, the second edge between `f` and `t` closes before the
-        // cheaper hop to the tag class (1).
+        // cheaper hop to the tag class (1), oriented from `f` (2) rather than `t` (40).
         let cycle =
             "MATCH (f:Forum {id: 1})-[:forumHasTag]->(t:Tag), (t)-[:hasType]->(c:Tagclass), \
                      (f)-[:forumHasTag]->(t) RETURN c";
-        assert_eq!(reorder(cycle).as_deref(), Some("f>t<f,t>c"));
+        assert_eq!(reorder(cycle).as_deref(), Some("f>t,f>t>c"));
         // Already cheapest first: the text is kept.
         let kept = "MATCH (f:Forum {id: 1})-[:forumHasTag]->(t:Tag), (f)-[:hasMember]->(p:Person) RETURN p";
         assert_eq!(reorder(kept), None);
+    }
+
+    #[test]
+    fn coverage_breaks_fan_out_ties_and_preserves_none_fallback() {
+        // Q30 shape: conditional out-degree is 1.0 for every edge, but only half of
+        // comments reply to a post (`replyOfPost` coverage = 0.5 vs 1.0).
+        let q = "MATCH (c:Comment)-[:commentHasCreator]->(creator:Person), \
+                 (c)-[:replyOfPost]->(post:Post), \
+                 (post)-[:postHasCreator]->(creator) \
+                 RETURN count(c)";
+        let ast = parse_cypher_query(q).unwrap();
+        let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let fan_out: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("commenthascreator".to_string(), false), 100.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        let coverage: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("replyofpost".to_string(), true), 0.5),
+            (("posthascreator".to_string(), true), 1.0),
+        ]
+        .into();
+
+        // With coverage: picks c>post (0.5) first, then post>creator (1.0, touches current),
+        // then closes c>creator (-1.0), oriented from the lower conditional fan-out end `c`
+        // (1.0 < 100.0) rather than `creator<c`.
+        assert_eq!(
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&fan_out),
+                Some(&coverage),
+            )
+            .map(|ps| describe(&ps))
+            .as_deref(),
+            Some("c>post>creator,c>creator")
+        );
+
+        // Without coverage (None): all outgoing fan-outs tie at 1.0, so textual order
+        // wins (`order.is_sorted()` -> returns None, keeping the query as written).
+        assert_eq!(
+            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out), None),
+            None
+        );
+
+        // Missing coverage entry defaults to 1.0, preserving the same tie-break as None.
+        let empty_coverage = FanOut::new();
+        assert_eq!(
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&fan_out),
+                Some(&empty_coverage),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn closing_edge_walks_from_lower_fan_out_endpoint_and_keeps_ties() {
+        let q = "MATCH (c:Comment)-[:commentHasCreator]->(creator:Person), \
+                 (c)-[:replyOfPost]->(post:Post), \
+                 (post)-[:postHasCreator]->(creator) \
+                 RETURN count(c)";
+        let ast = parse_cypher_query(q).unwrap();
+        let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let coverage: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("replyofpost".to_string(), true), 0.5),
+            (("posthascreator".to_string(), true), 1.0),
+        ]
+        .into();
+
+        // Low outgoing fan-out (1.0) beats high incoming fan-out (200.0) on closing edge.
+        let asymmetric: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("commenthascreator".to_string(), false), 200.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        assert_eq!(
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&asymmetric),
+                Some(&coverage),
+            )
+            .map(|ps| describe(&ps))
+            .as_deref(),
+            Some("c>post>creator,c>creator")
+        );
+
+        // Tied conditional fan-out preserves `prefer_current` (`creator<c`).
+        let tied: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("commenthascreator".to_string(), false), 1.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        assert_eq!(
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&tied),
+                Some(&coverage),
+            )
+            .map(|ps| describe(&ps))
+            .as_deref(),
+            Some("c>post>creator<c")
+        );
+
+        // Missing incoming direction on the closing edge also preserves `prefer_current`.
+        let missing_incoming: FanOut = [
+            (("commenthascreator".to_string(), true), 1.0),
+            (("replyofpost".to_string(), true), 1.0),
+            (("replyofpost".to_string(), false), 10.0),
+            (("posthascreator".to_string(), true), 1.0),
+            (("posthascreator".to_string(), false), 100.0),
+        ]
+        .into();
+        assert_eq!(
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&missing_incoming),
+                Some(&coverage),
+            )
+            .map(|ps| describe(&ps))
+            .as_deref(),
+            Some("c>post>creator<c")
+        );
+    }
+
+    #[test]
+    fn undirected_effective_fan_out_multiplies_each_direction_by_its_coverage() {
+        let fan_out: FanOut = [
+            (("knows".to_string(), true), 10.0),
+            (("knows".to_string(), false), 20.0),
+        ]
+        .into();
+        let coverage: FanOut = [
+            (("knows".to_string(), true), 0.5),
+            (("knows".to_string(), false), 0.25),
+        ]
+        .into();
+        let rel = RelationshipPattern {
+            variable: None,
+            types: vec!["knows".to_string()],
+            direction: RelationshipDirection::Undirected,
+            length: None,
+            properties: HashMap::new(),
+        };
+        // 10.0 * 0.5 + 20.0 * 0.25 = 5.0 + 5.0 = 10.0
+        assert_eq!(
+            hop_effective_fan_out(&fan_out, Some(&coverage), &rel, true),
+            Some(10.0)
+        );
+        // Without coverage: 10.0 + 20.0 = 30.0 (and hop_fan_out is unchanged).
+        assert_eq!(hop_fan_out(&fan_out, &rel, true), Some(30.0));
+        // Missing fan-out stays None (so next_edge treats it as f64::INFINITY).
+        let empty = FanOut::new();
+        assert_eq!(
+            hop_effective_fan_out(&empty, Some(&coverage), &rel, true),
+            None
+        );
     }
 
     fn implied(predicate: &str) -> Vec<BooleanExpression> {

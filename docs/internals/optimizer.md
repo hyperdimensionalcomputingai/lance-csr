@@ -111,10 +111,13 @@ The same edges, endpoints, labels and variables are matched, and the full `WHERE
 match. Only the order of work changes.
 
 The same rewrite chooses the order of the hops after the start, using each relationship's mean fan-out (edges
-divided by distinct source or target ids, collected when the engine is built). Of the hops that touch a bound node,
-it takes a closing edge first, one whose two ends are both bound, because that can only remove rows. Otherwise it
-takes the hop with the smallest mean fan-out from its bound end, so rows multiply as late as possible. A tie goes to
-the hop that continues the current path, then to the written order. In
+divided by distinct source or target ids, collected when the engine is built) and endpoint coverage (distinct source
+or target ids divided by the endpoint label's row count, clamped to `[0, 1]`). Of the hops that touch a bound node,
+it takes a closing edge first, one whose two ends are both bound, because that can only remove rows, and orients it
+from the end with the smaller conditional mean fan-out (falling back to the current node on a tie or when statistics
+are missing) so it does not scan a hub's list unnecessarily. Otherwise it takes the hop with the smallest effective
+mean fan-out (`fan_out * coverage`) from its bound end, so sparse hops prune rows early and rows multiply as late as
+possible. A tie goes to the hop that continues the current path, then to the written order. In
 `MATCH (a:Account {name: $n})-[:T]->(b), (b)<-[:T]-(c), (c)<-[:S]-(a)`, with one `S` edge per account and about
 twelve `T` edges, the walk takes `a`'s `S` edge to `c` first, then `c`'s `T` edges to `b`, and checks the `T`
 edge from `a` to `b` last as a closing edge. Taking the hops as written would expand `b`'s incoming `T` edges
