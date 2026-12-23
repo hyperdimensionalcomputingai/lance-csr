@@ -268,6 +268,7 @@ pub struct LogicalPlanner<'a> {
     variables: HashMap<String, String>, // variable -> label
     config: &'a GraphConfig,
     fan_out: Option<&'a FanOut>,
+    coverage: Option<&'a FanOut>,
     adjacency: Option<&'a crate::csr_expand::AdjacencyCatalog>,
     /// Mark columns created for EXISTS subqueries so far (names `__exists_<n>`).
     exists_marks: usize,
@@ -322,6 +323,7 @@ impl<'a> LogicalPlanner<'a> {
             variables: HashMap::new(),
             config,
             fan_out: None,
+            coverage: None,
             adjacency: None,
             exists_marks: 0,
             node_lists: HashMap::new(),
@@ -341,6 +343,13 @@ impl<'a> LogicalPlanner<'a> {
     /// Use `fan_out` to pick where a path that continues earlier rows starts.
     pub fn with_fan_out(mut self, fan_out: Option<&'a FanOut>) -> Self {
         self.fan_out = fan_out;
+        self
+    }
+
+    /// Use `coverage` to weight the initial expansion from an unfiltered node scan by
+    /// `fan_out * coverage`.
+    pub fn with_coverage(mut self, coverage: Option<&'a FanOut>) -> Self {
+        self.coverage = coverage;
         self
     }
 
@@ -815,6 +824,7 @@ impl<'a> LogicalPlanner<'a> {
         for branch in &query.union_branches {
             let mut planner = LogicalPlanner::new(self.config)
                 .with_fan_out(self.fan_out)
+                .with_coverage(self.coverage)
                 .with_adjacency(self.adjacency);
             planner.rich_paths = self.rich_paths;
             planner.wildcard_relationships = self.wildcard_relationships;
@@ -1167,6 +1177,7 @@ impl<'a> LogicalPlanner<'a> {
                     filter,
                     self.config,
                     self.fan_out,
+                    self.coverage,
                 )
             })
             .flatten();

@@ -110,11 +110,19 @@ flowchart LR
 The same edges, endpoints, labels and variables are matched, and the full `WHERE` clause still applies above the
 match. Only the order of work changes.
 
-The same rewrite chooses the order of the hops after the start, using each relationship's mean fan-out (edges
-divided by distinct source or target ids, collected when the engine is built). Of the hops that touch a bound node,
-it takes a closing edge first, one whose two ends are both bound, because that can only remove rows. Otherwise it
-takes the hop with the smallest mean fan-out from its bound end, so rows multiply as late as possible. A tie goes to
-the hop that continues the current path, then to the written order. In
+The same rewrite chooses the order of the hops after the start, using each relationship's conditional mean fan-out
+(edges divided by distinct source or target ids, collected when the engine is built) and endpoint coverage (distinct
+source or target ids divided by the endpoint label's row count, clamped to `[0, 1]`). Of the hops that touch a bound
+node, it takes a closing edge first, one whose two ends are both bound, because that can only remove rows, and orients
+it from the end with the smaller conditional mean fan-out (falling back to the current node on a tie or when statistics
+are missing) so it does not scan a hub's list unnecessarily, even when the edges stay in their written order. Otherwise
+it takes the hop with the smallest expected fan-out from its bound end, so rows multiply as late as possible. For the
+initial expansion from an unfiltered node scan, where every node of the label is visited once, that estimate weights
+conditional fan-out by endpoint coverage (`fan_out * coverage = edges / node_rows`) so globally sparse hops prune rows
+early. After a predicate or an earlier hop has narrowed the input, the reached nodes need not follow the label's overall
+participation rate, so filtered starts and subsequent hops use conditional mean fan-out alone. A tie goes to the hop
+that continues the current path, then to the written order. Patterns that repeat an inline property key or conflict on a
+label for the same variable are left as written so every constraint stays intact. In
 `MATCH (a:Account {name: $n})-[:T]->(b), (b)<-[:T]-(c), (c)<-[:S]-(a)`, with one `S` edge per account and about
 twelve `T` edges, the walk takes `a`'s `S` edge to `c` first, then `c`'s `T` edges to `b`, and checks the `T`
 edge from `a` to `b` last as a closing edge. Taking the hops as written would expand `b`'s incoming `T` edges
