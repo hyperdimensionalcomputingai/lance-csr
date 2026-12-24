@@ -130,9 +130,10 @@ initial expansion from an unfiltered node scan, where every node of the label is
 conditional fan-out by endpoint coverage (`fan_out * coverage = edges / node_rows`) so globally sparse hops prune rows
 early. After a predicate or an earlier hop has narrowed the input, the reached nodes need not follow the label's overall
 participation rate, so filtered starts and subsequent hops use conditional mean fan-out alone. A tie goes to the hop
-that continues the current path, then to the written order. When `PatternGraph` assigns internal `_anon_N` names to
-anonymous nodes, it reserves all explicit pattern variables (from `pattern_variables()`) so generated names never
-collide with user-written variables. Patterns that repeat an inline property key or conflict on a
+that continues the current path, then to the written order. When naming anonymous nodes, the planner skips
+explicit pattern variables regardless of case. For example, if a query uses `_ANON_1`, assigning `_anon_1` to a
+different node would give both nodes the same ID column. This applies to reordered paths (`_anon_N`) and paths
+planned in their written order (`_node_N`). Patterns that repeat an inline property key or conflict on a
 label for the same variable are left as written so every constraint stays intact. In
 `MATCH (a:Account {name: $n})-[:T]->(b), (b)<-[:T]-(c), (c)<-[:S]-(a)`, with one `S` edge per account and about
 twelve `T` edges, the walk takes `a`'s `S` edge to `c` first, then `c`'s `T` edges to `b`, and checks the `T`

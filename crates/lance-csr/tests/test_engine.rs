@@ -1344,7 +1344,7 @@ async fn closing_edge_orientation_is_independent_of_query_phrasing() {
 }
 
 #[tokio::test]
-async fn anonymous_node_does_not_collide_with_explicit_anon_1() {
+async fn anonymous_nodes_avoid_explicit_names_regardless_of_case() {
     let config = GraphConfig::builder()
         .node_table("Comment", "id")
         .node_table("Person", "id")
@@ -1373,13 +1373,23 @@ async fn anonymous_node_does_not_collide_with_explicit_anon_1() {
     ]);
     let engine = CypherEngine::new(config, sources, true).await.unwrap();
 
-    for query in [
-        "MATCH (c:Comment)-[:CREATED_BY]->(:Person)-[:KNOWS]->(_anon_1:Person) \
-         RETURN c.id, _anon_1.id",
-        "MATCH (c:Comment)-[:CREATED_BY]->(:Person)-[:KNOWS]->(_anon_1:Person) \
-         WHERE _anon_1.id = 2 RETURN c.id, _anon_1.id",
+    // A filter on the far end reorders the path. Both routes generate internal names.
+    for (alias, filtered) in [
+        ("_anon_1", true),
+        ("_node_1", false),
+        ("_ANON_1", true),
+        ("_Node_1", false),
     ] {
-        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        let filter = if filtered {
+            format!("WHERE {alias}.id = 2")
+        } else {
+            String::new()
+        };
+        let query = format!(
+            "MATCH (c:Comment)-[:CREATED_BY]->(:Person)-[:KNOWS]->({alias}:Person) \
+                             {filter} RETURN c.id, {alias}.id"
+        );
+        let batch = engine.execute(&query, HashMap::new()).await.unwrap();
         let c_ids = batch
             .column(0)
             .as_any()

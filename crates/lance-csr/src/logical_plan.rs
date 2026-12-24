@@ -1282,7 +1282,8 @@ impl<'a> LogicalPlanner<'a> {
                         .is_some_and(|v| self.variables.contains_key(v));
 
                     if !already_bound {
-                        let (right, _) = self.plan_node_scan(node)?;
+                        let right =
+                            self.plan_node_scan(node, self.node_variable(node, patterns))?;
                         plan = Some(match plan.take() {
                             None => right,
                             Some(left) => LogicalOperator::Join {
@@ -1309,7 +1310,7 @@ impl<'a> LogicalPlanner<'a> {
                 (GraphPattern::Path(path), PathRoute::SharedTrail) => {
                     plan = Some(self.plan_inventory_path(plan, path, None, filter, false)?);
                 }
-                (GraphPattern::Path(path), _) => plan = Some(self.plan_path(plan, path)?),
+                (GraphPattern::Path(path), _) => plan = Some(self.plan_path(plan, path, patterns)?),
             }
         }
 
@@ -2082,7 +2083,7 @@ impl<'a> LogicalPlanner<'a> {
                 return Err(unsupported("with an unnamed end node"));
             };
             if !self.variables.contains_key(var) {
-                let (scan, _) = self.plan_node_scan(node)?;
+                let scan = self.plan_node_scan(node, var.clone())?;
                 plan = Some(match plan {
                     None => scan,
                     Some(p) => LogicalOperator::Join {
@@ -2494,13 +2495,24 @@ impl<'a> LogicalPlanner<'a> {
             })
     }
 
-    /// Plan a node scan (`ScanByLabel`), returning the operator and its bound variable name.
-    fn plan_node_scan(&mut self, node: &NodePattern) -> Result<(LogicalOperator, String)> {
-        let variable = node
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_node_{}", self.variables.len()));
+    fn node_variable(&self, node: &NodePattern, patterns: &[GraphPattern]) -> String {
+        node.variable.clone().unwrap_or_else(|| {
+            // A later endpoint can already own this column name in any case.
+            let names = crate::pattern_order::pattern_variables(patterns);
+            let mut n = self.variables.len();
+            loop {
+                let name = format!("_node_{n}");
+                if !names.iter().any(|v| v.eq_ignore_ascii_case(&name))
+                    && !self.variables.keys().any(|v| v.eq_ignore_ascii_case(&name))
+                {
+                    return name;
+                }
+                n += 1;
+            }
+        })
+    }
 
+    fn plan_node_scan(&mut self, node: &NodePattern, variable: String) -> Result<LogicalOperator> {
         // Validate label consistency if variable already exists
         self.validate_variable_label(&variable, &node.labels)?;
 
@@ -2515,14 +2527,11 @@ impl<'a> LogicalPlanner<'a> {
         // Register variable with its label
         self.variables.insert(variable.clone(), label.clone());
 
-        Ok((
-            LogicalOperator::ScanByLabel {
-                variable: variable.clone(),
-                label,
-                properties: node.properties.clone(),
-            },
+        Ok(LogicalOperator::ScanByLabel {
             variable,
-        ))
+            label,
+            properties: node.properties.clone(),
+        })
     }
 
     /// Validate that a node's explicit label (if any) matches the already-registered
@@ -2550,6 +2559,7 @@ impl<'a> LogicalPlanner<'a> {
         &mut self,
         base: Option<LogicalOperator>,
         path: &PathPattern,
+        patterns: &[GraphPattern],
     ) -> Result<LogicalOperator> {
         // Establish a base plan. A path that continues earlier rows from a node they don't
         // bind starts with a scan of that node, crossed with those rows.
@@ -2586,7 +2596,8 @@ impl<'a> LogicalPlanner<'a> {
                 (input, var)
             }
             base => {
-                let (scan, var) = self.plan_node_scan(&path.start_node)?;
+                let var = self.node_variable(&path.start_node, patterns);
+                let scan = self.plan_node_scan(&path.start_node, var.clone())?;
                 let plan = match base {
                     Some(p) => LogicalOperator::Join {
                         left: Box::new(p),
@@ -2602,11 +2613,7 @@ impl<'a> LogicalPlanner<'a> {
         // For each segment, add an expand
         for segment in &path.segments {
             // Determine / register target variable
-            let target_variable = segment
-                .end_node
-                .variable
-                .clone()
-                .unwrap_or_else(|| format!("_node_{}", self.variables.len()));
+            let target_variable = self.node_variable(&segment.end_node, patterns);
 
             // Validate label consistency for already-registered variables
             self.validate_variable_label(&target_variable, &segment.end_node.labels)?;
@@ -2679,7 +2686,7 @@ impl<'a> LogicalPlanner<'a> {
             self.validate_variable_label(&start, &path.start_node.labels)?;
             base.ok_or_else(|| GraphError::internal("bound variables have input rows"))?
         } else {
-            let (mut scan, _) = self.plan_node_scan(&path.start_node)?;
+            let mut scan = self.plan_node_scan(&path.start_node, start.clone())?;
             // DataFusion cannot push a WHERE on the start node through PathMatch.
             if let Some(start_only) = filter
                 .filter(|_| !self.mixed_labels.contains(&start))

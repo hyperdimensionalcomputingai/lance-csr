@@ -484,7 +484,7 @@ impl PatternGraph {
         // can never collide with and merge into a user-written variable.
         let mut reserved: HashSet<String> = pattern_variables(patterns)
             .into_iter()
-            .map(str::to_owned)
+            .map(str::to_lowercase)
             .collect();
         for pattern in patterns {
             let GraphPattern::Path(path) = pattern else {
