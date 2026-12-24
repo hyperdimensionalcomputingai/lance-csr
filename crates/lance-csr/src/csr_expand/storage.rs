@@ -200,6 +200,48 @@ mod position_tests {
         assert_eq!(wide_border.get(17), Some(r1));
     }
 
+    #[tokio::test]
+    async fn dense_lance_index_uses_the_width_of_the_actual_row_ids() {
+        use super::{Dataset, Int64Array, NodeRows, RecordBatch};
+        use arrow::record_batch::RecordBatchIterator;
+        use lance::dataset::WriteParams;
+        use std::sync::Arc;
+
+        let nodes = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..8)) as super::ArrayRef,
+        )])
+        .unwrap();
+        for (fragments, stable) in [(1, false), (4, false), (4, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let reader = RecordBatchIterator::new([Ok(nodes.clone())], nodes.schema());
+            let params = WriteParams {
+                max_rows_per_file: nodes.num_rows() / fragments,
+                enable_stable_row_ids: stable,
+                ..Default::default()
+            };
+            let dataset = Dataset::write(
+                reader,
+                dir.path().join("nodes.lance").to_str().unwrap(),
+                Some(params),
+            )
+            .await
+            .unwrap();
+            assert_eq!(dataset.get_fragments().len(), fragments);
+            let rows = NodeRows::from_lance(Arc::new(dataset), "id")
+                .await
+                .unwrap()
+                .unwrap();
+            if fragments == 1 || stable {
+                assert_eq!(rows.position(7), Some(7));
+                assert!(matches!(rows.positions, Positions::Slots { .. }));
+            } else {
+                assert_eq!(rows.position(7), Some((3_u64 << 32) | 1));
+                assert!(matches!(rows.positions, Positions::Slots64 { .. }));
+            }
+        }
+    }
+
     #[test]
     fn resolve_chunk_compacts_slots64_with_nonzero_start() {
         use super::{MemoryTable, NodeRows, TableData};
