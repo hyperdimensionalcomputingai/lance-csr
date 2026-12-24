@@ -12,11 +12,14 @@ from lance_csr import CypherEngine, GraphConfig
 
 
 @pytest.mark.parametrize("lazy", [False, True])
-@pytest.mark.parametrize("degree,width", [(8, 512), (8, 32), (1, 512)])
-def test_filtered_lookup(tmp_path, lazy, degree, width):
+@pytest.mark.parametrize(
+    "middle,degree,width", [(8, 8, 512), (8, 8, 32), (8, 1, 512), (1, 8, 512)]
+)
+def test_filtered_lookup(tmp_path, lazy, middle, degree, width):
     config = (
         GraphConfig.builder()
         .node_table("N", "id")
+        .rel_table("P", "N", "N", "src", "dst")
         .rel_table("R", "N", "N", "src", "dst")
         .rel_table("S", "N", "N", "src", "dst")
         .build()
@@ -26,7 +29,10 @@ def test_filtered_lookup(tmp_path, lazy, degree, width):
     other = [str(i).rjust(width, "x") for i in range(n)]
     tables = {
         "N": pa.table({"id": range(n), "rank": range(n), "note": note, "other": other}),
-        "R": pa.table({"src": [0] * (n + 1), "dst": [*range(n), 0]}),
+        "P": pa.table(
+            {"src": [0] * (n // middle + 1), "dst": [*range(n // middle), 0]}
+        ),
+        "R": pa.table({"src": [i // middle for i in range(n)], "dst": range(n)}),
         "S": pa.table(
             {
                 "src": [i for i in range(n) for _ in range(degree)],
@@ -40,9 +46,9 @@ def test_filtered_lookup(tmp_path, lazy, degree, width):
         }
     engine = CypherEngine(config, tables, use_csr=True)
     query = (
-        "MATCH (a:N)-[:R]->(b:N)-[:S]->(c:N) "
+        "MATCH (a:N)-[:P]->(x:N)-[:R]->(b:N)-[:S]->(c:N) "
         "WHERE a.id = 0 AND c.rank < $cut "
-        "RETURN b.other AS extra, b.note AS value, c.id AS dest"
+        "RETURN b.other AS extra, b.note AS value, c.id AS dest, x.other AS early"
     )
 
     def deferred(cut):
@@ -54,8 +60,8 @@ def test_filtered_lookup(tmp_path, lazy, degree, width):
         return Counter(zip(*(col.to_pylist() for col in table.columns)))
 
     expected = Counter(
-        (other[i], note[i], (i + j) % n)
-        for i in [*range(n), 0]
+        (other[i], note[i], (i + j) % n, other[i // middle])
+        for i in [*range(n), *range(middle)]
         for j in range(degree)
         if (i + j) % n < 10
     )
@@ -63,8 +69,15 @@ def test_filtered_lookup(tmp_path, lazy, degree, width):
     assert not deferred(n)
     assert not deferred(n)
     assert rows(10) == expected
-    assert deferred(10) == (degree == 8 and width == 512)
+    assert deferred(10) == (middle == degree == 8 and width == 512)
     assert rows(10) == expected
     # A different binding of the same template must not inherit the decision.
     assert not deferred(n)
-    assert engine.execute(query, {"cut": n}).num_rows == (n + 1) * degree
+    assert engine.execute(query, {"cut": n}).num_rows == (n + middle) * degree
+
+    # A two-hop chain has just one intermediate node whose text can move.
+    shorter = query.replace("(a:N)-[:P]->", "").replace("a.id = 0", "x.id >= 0")
+    engine.execute(shorter, {"cut": 10})
+    assert "NodeLookupExec: key=b__id" not in engine.explain(
+        shorter, {"cut": 10}, analyze=True
+    )

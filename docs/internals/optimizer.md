@@ -74,12 +74,15 @@ operators to drop unread properties from hops below them (while keeping `PathMat
 ### Repeated queries with a selective final hop
 
 After pruning, the physical planner has a separate opportunity to defer text reads.
-For a fixed-length chain with a target filter on the last hop, the first execution reads properties as usual.
+The last three hops must be fixed-length and non-optional, with no closing edges. The last hop must filter
+its target nodes. The first execution reads properties as usual.
 It measures the text already in the input batches and counts the input and output rows. There is no extra scan.
 
 When the same cached query runs again, the physical planner can fetch earlier nodes' UTF-8 properties
-after that hop. It does so only for a final projection, when the last hop averages at least two neighbours,
-receives at least 4,096 rows and emits at most one row per four input rows. The planner uses the narrowest
+after that hop. The final projection must read text from at least two intermediate nodes that can each
+defer a property because no earlier operator needs it.
+The last two hops must each average at least two neighbours. The final hop must receive at least 4,096
+rows and emit at most one row per 16 input rows. The planner uses the narrowest
 UTF-8 column in each batch and requires an average of at least 256 bytes per row. This conservative check
 can skip a wide property when a short one travels alongside it. Properties used by earlier operators stay in place.
 Each cached hop remembers one qualifying combination of bound inputs and filter. Other bindings keep

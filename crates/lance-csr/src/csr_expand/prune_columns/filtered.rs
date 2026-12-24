@@ -75,7 +75,14 @@ impl Observation {
         {
             return None;
         }
-        fixed_hop(&hop.input)?;
+        // On a two-hop chain the first take can already be contiguous. A
+        // scattered lookup after the filter loses even at low selectivity.
+        // Require an intervening expansion that multiplies earlier text.
+        let middle = fixed_hop(&hop.input)?;
+        if middle.adjacency.mean_degree() < 2.0 {
+            return None;
+        }
+        fixed_hop(&middle.input)?;
         Some(Arc::new(Self {
             hint: hop.hint.clone(),
             key: fingerprint(hop),
@@ -108,7 +115,7 @@ impl Observation {
         if self.finished.fetch_add(1, Ordering::AcqRel) + 1 == partitions {
             let rows = self.input.load(Ordering::Relaxed);
             if rows >= 4096
-                && self.output.load(Ordering::Relaxed) <= rows / 4
+                && self.output.load(Ordering::Relaxed) <= rows / 16
                 && self.bytes.load(Ordering::Relaxed) / rows >= 256
             {
                 let _ = self.hint.set(self.key);
@@ -175,13 +182,14 @@ fn defer_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
             None => groups.push(vec![column]),
         }
     }
-    if groups.is_empty() {
+    // A property of the last input alone never travelled through the middle hop.
+    if groups.len() < 2 {
         return Ok(None);
     }
     reads.sort_unstable();
     reads.dedup();
     let mut narrowed = prune(input, &reads)?.data;
-    for mut group in groups {
+    for group in &mut groups {
         // An intervening predicate may still need the original value.
         group.retain(|c| {
             narrowed
@@ -189,8 +197,14 @@ fn defer_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
                 .index_of_column_by_name(None, c.field.name())
                 .is_none()
         });
+    }
+    groups.retain(|group| !group.is_empty());
+    if groups.len() < 2 {
+        return Ok(None);
+    }
+    for mut group in groups {
         group.sort_unstable_by_key(|c| c.column);
-        let Some(first) = group.first() else { continue };
+        let first = group[0];
         let lookup = NodeLookupNode::with_fields(
             narrowed,
             first.key.clone(),
@@ -281,8 +295,7 @@ mod tests {
         let text = "x".repeat(256);
         let values = StringArray::from_iter_values(std::iter::repeat_n(text.as_str(), 4098));
         let batch = RecordBatch::try_from_iter([("note", Arc::new(values) as ArrayRef)]).unwrap();
-        for (rows, emitted, expected) in [(4095, 0, false), (4096, 1025, false), (4096, 1024, true)]
-        {
+        for (rows, emitted, expected) in [(4095, 0, false), (4096, 257, false), (4096, 256, true)] {
             let obs = Observation::default();
             obs.read(&batch.slice(1, rows));
             obs.finish(2);
