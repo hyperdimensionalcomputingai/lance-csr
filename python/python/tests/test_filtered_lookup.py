@@ -11,11 +11,11 @@ import pytest
 from lance_csr import CypherEngine, GraphConfig
 
 
-@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("storage", ["memory", "sequential", "scattered"])
 @pytest.mark.parametrize(
     "middle,degree,width", [(8, 8, 512), (8, 8, 32), (8, 1, 512), (1, 8, 512)]
 )
-def test_filtered_lookup(tmp_path, lazy, middle, degree, width):
+def test_filtered_lookup(tmp_path, storage, middle, degree, width):
     config = (
         GraphConfig.builder()
         .node_table("N", "id")
@@ -40,7 +40,9 @@ def test_filtered_lookup(tmp_path, lazy, middle, degree, width):
             }
         ),
     }
-    if lazy:
+    if storage == "scattered":
+        tables["N"] = tables["N"].take([(i * 199) % n for i in range(n)])
+    if storage != "memory":
         tables = {
             k: lance.write_dataset(table, tmp_path / k) for k, table in tables.items()
         }
@@ -69,7 +71,9 @@ def test_filtered_lookup(tmp_path, lazy, middle, degree, width):
     assert not deferred(n)
     assert not deferred(n)
     assert rows(10) == expected
-    assert deferred(10) == (middle == degree == 8 and width == 512)
+    assert deferred(10) == (
+        middle == degree == 8 and width == 512 and storage != "sequential"
+    )
     assert rows(10) == expected
     # A different binding of the same template must not inherit the decision.
     assert not deferred(n)

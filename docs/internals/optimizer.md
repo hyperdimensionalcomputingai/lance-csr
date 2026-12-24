@@ -84,7 +84,10 @@ defer a property because no earlier operator needs it.
 The last two hops must each average at least two neighbours. The final hop must receive at least 4,096
 rows and emit at most one row per 16 input rows. The planner uses the narrowest
 UTF-8 column in each batch and requires an average of at least 256 bytes per row. This conservative check
-can skip a wide property when a short one travels alongside it. Properties used by earlier operators stay in place.
+can skip a wide property when a short one travels alongside it. For lazy reads, sequential access can already be
+cheap. A batch contributes to the byte estimate only if most of the first 16 adjacent pairs of input ids map
+to non-adjacent, distinct rows in the preceding target table. This check uses the in-memory position index.
+Properties used by earlier operators stay in place.
 Each cached hop remembers one qualifying combination of bound inputs and filter. Other bindings keep
 the original plan. Use `explain(..., analyze=True)` to see the plan for a repeated execution.
 

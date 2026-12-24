@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use arrow::array::{AsArray, RecordBatch};
+use arrow::array::{AsArray, Int64Array, RecordBatch};
 
 use super::*;
 
@@ -53,6 +53,7 @@ fn fixed_hop(mut plan: &LogicalPlan) -> Option<&CsrExpandNode> {
 pub(in crate::csr_expand) struct Observation {
     hint: Hint,
     key: u64,
+    lazy_rows: Option<Arc<NodeRows>>,
     input: AtomicUsize,
     bytes: AtomicUsize,
     output: AtomicUsize,
@@ -83,14 +84,42 @@ impl Observation {
             return None;
         }
         fixed_hop(&middle.input)?;
+        let target = middle.target.as_ref()?;
+        if hop.key_column
+            != qualify_column(
+                &target.variable,
+                target.rows.schema.field(target.rows.id_index).name(),
+            )
+        {
+            return None;
+        }
         Some(Arc::new(Self {
             hint: hop.hint.clone(),
             key: fingerprint(hop),
+            lazy_rows: (!target.rows.in_memory()).then(|| target.rows.clone()),
             ..Default::default()
         }))
     }
 
-    pub(in crate::csr_expand) fn read(&self, batch: &RecordBatch) {
+    pub(in crate::csr_expand) fn read(&self, batch: &RecordBatch, keys: &Int64Array) {
+        self.input.fetch_add(batch.num_rows(), Ordering::Relaxed);
+        // A sequential Lance take can be cheaper than a few scattered reads.
+        // Only credit text savings for batches whose first keys mostly jump
+        // between rows. The position index is already in memory.
+        if let Some(rows) = &self.lazy_rows {
+            let pairs = keys.values().windows(2).take(16);
+            let count = pairs.len();
+            let jumps = pairs
+                .filter(|pair| {
+                    rows.position(pair[0])
+                        .zip(rows.position(pair[1]))
+                        .is_some_and(|(a, b)| a.abs_diff(b) > 1)
+                })
+                .count();
+            if jumps * 2 <= count {
+                return;
+            }
+        }
         // Offset differences respect slices. Even the narrowest carried string
         // must be wide, so a large root property alone can't justify a lookup.
         let bytes = batch
@@ -103,7 +132,6 @@ impl Observation {
             })
             .min()
             .unwrap_or(0);
-        self.input.fetch_add(batch.num_rows(), Ordering::Relaxed);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -297,7 +325,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("note", Arc::new(values) as ArrayRef)]).unwrap();
         for (rows, emitted, expected) in [(4095, 0, false), (4096, 257, false), (4096, 256, true)] {
             let obs = Observation::default();
-            obs.read(&batch.slice(1, rows));
+            obs.read(&batch.slice(1, rows), &Int64Array::from(vec![0; rows]));
             obs.finish(2);
             assert!(obs.hint.get().is_none());
             obs.emitted(emitted);

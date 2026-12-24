@@ -1730,12 +1730,11 @@ impl ExecutionPlan for CsrExpandExec {
                                 }
                                 return Ok(None);
                             };
-                            let batch = batch?;
-                            if let Some(obs) = &observation {
-                                obs.read(&batch);
-                            }
                             let mut expansion =
-                                BatchExpansion::try_new(batch, key_index, closing_index)?;
+                                BatchExpansion::try_new(batch?, key_index, closing_index)?;
+                            if let Some(obs) = &observation {
+                                obs.read(&expansion.batch, &expansion.keys);
+                            }
                             expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
