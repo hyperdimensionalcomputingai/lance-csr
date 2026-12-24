@@ -192,9 +192,10 @@ async fn late_lookup_empty_results_and_filtered_wide_property() {
 
     // Empty result set with late-looked-up wide columns.
     let empty = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[:LINK]->(d:Item) \
-                 WHERE d.rank = 999 \
+                 WHERE a.id = 1 AND d.rank = 999 \
                  RETURN b.name, b.note, c.note, d.id";
-    assert_matches_join(&join, &csr, empty, false).await;
+    let plan = assert_matches_join(&join, &csr, empty, false).await;
+    assert!(plan.contains("NodeLookupExec"), "{plan}");
 
     // Filter reads b.name while b.note and c.note remain eligible for late lookup.
     let partial = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[:LINK]->(d:Item) \
@@ -216,16 +217,28 @@ async fn late_lookup_top_k_sort_and_variable_rebinding() {
                  RETURN a.id, b.name, b.note, c.id, c.note \
                  ORDER BY c.id, a.id, b.note \
                  LIMIT 4";
-    assert_matches_join(&join, &csr, top_k, true).await;
+    let plan = assert_matches_join(&join, &csr, top_k, true).await;
+    assert!(
+        plan.contains("NodeLookupExec: key=b__id, take=b[b__name]"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("NodeLookupExec: key=c__id, take=c[c__note]"),
+        "{plan}"
+    );
 
-    // Top-k sort via WITH before a second clause (tests Sort(fetch) without final renaming projection).
+    // Top-k sort via WITH before a second clause.
     let with_top_k = "MATCH (a:Item)-[:LINK]->(b:Item) \
                       WITH a.id AS aid, b.id AS bid, b.name AS bname, b.note AS bnote \
                       ORDER BY bid, aid \
                       LIMIT 3 \
                       RETURN aid, bid, bname, bnote \
                       ORDER BY bid, aid";
-    assert_matches_join(&join, &csr, with_top_k, true).await;
+    let plan = assert_matches_join(&join, &csr, with_top_k, true).await;
+    assert!(
+        plan.contains("NodeLookupExec: key=b__id, take=b[b__name, b__note]"),
+        "{plan}"
+    );
 
     // Variable rebinding across WITH where `b` is bound again in the second MATCH.
     let rebound = "MATCH (a:Item)-[:LINK]->(b:Item) \

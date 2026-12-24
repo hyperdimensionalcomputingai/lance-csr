@@ -936,7 +936,26 @@ mod tests {
         assert_eq!(plan.schema().field_names(), expected_fields);
         assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
         assert!(!hop_columns(&plan).contains(&"b__name".to_string()));
-        assert!(!prune_plan(plan).unwrap().transformed);
+        assert!(!prune_plan(plan.clone()).unwrap().transformed);
+
+        // Execute the direct Sort input explicitly. A Cypher RETURN can insert a projection.
+        let batches = crate::engine::build_session_context(Some(1))
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(
+            batches[0]
+                .column_by_name("b__name")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "b"
+        );
 
         // Sort(fetch) over Filter(b__age > 20) -> CsrExpandNode.
         let filtered_other = LogicalPlanBuilder::from(hop_to_b().await)
