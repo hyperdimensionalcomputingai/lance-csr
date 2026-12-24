@@ -71,6 +71,20 @@ everything below it keeps all its columns. Every lance-csr extension node (`CsrE
 `TrailWalk`, `ShortestPath` and `PathMatch`) implements `necessary_children_exprs`, so pruning reaches through path
 operators to drop unread properties from hops below them (while keeping `PathMatch`'s inventory table scans intact).
 
+### Repeated queries with a selective final hop
+
+After pruning, the physical planner has a separate opportunity to defer text reads.
+For a fixed-length chain with a target filter on the last hop, the first execution reads properties as usual.
+It measures the text already in the input batches and counts the input and output rows. There is no extra scan.
+
+When the same cached query runs again, the physical planner can fetch earlier nodes' UTF-8 properties
+after that hop. It does so only for a final projection, when the last hop averages at least two neighbours,
+receives at least 4,096 rows and emits at most one row per four input rows. The planner uses the narrowest
+UTF-8 column in each batch and requires an average of at least 256 bytes per row. This conservative check
+can skip a wide property when a short one travels alongside it. Properties used by earlier operators stay in place.
+Each cached hop remembers one qualifying combination of bound inputs and filter. Other bindings keep
+the original plan. Use `explain(..., analyze=True)` to see the plan for a repeated execution.
+
 ### Why the order matters
 
 `PushCsrTargetFilters` runs before `PruneCsrTargetColumns`. After a filter moves into the node, any columns used only by that filter are no longer

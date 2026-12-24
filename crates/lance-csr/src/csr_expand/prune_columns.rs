@@ -30,6 +30,8 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use super::*;
 
+pub(super) mod filtered;
+
 type DFResult<T> = datafusion::common::Result<T>;
 
 /// Optimizer rule: drop fused target columns, node lookup columns, path values and
