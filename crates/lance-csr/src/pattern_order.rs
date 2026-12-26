@@ -480,16 +480,22 @@ impl PatternGraph {
             nodes: Vec::new(),
             edges: Vec::new(),
         };
+        // Reserve explicit node and relationship names so generated `_anon_<n>` names
+        // can never collide with and merge into a user-written variable.
+        let mut reserved: HashSet<String> = pattern_variables(patterns)
+            .into_iter()
+            .map(str::to_lowercase)
+            .collect();
         for pattern in patterns {
             let GraphPattern::Path(path) = pattern else {
                 return None;
             };
-            let mut from = graph.add_node(&path.start_node)?;
+            let mut from = graph.add_node(&path.start_node, &mut reserved)?;
             for segment in &path.segments {
                 if segment.relationship.length.is_some() {
                     return None;
                 }
-                let to = graph.add_node(&segment.end_node)?;
+                let to = graph.add_node(&segment.end_node, &mut reserved)?;
                 graph.edges.push(Edge {
                     from,
                     relationship: segment.relationship.clone(),
@@ -501,16 +507,28 @@ impl PatternGraph {
         Some(graph)
     }
 
-    /// Register a mention of a node and return its variable, naming anonymous nodes.
+    /// Register a mention of a node and return its variable, naming anonymous nodes
+    /// without colliding with any name in `reserved`.
     ///
     /// Returns `None` when a repeated mention repeats an inline property key already present
     /// on this variable or specifies a conflicting label, because merging into a single
     /// `NodePattern` cannot preserve both constraints.
-    fn add_node(&mut self, node: &NodePattern) -> Option<String> {
-        let variable = node
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_anon_{}", self.nodes.len()));
+    fn add_node(&mut self, node: &NodePattern, reserved: &mut HashSet<String>) -> Option<String> {
+        let variable = match &node.variable {
+            Some(v) => v.clone(),
+            None => {
+                let mut n = self.nodes.len();
+                let candidate = loop {
+                    let name = format!("_anon_{n}");
+                    if !reserved.contains(&name) {
+                        break name;
+                    }
+                    n += 1;
+                };
+                reserved.insert(candidate.clone());
+                candidate
+            }
+        };
         match self
             .nodes
             .iter_mut()
@@ -672,8 +690,10 @@ impl PatternGraph {
     /// The next unused edge with a bound end.
     ///
     /// With fan-out statistics: a closing edge (both ends bound) first, since it only
-    /// removes rows, then the edge with the smallest mean fan-out from its bound end
-    /// (weighted by `coverage` when provided for an unfiltered initial scan, conditional
+    /// removes rows, ordered among ready closing edges by the smaller of its two
+    /// conditional mean fan-outs (unstatsed closing edges after statsed ones, still before
+    /// all open hops); then the open edge with the smallest mean fan-out from its bound
+    /// end (weighted by `coverage` when provided for an unfiltered initial scan, conditional
     /// fan-out otherwise), so rows multiply as late as possible. Without them, or on a tie:
     /// an edge leaving the current node, then textual order.
     fn next_edge(
@@ -689,14 +709,22 @@ impl PatternGraph {
                 bound.contains(e.from.as_str()),
                 bound.contains(e.to.as_str()),
             );
-            let cost = match fan_out {
-                None => 0.0,
-                Some(_) if from && to => -1.0,
+            let (tier, cost) = match fan_out {
+                None => (1u8, 0.0),
+                Some(f) if from && to => (
+                    0u8,
+                    hop_fan_out(f, &e.relationship, true)
+                        .zip(hop_fan_out(f, &e.relationship, false))
+                        .map_or(f64::INFINITY, |(from_out, from_in)| from_out.min(from_in)),
+                ),
                 // An edge without statistics goes after every edge with them.
-                Some(f) => hop_effective_fan_out(f, coverage, &e.relationship, from)
-                    .unwrap_or(f64::INFINITY),
+                Some(f) => (
+                    1u8,
+                    hop_effective_fan_out(f, coverage, &e.relationship, from)
+                        .unwrap_or(f64::INFINITY),
+                ),
             };
-            (cost, e.from != current && e.to != current)
+            (tier, cost, e.from != current && e.to != current)
         };
         self.edges
             .iter()
@@ -705,8 +733,11 @@ impl PatternGraph {
                 !used[*i] && (bound.contains(e.from.as_str()) || bound.contains(e.to.as_str()))
             })
             .map(|(i, e)| (rank(e), i))
-            .min_by(|((ca, ta), ia), ((cb, tb), ib)| {
-                ca.total_cmp(cb).then(ta.cmp(tb)).then(ia.cmp(ib))
+            .min_by(|((ta, ca, na), ia), ((tb, cb, nb), ib)| {
+                ta.cmp(tb)
+                    .then_with(|| ca.total_cmp(cb))
+                    .then(na.cmp(nb))
+                    .then(ia.cmp(ib))
             })
             .map(|(_, i)| i)
     }
@@ -1256,6 +1287,103 @@ mod tests {
         .into();
         assert_eq!(run(chained, &tied), None);
         assert_eq!(run(already_cheap, &tied), None);
+    }
+
+    /// `a>[:R]b,b<[:S]c` summary including relationship types.
+    fn describe_with_types(patterns: &[GraphPattern]) -> String {
+        patterns
+            .iter()
+            .map(|p| {
+                let GraphPattern::Path(path) = p else {
+                    unreachable!()
+                };
+                let mut s = path.start_node.variable.clone().unwrap();
+                for seg in &path.segments {
+                    let dir = match seg.relationship.direction {
+                        RelationshipDirection::Outgoing => '>',
+                        RelationshipDirection::Incoming => '<',
+                        RelationshipDirection::Undirected => '-',
+                    };
+                    let types = seg.relationship.types.join("|");
+                    s.push(dir);
+                    s.push_str(&format!("[:{types}]"));
+                    s.push_str(seg.end_node.variable.as_deref().unwrap());
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn anonymous_nodes_never_collide_with_explicit_anon_variables() {
+        let q = "MATCH (c:Comment)-[:CREATED_BY]->(:Person)-[:KNOWS]->(_anon_1:Person) \
+                 WHERE _anon_1.id = 2 RETURN c.id, _anon_1.id";
+        let ast = parse_cypher_query(q).unwrap();
+        let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let graph = PatternGraph::from_patterns(&clause.patterns).unwrap();
+        assert_eq!(graph.nodes.len(), 3, "anonymous node merged with _anon_1");
+        assert_eq!(graph.edges.len(), 2);
+
+        let filter = ast.where_clause.as_ref().map(|w| &w.expression);
+        assert_eq!(
+            reorder_patterns(&clause.patterns, filter, &config(), None, None)
+                .map(|ps| describe_with_types(&ps))
+                .as_deref(),
+            Some("_anon_1<[:KNOWS]_anon_2<[:CREATED_BY]c")
+        );
+    }
+
+    #[test]
+    fn multiple_ready_closing_edges_order_by_min_fan_out() {
+        let q = "MATCH (a:Forum {id: 1})-[:hasMember]->(b:Person), \
+                 (a)-[:forumHasTag]->(b), (a)-[:hasType]->(b), \
+                 (b)-[:open]->(c:Tag) RETURN c";
+        let ast = parse_cypher_query(q).unwrap();
+        let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let fan_out: FanOut = [
+            (("hasmember".to_string(), true), 1.0),
+            (("hasmember".to_string(), false), 10.0),
+            (("forumhastag".to_string(), true), 500.0),
+            (("forumhastag".to_string(), false), 200.0),
+            (("hastype".to_string(), true), 100.0),
+            (("hastype".to_string(), false), 1.0),
+            (("open".to_string(), true), 0.5),
+            (("open".to_string(), false), 1.0),
+        ]
+        .into();
+
+        // Cheap closing edge `hasType` (written second; min 1.0, oriented from `b`) runs
+        // before expensive closing edge `forumHasTag` (min 200.0, oriented from `b`), and
+        // both precede open hop `open` (0.5).
+        assert_eq!(
+            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out), None)
+                .map(|ps| describe_with_types(&ps))
+                .as_deref(),
+            Some("a>[:hasMember]b<[:hasType]a,b<[:forumHasTag]a,b>[:open]c")
+        );
+
+        // When `hasType` lacks stats, known-stats closing edge `forumHasTag` runs first,
+        // and the unstatsed closing edge still precedes the open hop `open`.
+        let mut missing_hastype = fan_out.clone();
+        missing_hastype.remove(&("hastype".to_string(), true));
+        missing_hastype.remove(&("hastype".to_string(), false));
+        assert_eq!(
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&missing_hastype),
+                None,
+            )
+            .map(|ps| describe_with_types(&ps))
+            .as_deref(),
+            Some("a>[:hasMember]b<[:forumHasTag]a>[:hasType]b>[:open]c")
+        );
     }
 
     fn implied(predicate: &str) -> Vec<BooleanExpression> {

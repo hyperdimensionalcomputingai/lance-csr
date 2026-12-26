@@ -1342,3 +1342,122 @@ async fn closing_edge_orientation_is_independent_of_query_phrasing() {
         );
     }
 }
+
+#[tokio::test]
+async fn anonymous_nodes_avoid_explicit_names_regardless_of_case() {
+    let config = GraphConfig::builder()
+        .node_table("Comment", "id")
+        .node_table("Person", "id")
+        .rel_table("CREATED_BY", "Comment", "Person", "src", "dst")
+        .rel_table("KNOWS", "Person", "Person", "src", "dst")
+        .build()
+        .unwrap();
+    let comments = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from(vec![10_i64, 11, 12])) as ArrayRef,
+    )])
+    .unwrap();
+    let people = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from(vec![1_i64, 2])) as ArrayRef,
+    )])
+    .unwrap();
+    let sources = HashMap::from([
+        ("Comment".to_string(), EngineSource::Arrow(comments)),
+        ("Person".to_string(), EngineSource::Arrow(people)),
+        (
+            "CREATED_BY".to_string(),
+            int_edges(vec![10, 11, 12], vec![1, 1, 1]),
+        ),
+        ("KNOWS".to_string(), int_edges(vec![1], vec![2])),
+    ]);
+    let engine = CypherEngine::new(config, sources, true).await.unwrap();
+
+    // A filter on the far end reorders the path. Both routes generate internal names.
+    for (alias, filtered) in [
+        ("_anon_1", true),
+        ("_node_1", false),
+        ("_ANON_1", true),
+        ("_Node_1", false),
+    ] {
+        let filter = if filtered {
+            format!("WHERE {alias}.id = 2")
+        } else {
+            String::new()
+        };
+        let query = format!(
+            "MATCH (c:Comment)-[:CREATED_BY]->(:Person)-[:KNOWS]->({alias}:Person) \
+                             {filter} RETURN c.id, {alias}.id"
+        );
+        let batch = engine.execute(&query, HashMap::new()).await.unwrap();
+        let c_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let p_ids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut rows: Vec<(i64, i64)> = (0..batch.num_rows())
+            .map(|i| (c_ids.value(i), p_ids.value(i)))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, vec![(10, 2), (11, 2), (12, 2)], "{query}");
+    }
+}
+
+#[tokio::test]
+async fn mixed_label_root_hop_count_uses_degrees_in_place() {
+    let config = GraphConfig::builder()
+        .node_table("Comment", "id")
+        .node_table("Person", "id")
+        .rel_table("commentHasCreator", "Comment", "Person", "src", "dst")
+        .build()
+        .unwrap();
+    // Comment (6 rows) is larger than Person (2 rows); each person has >= 2 comments so
+    // `try_build_root_hop_count` folds `count(c.id)` into an in-place CSR degree lookup.
+    let comments = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from((0_i64..6).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    let people = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from(vec![1_i64, 2])) as ArrayRef,
+    )])
+    .unwrap();
+    let sources = HashMap::from([
+        ("Comment".to_string(), EngineSource::Arrow(comments)),
+        ("Person".to_string(), EngineSource::Arrow(people)),
+        (
+            "commentHasCreator".to_string(),
+            int_edges((0..6).collect(), vec![1, 1, 1, 1, 2, 2]),
+        ),
+    ]);
+    let engine = CypherEngine::new(config, sources, true).await.unwrap();
+    let query = "MATCH (c:Comment)-[:commentHasCreator]->(p:Person) RETURN p.id, count(c.id) AS n";
+    let plan = engine.explain(query, HashMap::new()).await.unwrap();
+    assert!(
+        plan.contains("degrees="),
+        "expected degrees= in plan:\n{plan}"
+    );
+
+    let batch = engine.execute(query, HashMap::new()).await.unwrap();
+    let p_ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let counts = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let mut rows: Vec<(i64, i64)> = (0..batch.num_rows())
+        .map(|i| (p_ids.value(i), counts.value(i)))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![(1, 4), (2, 2)]);
+}
