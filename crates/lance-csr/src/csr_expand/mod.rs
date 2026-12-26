@@ -307,21 +307,24 @@ impl ExtensionPlanner for CsrExtensionPlanner {
             (Some(edge), Some(filter)) => Some(edge.compile_filter(filter, session_state)?),
             _ => None,
         };
-        Ok(Some(Arc::new(CsrExpandExec::new(
-            physical_inputs[0].clone(),
-            node.key_column.clone(),
-            node.endpoints.each_ref().map(Option::is_some),
-            node.adjacency.clone(),
-            node.target.clone(),
-            node.edge.clone(),
-            target_filter,
-            edge_filter,
-            node.closing_column.clone(),
-            node.traversal.clone(),
-            node.degrees.is_some(),
-            node.outer,
-            Arc::new(node.schema.as_arrow().clone()),
-        ))))
+        Ok(Some(Arc::new(
+            CsrExpandExec::new(
+                physical_inputs[0].clone(),
+                node.key_column.clone(),
+                node.endpoints.each_ref().map(Option::is_some),
+                node.adjacency.clone(),
+                node.target.clone(),
+                node.edge.clone(),
+                target_filter,
+                edge_filter,
+                node.closing_column.clone(),
+                node.traversal.clone(),
+                node.degrees.is_some(),
+                node.outer,
+                Arc::new(node.schema.as_arrow().clone()),
+            )
+            .observe(prune_columns::filtered::Observation::new(node)),
+        )))
     }
 }
 
@@ -337,6 +340,9 @@ impl QueryPlanner for CsrQueryPlanner {
         logical_plan: &LogicalPlan,
         session_state: &dyn Session,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        // A hint is optional. If the rewrite cannot preserve the plan, run it unchanged.
+        let deferred = prune_columns::filtered::defer(logical_plan).ok().flatten();
+        let logical_plan = deferred.as_ref().unwrap_or(logical_plan);
         DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(CsrExtensionPlanner)])
             .create_physical_plan(logical_plan, session_state)
             .await

@@ -28,6 +28,7 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
+use super::prune_columns::filtered::{Hint, Observation};
 use super::{
     cooperative_yield, necessary_input_columns, placeholders, plan_error, read_once_after,
     replace_placeholders, take_target, CompiledFilter, CsrBase, EdgeFilterState, EdgeLookup,
@@ -40,6 +41,7 @@ use crate::error::Result;
 /// Logical node: append `(key_output, neighbor_output)` for every neighbour of `key_column`.
 #[derive(Clone)]
 pub struct CsrExpandNode {
+    pub(super) hint: Hint,
     pub(super) input: LogicalPlan,
     /// Input column holding the source node id.
     pub(super) key_column: String,
@@ -107,6 +109,7 @@ impl CsrExpandNode {
             .join(&added)
             .map_err(|e| plan_error(format!("CsrExpand schema: {}", e)))?;
         Ok(Self {
+            hint: Hint::default(),
             input,
             key_column,
             endpoints,
@@ -265,6 +268,7 @@ impl CsrExpandNode {
             target,
             edge,
         )?;
+        node.hint = self.hint.clone();
         node.target_filter = self.target_filter.clone();
         node.edge_filter = self.edge_filter.clone();
         node.closing_column = self.closing_column.clone();
@@ -539,6 +543,7 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
 /// Physical operator for [`CsrExpandNode`]; expands input rows in bounded chunks.
 #[derive(Debug)]
 pub struct CsrExpandExec {
+    observation: Option<Arc<Observation>>,
     output_endpoints: [bool; 3],
     /// Per-partition metrics for `EXPLAIN ANALYZE`.
     metrics: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
@@ -569,6 +574,11 @@ pub struct CsrExpandExec {
 }
 
 impl CsrExpandExec {
+    pub(super) fn observe(mut self, observation: Option<Arc<Observation>>) -> Self {
+        self.observation = observation;
+        self
+    }
+
     fn limited(mut self, fetch: Option<usize>) -> Self {
         self.fetch = fetch;
         self
@@ -613,6 +623,7 @@ impl CsrExpandExec {
             traversal,
             degrees,
             outer,
+            observation: None,
             fetch: None,
             schema,
             properties,
@@ -1566,6 +1577,7 @@ impl ExecutionPlan for CsrExpandExec {
                 self.outer,
                 self.schema.clone(),
             )
+            .observe(self.observation.clone())
             .limited(self.fetch),
         ))
     }
@@ -1685,6 +1697,8 @@ impl ExecutionPlan for CsrExpandExec {
         };
         // Keep one input and one materialization in flight per partition. A hub's
         // remaining neighbours stay in the immutable adjacency until the next poll.
+        let observation = self.observation.clone();
+        let partitions = self.input.output_partitioning().partition_count();
         let state = (input, None, self.fetch);
         let stream =
             futures::stream::try_unfold(state, move |(mut input, mut pending, mut remaining)| {
@@ -1699,6 +1713,7 @@ impl ExecutionPlan for CsrExpandExec {
                 let (target_state, scan_columns) = (target_state.clone(), scan_columns.clone());
                 let edge_columns_state = edge_columns_state.clone();
                 let traversal = traversal.clone();
+                let observation = observation.clone();
                 async move {
                     loop {
                         if remaining == Some(0) {
@@ -1710,10 +1725,16 @@ impl ExecutionPlan for CsrExpandExec {
                         };
                         if pending.is_none() {
                             let Some(batch) = input.next().await else {
+                                if let Some(obs) = &observation {
+                                    obs.finish(partitions);
+                                }
                                 return Ok(None);
                             };
                             let mut expansion =
                                 BatchExpansion::try_new(batch?, key_index, closing_index)?;
+                            if let Some(obs) = &observation {
+                                obs.read(&expansion.batch, &expansion.keys);
+                            }
                             expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
@@ -1843,6 +1864,9 @@ impl ExecutionPlan for CsrExpandExec {
                         .await?;
                         if batch.num_rows() == 0 {
                             continue;
+                        }
+                        if let Some(obs) = &observation {
+                            obs.emitted(batch.num_rows());
                         }
                         let batch = cut(batch, &mut remaining);
                         return Ok(Some((batch, (input, pending, remaining))));
