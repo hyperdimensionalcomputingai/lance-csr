@@ -66,12 +66,9 @@ the branches of a `UNION` do, or a variable bound again after `WITH` to a node o
 directly over a `CsrExpand` or `Filter` chain with no intervening `Projection`, the rule applies the same rewrite using
 the sort's existing keys and adds a trailing projection if needed to preserve the column order.
 
-The rule also hoists unread wide target properties from ancestor hops above a reducing `CsrExpand` (a non-outer,
-non-degree hop with a pushed `target_filter`, `edge_filter`, or `closing_column`), fetching them with a `NodeLookup`
-keyed by id after the hop discards non-matching rows. Columns read by the reducing hop itself, by operators below it,
-or added by that hop's own target lookup stay inline (the hop already filters its own target columns lazily). Standalone
-filters still do not trigger late lookup: the filter that keeps a pattern's relationships distinct sits above every
-multi-hop pattern and removes almost no rows, so a lookup after it would read nearly the same rows the hop did.
+Only a top-k sort triggers late lookup in this rule. A target filter, a relationship filter or a closing edge
+can keep almost every row. In that case, delaying a property read from an earlier hop can replace a sequential
+read with scattered lookups for nearly the same number of rows.
 
 Pruning stops at any operator that doesn't report which input columns it reads (through `necessary_children_exprs`):
 everything below it keeps all its columns. Every lance-csr extension node (`CsrExpand`, `NodeLookup`, `PathExists`,
