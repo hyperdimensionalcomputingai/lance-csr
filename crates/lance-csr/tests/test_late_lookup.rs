@@ -146,8 +146,14 @@ async fn assert_matches_join(
     csr.explain(query, HashMap::new()).await.unwrap()
 }
 
+async fn assert_inline(join: &CypherEngine, csr: &CypherEngine, query: &str) {
+    let plan = assert_matches_join(join, csr, query, false).await;
+    assert!(plan.contains("CsrExpandExec"), "{plan}");
+    assert!(!plan.contains("NodeLookupExec"), "{plan}");
+}
+
 #[tokio::test]
-async fn late_lookup_above_target_filter_preserves_values_nulls_and_multiplicity() {
+async fn target_filter_keeps_ancestor_properties_inline() {
     let (join, csr) = engines().await;
 
     // Repeated intermediate IDs (b=2, c=3), multiple wide cols from same node (b.name, b.note),
@@ -155,57 +161,40 @@ async fn late_lookup_above_target_filter_preserves_values_nulls_and_multiplicity
     let query = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[:LINK]->(d:Item) \
                  WHERE a.id = 1 AND d.rank = 1 \
                  RETURN a.id, b.name, b.note, c.name, c.note, d.id, d.note";
-    let plan = assert_matches_join(&join, &csr, query, false).await;
-    assert!(
-        plan.contains("NodeLookupExec"),
-        "expected NodeLookupExec above reducing hop:\n{plan}"
-    );
+    assert_inline(&join, &csr, query).await;
 }
 
 #[tokio::test]
-async fn late_lookup_above_edge_filter_and_closing_edge() {
+async fn edge_filter_and_closing_edge_keep_ancestor_properties_inline() {
     let (join, csr) = engines().await;
 
     // Edge filter on the final hop (r3.weight >= 10).
     let edge_filter = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[r3:LINK]->(d:Item) \
          WHERE r3.weight >= 10 \
          RETURN a.id, b.name, b.note, c.note, d.id";
-    let plan = assert_matches_join(&join, &csr, edge_filter, false).await;
-    assert!(
-        plan.contains("NodeLookupExec"),
-        "expected NodeLookupExec above edge-filtered hop:\n{plan}"
-    );
+    assert_inline(&join, &csr, edge_filter).await;
 
     // Closing edge (c)-[:LINK]->(a) with ancestor wide properties.
     let closing = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[:LINK]->(a) \
                    RETURN a.id, b.name, b.note, c.name, c.note";
-    let plan = assert_matches_join(&join, &csr, closing, false).await;
-    assert!(
-        plan.contains("NodeLookupExec"),
-        "expected NodeLookupExec above closing hop:\n{plan}"
-    );
+    assert_inline(&join, &csr, closing).await;
 }
 
 #[tokio::test]
-async fn late_lookup_empty_results_and_filtered_wide_property() {
+async fn empty_results_and_filtered_wide_property_match_join() {
     let (join, csr) = engines().await;
 
-    // Empty result set with late-looked-up wide columns.
+    // Empty result with wide columns from earlier hops.
     let empty = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[:LINK]->(d:Item) \
                  WHERE a.id = 1 AND d.rank = 999 \
                  RETURN b.name, b.note, c.note, d.id";
-    let plan = assert_matches_join(&join, &csr, empty, false).await;
-    assert!(plan.contains("NodeLookupExec"), "{plan}");
+    assert_inline(&join, &csr, empty).await;
 
-    // Filter reads b.name while b.note and c.note remain eligible for late lookup.
+    // The filter reads b.name, while only the projection reads b.note and c.note.
     let partial = "MATCH (a:Item)-[:LINK]->(b:Item)-[:LINK]->(c:Item)-[:LINK]->(d:Item) \
                    WHERE b.name = 'beta' AND d.rank = 1 \
                    RETURN a.id, b.name, b.note, c.note, d.id";
-    let plan = assert_matches_join(&join, &csr, partial, false).await;
-    assert!(
-        plan.contains("NodeLookupExec"),
-        "expected NodeLookupExec for eligible wide columns:\n{plan}"
-    );
+    assert_inline(&join, &csr, partial).await;
 }
 
 #[tokio::test]

@@ -73,17 +73,11 @@ fn prune(plan: LogicalPlan, required: &[usize]) -> DFResult<Transformed<LogicalP
             Ok(Transformed::yes(prune(input, &required)?.data))
         }
         Some(Pruned::Narrowed(node, required)) => {
-            match late_lookup_above_reducing_hop(&node, &required)? {
-                Some(plan) => Ok(Transformed::yes(plan)),
-                None => Ok(Transformed::yes(prune_inputs(node, &required)?.data)),
-            }
+            Ok(Transformed::yes(prune_inputs(node, &required)?.data))
         }
         None => match late_lookup(&plan, required)? {
             Some(plan) => Ok(Transformed::yes(plan)),
-            None => match late_lookup_above_reducing_hop(&plan, required)? {
-                Some(plan) => Ok(Transformed::yes(plan)),
-                None => prune_inputs(plan, required),
-            },
+            None => prune_inputs(plan, required),
         },
     }
 }
@@ -120,16 +114,6 @@ fn is_csr_filter_chain(plan: &LogicalPlan) -> bool {
         LogicalPlan::Filter(filter) => is_csr_filter_chain(&filter.input),
         _ => false,
     }
-}
-
-/// True when `hop` can drop input rows via a pushed filter or closing edge (and is not
-/// an outer expansion or degree count, both of which keep every input row).
-fn is_reducing_hop(hop: &CsrExpandNode) -> bool {
-    !hop.outer
-        && hop.degrees.is_none()
-        && (hop.target_filter.is_some()
-            || hop.edge_filter.is_some()
-            || hop.closing_column.is_some())
 }
 
 /// Attach one [`NodeLookupNode`] per distinct lookup key to `plan` for every column in
@@ -286,108 +270,6 @@ fn late_lookup(plan: &LogicalPlan, required: &[usize]) -> DFResult<Option<Logica
     let Some(plan) = wrap_with_lookups(plan, moved)? else {
         return Ok(None);
     };
-    Ok(Some(restore_projection(plan, output_exprs)?))
-}
-
-/// For a reducing [`CsrExpandNode`] (one with a pushed `target_filter`, `edge_filter`,
-/// or `closing_column`), hoist wide target columns that belong to *ancestor* CSR hops
-/// into a [`NodeLookupNode`] above this hop. Columns read by this hop itself, by any
-/// operator below it, or added by this hop's own target lookup stay inline.
-fn late_lookup_above_reducing_hop(
-    plan: &LogicalPlan,
-    required: &[usize],
-) -> DFResult<Option<LogicalPlan>> {
-    let LogicalPlan::Extension(ext) = plan else {
-        return Ok(None);
-    };
-    let Some(hop) = ext.node.as_any().downcast_ref::<CsrExpandNode>() else {
-        return Ok(None);
-    };
-    if !is_reducing_hop(hop) {
-        return Ok(None);
-    }
-    let orig_schema = UserDefinedLogicalNodeCore::schema(hop);
-    let orig_input_width = hop.input.schema().fields().len();
-    if !required
-        .iter()
-        .any(|&i| i < orig_input_width && wide(orig_schema.field(i).data_type()))
-    {
-        return Ok(None);
-    }
-    let expanded = expose_hop_keys(hop.input.clone())?;
-    let input = &expanded.data;
-    let input_schema = input.schema();
-    let mut wide = HashMap::new();
-    hop_wide_columns(input, &mut wide);
-    if wide.is_empty() {
-        return Ok(None);
-    }
-    // Columns of `input_schema` that this hop reads itself.
-    let mut hop_reads = Vec::new();
-    for col_name in std::iter::once(hop.key_column.as_str()).chain(hop.closing_column.as_deref()) {
-        if let Some(idx) = input_schema.index_of_column_by_name(None, col_name) {
-            hop_reads.push(idx);
-        }
-    }
-    for expr in hop.target_filter.iter().chain(&hop.edge_filter) {
-        add_columns(expr, input_schema, &mut hop_reads)?;
-    }
-    hop_reads.sort_unstable();
-    hop_reads.dedup();
-    let mut moved: Vec<(String, &LateColumn)> = Vec::new();
-    for &i in required {
-        if i >= orig_input_width {
-            continue;
-        }
-        let name = orig_schema.field(i).name();
-        let Some(Some(late)) = wide.get(name) else {
-            continue;
-        };
-        let Some(input_idx) = input_schema.index_of_column_by_name(None, name) else {
-            continue;
-        };
-        if hop_reads.contains(&input_idx) {
-            continue;
-        }
-        if input_schema
-            .index_of_column_by_name(None, &late.key)
-            .is_some()
-        {
-            moved.push((name.clone(), late));
-        }
-    }
-    if moved.is_empty() {
-        return Ok(None);
-    }
-    let mut needed: Vec<usize> = required
-        .iter()
-        .copied()
-        .filter(|&i| i < orig_input_width)
-        .filter_map(|i| input_schema.index_of_column_by_name(None, orig_schema.field(i).name()))
-        .filter(|&idx| {
-            !moved
-                .iter()
-                .any(|(name, _)| name == input_schema.field(idx).name())
-        })
-        .chain(hop_reads)
-        .chain(
-            moved
-                .iter()
-                .filter_map(|(_, late)| input_schema.index_of_column_by_name(None, &late.key)),
-        )
-        .collect();
-    needed.sort_unstable();
-    needed.dedup();
-    let pruned_input = prune(input.clone(), &needed)?.data;
-    let new_hop = extension(UserDefinedLogicalNodeCore::with_exprs_and_inputs(
-        hop,
-        UserDefinedLogicalNodeCore::expressions(hop),
-        vec![pruned_input],
-    )?);
-    let Some(plan) = wrap_with_lookups(new_hop, moved)? else {
-        return Ok(None);
-    };
-    let output_exprs = output_column_exprs(orig_schema, required);
     Ok(Some(restore_projection(plan, output_exprs)?))
 }
 
@@ -989,49 +871,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reducing_hop_hoists_ancestor_wide_columns() {
-        // target_filter on c hoists b__name above c while leaving c__name inline.
-        let mut with_target_filter = hop_from_b_to_c(hop_to_b().await).await;
-        with_target_filter.target_filter = Some(col("c__age").gt(lit(20_i64)));
-        let plan = pruned(extension(with_target_filter));
-        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
-        let cols = hop_columns(&plan);
-        assert!(!cols.contains(&"b__name".to_string()));
-        assert!(cols.contains(&"c__name".to_string()));
-        assert!(!prune_plan(plan).unwrap().transformed);
+    async fn filters_and_closing_edges_keep_ancestor_properties_inline() {
+        let first = hop_to_b().await;
+        let second = hop_from_b_to_c(first).await;
+        let mut target = second.clone();
+        target.target_filter = Some(col("c__age").gt(lit(20_i64)));
+        let mut edge = second.clone();
+        edge.edge_filter = Some(lit(true));
+        let closing = second.with_closing_column("a__id".into());
 
-        // closing_column on c hoists b__name above c while leaving c__name inline.
-        let closing = hop_from_b_to_c(hop_to_b().await)
-            .await
-            .with_closing_column("a__id".into());
-        let plan = pruned(extension(closing));
-        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
-        let cols = hop_columns(&plan);
-        assert!(!cols.contains(&"b__name".to_string()));
-        assert!(cols.contains(&"c__name".to_string()));
-        assert!(!prune_plan(plan).unwrap().transformed);
+        for hop in [target, edge, closing] {
+            let plan = pruned(extension(hop.clone()));
+            assert!(lookups(&plan).is_empty());
+            let cols = hop_columns(&plan);
+            assert!(cols.contains(&"b__name".to_string()));
+            assert!(cols.contains(&"c__name".to_string()));
+            assert!(!prune_plan(plan).unwrap().transformed);
 
-        // edge_filter on c hoists b__name above c while leaving c__name inline.
-        let mut with_edge_filter = hop_from_b_to_c(hop_to_b().await).await;
-        with_edge_filter.edge_filter = Some(lit(true));
-        let plan = pruned(extension(with_edge_filter));
-        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
-        let cols = hop_columns(&plan);
-        assert!(!cols.contains(&"b__name".to_string()));
-        assert!(cols.contains(&"c__name".to_string()));
-        assert!(!prune_plan(plan).unwrap().transformed);
-
-        // Parent reading only [a__id, b__name, c__id] narrows c AND still hoists b__name.
-        let mut narrowed = hop_from_b_to_c(hop_to_b().await).await;
-        narrowed.target_filter = Some(col("c__age").gt(lit(20_i64)));
-        let plan = pruned(project(extension(narrowed), &["a__id", "b__name", "c__id"]));
-        assert_eq!(plan.schema().field_names(), ["a__id", "b__name", "c__id"]);
-        assert_eq!(lookups(&plan), vec![vec!["b__name".to_string()]]);
-        let cols = hop_columns(&plan);
-        assert!(cols.contains(&"b__id".to_string()));
-        assert!(!cols.contains(&"b__name".to_string()));
-        assert!(!cols.contains(&"c__name".to_string()));
-        assert!(!prune_plan(plan).unwrap().transformed);
+            // Pruning unused target columns takes a separate path through prune().
+            let fields = ["a__id", "b__name", "c__id"];
+            let plan = pruned(project(extension(hop), &fields));
+            assert_eq!(plan.schema().field_names(), fields);
+            assert!(lookups(&plan).is_empty());
+            let cols = hop_columns(&plan);
+            assert!(cols.contains(&"b__name".to_string()));
+            assert!(!cols.contains(&"c__name".to_string()));
+            assert!(!prune_plan(plan).unwrap().transformed);
+        }
 
         // Filter reading b__name below c keeps b__name inline.
         let filtered_b = LogicalPlanBuilder::from(hop_to_b().await)
