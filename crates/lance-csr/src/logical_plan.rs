@@ -1139,6 +1139,34 @@ impl<'a> LogicalPlanner<'a> {
                 location: snafu::Location::new(file!(), line!(), column!()),
             });
         }
+        // When continuing a UNION (e.g. from `:Post:Comment`), distribute this MATCH
+        // into each branch where shared combined-label variables resolve concretely,
+        // preserving per-clause relationship uniqueness without expanding products.
+        if let Some(LogicalOperator::Union { inputs }) = base.as_ref() {
+            let combined_shared: Vec<String> =
+                crate::pattern_order::pattern_variables(&match_clause.patterns)
+                    .into_iter()
+                    .filter_map(|v| {
+                        self.variables
+                            .iter()
+                            .find(|(k, lbl)| {
+                                k.eq_ignore_ascii_case(v) && self.combined_labels.contains_key(*lbl)
+                            })
+                            .map(|(k, _)| k.clone())
+                    })
+                    .collect();
+            if !combined_shared.is_empty() {
+                if let Some(distributed) = self.plan_on_union_branches(
+                    inputs.clone(),
+                    &combined_shared,
+                    |planner, branch| {
+                        planner.plan_match_clause_with_base(Some(branch), match_clause, filter)
+                    },
+                )? {
+                    return Ok(distributed);
+                }
+            }
+        }
         let typed = self.reuse_relationship_types(&match_clause.patterns)?;
         let mut inferred = MatchClause {
             patterns: crate::pattern_alternatives::infer_labels(
@@ -2248,12 +2276,16 @@ impl<'a> LogicalPlanner<'a> {
                 // distribute OPTIONAL MATCH into each branch where `var` has a concrete label.
                 if self.combined_labels.contains_key(&label) {
                     if let LogicalOperator::Union { inputs } = base {
-                        if let Some(distributed) = self.plan_optional_match_on_branches(
-                            inputs,
-                            clause,
-                            mapped_value,
-                            &shared,
-                        )? {
+                        if let Some(distributed) =
+                            self.plan_on_union_branches(inputs, &shared, |planner, branch| {
+                                planner.plan_optional_match(
+                                    Some(branch),
+                                    clause,
+                                    None,
+                                    mapped_value,
+                                )
+                            })?
+                        {
                             return Ok(distributed);
                         }
                     }
@@ -2960,15 +2992,14 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     /// Plan WITH clause - intermediate projection/aggregation with optional ORDER BY and LIMIT
-    /// Distribute `OPTIONAL MATCH` across UNION branches when a shared variable has a
-    /// combined label (such as `Post|Comment`) and every branch binds the shared variables
-    /// to concrete node labels.
-    fn plan_optional_match_on_branches(
+    /// Distribute a `MATCH` or `OPTIONAL MATCH` across UNION branches when shared
+    /// variables have combined labels (such as `Post|Comment`) and every branch binds
+    /// them to concrete node labels.
+    fn plan_on_union_branches(
         &mut self,
         inputs: Vec<LogicalOperator>,
-        clause: &MatchClause,
-        mapped_value: Option<&ValueExpression>,
         shared: &[String],
+        mut plan_branch: impl FnMut(&mut Self, LogicalOperator) -> Result<LogicalOperator>,
     ) -> Result<Option<LogicalOperator>> {
         let mut branch_labels = Vec::with_capacity(inputs.len());
         for branch in &inputs {
@@ -3015,7 +3046,7 @@ impl<'a> LogicalPlanner<'a> {
                 self.relationship_types = before_rels.clone();
                 self.node_lists = before_lists.clone();
                 self.path_labels = before_paths.clone();
-                let planned = self.plan_optional_match(Some(branch), clause, None, mapped_value)?;
+                let planned = plan_branch(self, branch)?;
                 for (k, v) in &self.variables {
                     let seen = merged_vars.entry(k.clone()).or_default();
                     if !seen.contains(v) {
@@ -5796,5 +5827,64 @@ mod tests {
                 .any(|p| matches!(p.expression, ValueExpression::AggregateFunction { .. })),
             "expected aggregation in WITH projection: {projections:?}"
         );
+    }
+
+    #[test]
+    fn rebind_mixed_label_variable_across_match_clauses() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Post", "id")
+            .node_table("Comment", "id")
+            .node_table("Tag", "id")
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Post",
+                "Person",
+                "src",
+                "dst",
+                Some("post_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Comment",
+                "Person",
+                "src",
+                "dst",
+                Some("comment_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Post",
+                "Tag",
+                "src",
+                "dst",
+                Some("post_tag".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Comment",
+                "Tag",
+                "src",
+                "dst",
+                Some("comment_tag".to_string()),
+            )
+            .build()
+            .unwrap();
+        let query = parse_cypher_query(
+            "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Post:Comment)-[:HAS_TAG]->(t1:Tag) \
+             MATCH (m)-[:HAS_TAG]->(t2:Tag) \
+             RETURN p.id, t1.id, t2.id",
+        )
+        .unwrap();
+        let view = config.planning_view().unwrap();
+        let query = crate::pattern_alternatives::split_pairs(&query, &config, &view).unwrap();
+        let plan = LogicalPlanner::new(&view).plan(&query).unwrap();
+        let LogicalOperator::Project { input, .. } = &plan else {
+            panic!("expected outer Project: {plan:?}");
+        };
+        let LogicalOperator::Union { inputs } = input.as_ref() else {
+            panic!("expected Union over Post and Comment branches: {plan:?}");
+        };
+        assert_eq!(inputs.len(), 2, "{plan:?}");
     }
 }

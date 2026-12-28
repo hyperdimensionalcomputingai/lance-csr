@@ -3921,6 +3921,93 @@ mod tests {
         assert_eq!(int_column(&missing, "len"), vec![-1]);
     }
 
+    #[tokio::test]
+    async fn mixed_label_variable_rebinds_across_match_clauses() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Post", "id")
+            .node_table("Comment", "id")
+            .node_table("Tag", "id")
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Post",
+                "Person",
+                "src",
+                "dst",
+                Some("post_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Comment",
+                "Person",
+                "src",
+                "dst",
+                Some("comment_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Post",
+                "Tag",
+                "src",
+                "dst",
+                Some("post_tag".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Comment",
+                "Tag",
+                "src",
+                "dst",
+                Some("comment_tag".to_string()),
+            )
+            .build()
+            .unwrap();
+        let node_src = |vals: Vec<i64>| {
+            let batch = RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int64Array::from(vals)) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            EngineSource::from_batches(batch.schema(), vec![batch])
+        };
+        let rel_src = |src: Vec<i64>, dst: Vec<i64>| {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "src",
+                    Arc::new(Int64Array::from(src)) as arrow_array::ArrayRef,
+                ),
+                (
+                    "dst",
+                    Arc::new(Int64Array::from(dst)) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            EngineSource::from_batches(batch.schema(), vec![batch])
+        };
+        let mut sources = HashMap::new();
+        sources.insert("Person".to_string(), node_src(vec![10]));
+        // Overlapping id=1 across Post and Comment.
+        sources.insert("Post".to_string(), node_src(vec![1]));
+        sources.insert("Comment".to_string(), node_src(vec![1]));
+        sources.insert("Tag".to_string(), node_src(vec![100, 200]));
+        sources.insert("post_creator".to_string(), rel_src(vec![1], vec![10]));
+        sources.insert("comment_creator".to_string(), rel_src(vec![1], vec![10]));
+        // Post 1 has tag 100; Comment 1 has tag 200.
+        sources.insert("post_tag".to_string(), rel_src(vec![1], vec![100]));
+        sources.insert("comment_tag".to_string(), rel_src(vec![1], vec![200]));
+
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        // Separate MATCH clauses allow traversing the same HAS_TAG edge twice (t1 == t2)
+        // and must NOT cross Post(1) with Comment(1)'s tags.
+        let query = "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Post:Comment)-[:HAS_TAG]->(t1:Tag) \
+                     MATCH (m)-[:HAS_TAG]->(t2:Tag) \
+                     RETURN t1.id AS t1, t2.id AS t2 \
+                     ORDER BY t1, t2";
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(int_column(&batch, "t1"), vec![100, 200]);
+        assert_eq!(int_column(&batch, "t2"), vec![100, 200]);
+    }
+
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves
     /// schema on empty results, and enforces the same read-only checks as `execute`.
     #[tokio::test]
