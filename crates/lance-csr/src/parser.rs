@@ -22,8 +22,10 @@ use std::collections::HashMap;
 
 /// Parse one complete Cypher query with an optional trailing semicolon.
 pub fn parse_cypher_query(input: &str) -> Result<CypherQuery> {
+    let cleaned = blank_comments(input);
+    let src = cleaned.as_ref();
     PROGRESS.with(|p| *p.borrow_mut() = Progress::default());
-    let result = cypher_query(input);
+    let result = cypher_query(src);
     let progress = PROGRESS.with(|p| std::mem::take(&mut *p.borrow_mut()));
 
     let remaining = match result {
@@ -35,10 +37,64 @@ pub fn parse_cypher_query(input: &str) -> Result<CypherQuery> {
             }
             remaining
         }
-        Err(_) => input,
+        Err(_) => src,
     };
     Err(unsupported_clause_error(input)
-        .unwrap_or_else(|| syntax_error(input, input.len() - remaining.len(), progress)))
+        .unwrap_or_else(|| syntax_error(input, src.len() - remaining.len(), progress)))
+}
+
+/// Replace `//...` line comments and closed `/*...*/` block comments outside quotes and
+/// backticks with spaces, preserving `\n` and byte length so error positions stay exact.
+fn blank_comments(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('/') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = input.as_bytes().to_vec();
+    let len = out.len();
+    let mut i = 0;
+    let mut changed = false;
+    while i < len {
+        let b = out[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            i += 1;
+            while i < len && out[i] != b {
+                i += if out[i] == b'\\' && b != b'`' && i + 1 < len && out[i + 1].is_ascii() {
+                    2
+                } else {
+                    1
+                };
+            }
+            i += 1;
+        } else if out[i..].starts_with(b"//") {
+            changed = true;
+            while i < len && out[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+        } else if out[i..].starts_with(b"/*") {
+            if let Some(rel_end) = input[i + 2..].find("*/") {
+                changed = true;
+                let end = i + 2 + rel_end + 2;
+                for byte in &mut out[i..end] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                i = end;
+            } else {
+                // Leave an unclosed block comment intact so the parser reports a syntax error.
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if changed {
+        // SAFETY: we only replaced ASCII bytes (`/`..non-`\n`) inside comments with ASCII spaces.
+        std::borrow::Cow::Owned(String::from_utf8(out).expect("comments stay valid UTF-8"))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
 }
 
 /// How far the parser got before failing, and what it expected there.
@@ -959,6 +1015,22 @@ fn comparison_expression(input: &str) -> IResult<&str, BooleanExpression> {
             }),
         ));
     }
+    // Match =~ regex (full-string match, per openCypher)
+    if let Ok((input_after_regex, (_, _, pattern))) =
+        tuple((tag("=~"), multispace0, value_expression))(input)
+    {
+        return Ok((
+            input_after_regex,
+            BooleanExpression::Comparison {
+                left: ValueExpression::ScalarFunction {
+                    name: "__string_regex".into(),
+                    args: vec![left, pattern],
+                },
+                operator: ComparisonOperator::Equal,
+                right: ValueExpression::Literal(PropertyValue::Boolean(true)),
+            },
+        ));
+    }
     // Match is null
     if let Ok((rest, ())) = is_null_comparison(input) {
         return Ok((rest, BooleanExpression::IsNull(left_clone)));
@@ -1167,8 +1239,8 @@ fn map_literal(input: &str) -> IResult<&str, ValueExpression> {
     ))
 }
 
-// Parse a value expression: arithmetic over primaries, `*` `/` `%` binding tighter than
-// `+` `-`, all left-associative.
+// Parse a value expression: arithmetic over primaries, `^` tighter than `*` `/` `%` tighter
+// than `+` `-`, all left-associative.
 fn value_expression(input: &str) -> IResult<&str, ValueExpression> {
     arithmetic_level(
         input,
@@ -1183,25 +1255,23 @@ fn arithmetic_level<'a>(
     input: &'a str,
     operators: &[(char, ArithmeticOperator)],
 ) -> IResult<&'a str, ValueExpression> {
-    let tighter = |i: &'a str| {
-        if operators[0].0 == '+' {
-            arithmetic_level(
-                i,
-                &[
-                    ('*', ArithmeticOperator::Multiply),
-                    ('/', ArithmeticOperator::Divide),
-                    ('%', ArithmeticOperator::Modulo),
-                ],
-            )
-        } else {
-            primary_value_expression(i)
-        }
+    let tighter = |i: &'a str| match operators[0].0 {
+        '+' => arithmetic_level(
+            i,
+            &[
+                ('*', ArithmeticOperator::Multiply),
+                ('/', ArithmeticOperator::Divide),
+                ('%', ArithmeticOperator::Modulo),
+            ],
+        ),
+        '*' => arithmetic_level(i, &[('^', ArithmeticOperator::Power)]),
+        _ => primary_value_expression(i),
     };
     let (mut input, mut left) = tighter(input)?;
     loop {
         let Ok((after_op, (_, op, _))) = tuple((
             multispace0,
-            one_of::<_, _, nom::error::Error<&str>>("+-*/%"),
+            one_of::<_, _, nom::error::Error<&str>>("+-*/%^"),
             multispace0,
         ))(input) else {
             break;
@@ -3204,5 +3274,27 @@ mod tests {
             assert!(err.to_string().contains(expected_text), "{query}: {err}");
             assert!(!err.to_string().contains("Error {"), "{query}: {err}");
         }
+    }
+
+    #[test]
+    fn test_comments_line_and_block() {
+        let q = "// leading comment with UTF-8: Slavoj Žižek\n\
+                 /* block\ncomment */\n\
+                 MATCH (p:Person) // inline comment\n\
+                 WHERE p.url = 'https://example.com' /* keep url */\n\
+                 RETURN p.name // trailing without newline";
+        let parsed = parse_cypher_query(q).expect("comments should parse");
+        assert_eq!(parsed.reading_clauses.len(), 1);
+        assert!(parsed.where_clause.is_some());
+
+        // Unclosed block comment stays a parse error.
+        assert!(parse_cypher_query("/* unclosed\nMATCH (n) RETURN n").is_err());
+
+        // Error position stays anchored to the original query text.
+        let err = parse_cypher_query("// ok\nFETCH (n) RETURN n").unwrap_err();
+        let GraphError::ParseError { line, column, .. } = err else {
+            panic!("expected ParseError, got {err}");
+        };
+        assert_eq!((line, column), (2, 1));
     }
 }
