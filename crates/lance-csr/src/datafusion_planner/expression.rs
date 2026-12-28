@@ -1821,7 +1821,10 @@ mod tests {
 
         let batch = RecordBatch::try_from_iter([
             ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
-            ("first", Arc::new(StringArray::from(vec!["Ada"])) as ArrayRef),
+            (
+                "first",
+                Arc::new(StringArray::from(vec!["Ada"])) as ArrayRef,
+            ),
             (
                 "last",
                 Arc::new(StringArray::from(vec!["Lovelace"])) as ArrayRef,

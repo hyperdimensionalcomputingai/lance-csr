@@ -845,8 +845,8 @@ pub fn classify_function(name: &str) -> FunctionType {
         "count" | "sum" | "avg" | "min" | "max" | "collect" => FunctionType::Aggregate,
         "tolower" | "lower" | "toupper" | "upper" | "coalesce" | "date_part" | "to_epoch_ms"
         | "length" | "nodes" | "size" | "range" | "__index" | "__list" | "tostring" | "head"
-        | "tointeger" | "tofloat" | "date" | "datetime" | "duration.inseconds" | "ln"
-        | "log10" | "exp" | "sin" | "cos" | "atan2" | "pow" | "power" => FunctionType::Scalar,
+        | "tointeger" | "tofloat" | "date" | "datetime" | "duration.inseconds" | "ln" | "log10"
+        | "exp" | "sin" | "cos" | "atan2" | "pow" | "power" => FunctionType::Scalar,
         // Vector functions are handled separately as special variants
         _ => FunctionType::Unknown,
     }
