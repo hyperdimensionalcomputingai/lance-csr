@@ -176,6 +176,25 @@ impl CsrExpandNode {
         loops: &str,
         include_loops: bool,
     ) -> Option<LogicalPlan> {
+        let degrees = Self::degrees_on_rows(plan, count, loops)?;
+        let column = |name: &str| Expr::Column(Column::new_unqualified(name));
+        let mut columns = vec![column(key).alias(key_alias), column(count)];
+        if include_loops {
+            columns.push(column(loops));
+        }
+        LogicalPlanBuilder::from(degrees)
+            .project(columns)
+            .and_then(|b| b.build())
+            .ok()
+    }
+
+    /// `plan`, as for [`Self::degrees_plan`], lowered to a degree count that keeps every
+    /// input column and appends `count` and `loops` to each input row.
+    pub(crate) fn degrees_on_rows(
+        plan: &LogicalPlan,
+        count: &str,
+        loops: &str,
+    ) -> Option<LogicalPlan> {
         let mut plan = PushCsrTargetFilters
             .rewrite(
                 plan.clone(),
@@ -210,18 +229,9 @@ impl CsrExpandNode {
         counted
             .count_degrees([count, loops].map(|n| Field::new(n, DataType::Int64, false)))
             .ok()?;
-        let degrees = LogicalPlan::Extension(Extension {
+        Some(LogicalPlan::Extension(Extension {
             node: Arc::new(counted),
-        });
-        let column = |name: &str| Expr::Column(Column::new_unqualified(name));
-        let mut columns = vec![column(key).alias(key_alias), column(count)];
-        if include_loops {
-            columns.push(column(loops));
-        }
-        LogicalPlanBuilder::from(degrees)
-            .project(columns)
-            .and_then(|b| b.build())
-            .ok()
+        }))
     }
 
     fn count_degrees(&mut self, fields: [Field; 2]) -> Result<()> {

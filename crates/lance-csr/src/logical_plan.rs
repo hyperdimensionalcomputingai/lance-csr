@@ -889,8 +889,7 @@ impl<'a> LogicalPlanner<'a> {
                         }
                     }
                     if j > i + 1 {
-                        let reordered =
-                            reorder_match_clauses(&reading_clauses[i..j], filter, self.config);
+                        let reordered = reorder_match_clauses(&reading_clauses[i..j], filter);
                         for clause in reordered {
                             plan = Some(self.plan_reading_clause_with_base(
                                 plan,
@@ -3316,15 +3315,16 @@ impl<'a> LogicalPlanner<'a> {
 fn reorder_match_clauses(
     run: &[ReadingClause],
     filter: Option<&BooleanExpression>,
-    config: &GraphConfig,
 ) -> Vec<MatchClause> {
-    let mut clauses: Vec<MatchClause> = run
-        .iter()
-        .map(|c| match c {
-            ReadingClause::Match(m) => m.clone(),
-            _ => unreachable!("run contains only Match clauses"),
-        })
-        .collect();
+    let unchanged = || -> Vec<MatchClause> {
+        run.iter()
+            .map(|c| match c {
+                ReadingClause::Match(m) => m.clone(),
+                _ => unreachable!("plan_reading_clauses passes runs of MATCH clauses only"),
+            })
+            .collect()
+    };
+    let mut clauses = unchanged();
     // Bail out if any clause uses shortestPath, named paths, or variable-length hops.
     let eligible = clauses.iter().all(|c| {
         c.patterns.iter().all(|p| match p {
@@ -3389,13 +3389,7 @@ fn reorder_match_clauses(
                             }
                         }
                         if conflict {
-                            return run
-                                .iter()
-                                .map(|rc| match rc {
-                                    ReadingClause::Match(m) => m.clone(),
-                                    _ => unreachable!(),
-                                })
-                                .collect();
+                            return unchanged();
                         }
                         continue;
                     }
@@ -3407,6 +3401,35 @@ fn reorder_match_clauses(
             c.patterns = new_patterns;
             kept_clauses.push(c);
         }
+    }
+    // A path mention with another label, or with a folded key already set, would drop the
+    // bare clause's constraint when merged; keep the clauses as written instead.
+    let folding_conflicts = kept_clauses.iter().flat_map(|c| &c.patterns).any(|p| {
+        let GraphPattern::Path(path) = p else {
+            return false;
+        };
+        std::iter::once(&path.start_node)
+            .chain(path.segments.iter().map(|s| &s.end_node))
+            .any(|n| {
+                let Some(key) = n.variable.as_ref().map(|v| v.to_lowercase()) else {
+                    return false;
+                };
+                let label_differs = folded_labels.get(&key).is_some_and(|ls| {
+                    !n.labels.is_empty()
+                        && (n.labels.len() != ls.len()
+                            || n.labels
+                                .iter()
+                                .zip(ls)
+                                .any(|(a, b)| !a.eq_ignore_ascii_case(b)))
+                });
+                let key_repeated = folded_props
+                    .get(&key)
+                    .is_some_and(|props| n.properties.keys().any(|k| props.contains_key(k)));
+                label_differs || key_repeated
+            })
+    });
+    if folding_conflicts {
+        return unchanged();
     }
     if !folded_labels.is_empty() || !folded_props.is_empty() {
         let mut applied_props: HashSet<String> = HashSet::new();
@@ -3519,7 +3542,6 @@ fn reorder_match_clauses(
                     }
                 }
             }
-            let _ = config;
             // For a connected component, edges >= total distinct nodes guarantees at least one cycle.
             let has_cycle = edges >= vars.len() + anon_nodes && edges > 0;
             (vars, has_cycle, selective)
@@ -3557,7 +3579,7 @@ fn reorder_match_clauses(
     let mut slots: Vec<Option<MatchClause>> = kept_clauses.into_iter().map(Some).collect();
     order
         .into_iter()
-        .map(|i| slots[i].take().unwrap())
+        .map(|i| slots[i].take().expect("each clause index is taken once"))
         .collect()
 }
 
@@ -4084,6 +4106,30 @@ fn promote_pk_equalities(
 mod tests {
     use super::*;
     use crate::{parser::parse_cypher_query, NodeMapping};
+
+    #[test]
+    fn bare_node_fold_keeps_clauses_when_a_path_mention_conflicts() {
+        let fold = |q: &str| {
+            let ast = parse_cypher_query(q).unwrap();
+            reorder_match_clauses(&ast.reading_clauses, None)
+        };
+        // A different label or an already-set key would lose the bare clause's constraint.
+        for q in [
+            "MATCH (x:Person) MATCH (x:Post)-[:R]->(y) RETURN y",
+            "MATCH (x {id: 1}) MATCH (x {id: 2})-[:R]->(y) RETURN y",
+            "MATCH (x {id: 1}) MATCH (x)-[:R]->(y), (x {id: 2})-[:R]->(z) RETURN y",
+        ] {
+            assert_eq!(fold(q).len(), 2, "{q}");
+        }
+        // A compatible bare clause folds into the path mention.
+        let folded = fold("MATCH (x:Person {id: 1}) MATCH (x)-[:R]->(y) RETURN y");
+        assert_eq!(folded.len(), 1);
+        let GraphPattern::Path(path) = &folded[0].patterns[0] else {
+            panic!("expected a path");
+        };
+        assert_eq!(path.start_node.labels, vec!["Person".to_string()]);
+        assert!(path.start_node.properties.contains_key("id"));
+    }
 
     #[test]
     fn unwind_lowers_list_comprehension() {

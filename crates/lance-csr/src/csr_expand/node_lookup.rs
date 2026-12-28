@@ -654,7 +654,15 @@ impl ExecutionPlan for ParamRowExec {
                     self.param_name
                 )
             })?;
-        let cast_val = value.cast_to(&self.data_type)?;
+        // An id that does not fit the key type matches no row: cast it to null, which the
+        // lookup's `IS NOT NULL` filter drops, as a scan's equality filter would.
+        let cast_val = value.cast_to_with_options(
+            &self.data_type,
+            &arrow::compute::CastOptions {
+                safe: true,
+                ..Default::default()
+            },
+        )?;
         let array = cast_val.to_array_of_size(1)?;
         let batch = RecordBatch::try_new(self.schema.clone(), vec![array])?;
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -672,6 +680,37 @@ pub(super) fn plan_param_row(node: &ParamRowNode) -> Arc<dyn ExecutionPlan> {
 mod tests {
     use super::*;
     use arrow::array::StringArray;
+
+    #[tokio::test]
+    async fn param_row_casts_out_of_range_ids_to_null() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::SessionConfig;
+
+        let node = ParamRowNode::try_new("id".into(), "key".into(), DataType::Int32).unwrap();
+        let exec = plan_param_row(&node);
+        let run = |value: i64| {
+            let params = std::collections::HashMap::from([(
+                "id".to_string(),
+                ScalarValue::Int64(Some(value)),
+            )]);
+            let config =
+                SessionConfig::new().with_extension(Arc::new(QueryParams(Arc::new(params))));
+            let ctx = Arc::new(TaskContext::default().with_session_config(config));
+            let exec = exec.clone();
+            async move {
+                let batches = datafusion::physical_plan::collect(exec, ctx).await.unwrap();
+                batches[0].column(0).clone()
+            }
+        };
+        assert_eq!(
+            run(7)
+                .await
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .value(0),
+            7
+        );
+        assert!(run(i64::from(i32::MAX) + 1).await.is_null(0));
+    }
 
     #[tokio::test]
     async fn looks_up_columns_with_nulls_for_unknown_ids() {

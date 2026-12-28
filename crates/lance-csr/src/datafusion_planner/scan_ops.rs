@@ -197,8 +197,21 @@ impl DataFusionPlanner {
             {
                 return Ok(None);
             }
-            if matches!(pk_value, PropertyValue::Integer(_)) && !id_field.data_type().is_integer() {
-                return Ok(None);
+            if let PropertyValue::Integer(value) = pk_value {
+                // A literal outside the key type (or a non-integer key) keeps the scan, whose
+                // equality filter compares without narrowing and matches nothing.
+                let fits = datafusion::common::ScalarValue::Int64(Some(*value))
+                    .cast_to_with_options(
+                        id_field.data_type(),
+                        &arrow::compute::CastOptions {
+                            safe: true,
+                            ..Default::default()
+                        },
+                    )
+                    .is_ok_and(|cast| !cast.is_null());
+                if !id_field.data_type().is_integer() || !fits {
+                    return Ok(None);
+                }
             }
             let id_expr =
                 self.unresolved_value_expr(&crate::ast::ValueExpression::Literal(pk_value.clone()));

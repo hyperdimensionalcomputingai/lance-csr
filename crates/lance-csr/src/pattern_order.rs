@@ -78,8 +78,9 @@ fn property_var(expr: &ValueExpression) -> Option<&str> {
 ///
 /// Returns `None` (plan as written) when neither the start, the hop order, nor any chosen
 /// edge orientation differs from the text, or when the patterns are outside what this
-/// rewrite handles: variable-length segments, more than one connected component, bare node
-/// patterns, or repeated inline property keys / conflicting labels on the same variable.
+/// rewrite handles: variable-length segments, more than one connected component, anonymous
+/// or multi-label bare node patterns, or repeated inline property keys / conflicting labels
+/// on the same variable.
 pub(crate) fn reorder_patterns(
     patterns: &[GraphPattern],
     filter: Option<&BooleanExpression>,
@@ -525,9 +526,9 @@ struct Edge {
 }
 
 impl PatternGraph {
-    /// `None` for shapes this rewrite does not handle: bare node patterns,
-    /// variable-length segments, or repeated mentions of a variable with overlapping
-    /// inline property keys or conflicting labels.
+    /// `None` for shapes this rewrite does not handle: anonymous or multi-label bare node
+    /// patterns, variable-length segments, or repeated mentions of a variable with
+    /// overlapping inline property keys or conflicting labels.
     fn from_patterns(patterns: &[GraphPattern]) -> Option<Self> {
         let mut graph = Self {
             nodes: Vec::new(),
@@ -623,23 +624,13 @@ impl PatternGraph {
         reached.len() == self.nodes.len()
     }
 
-    /// Re-emit every edge as paths that each start at an already-bound variable,
-    /// beginning at `start`, taking edges in the order [`Self::next_edge`] picks. A path
-    /// keeps extending while the next edge leaves its last node. Also returns the edges'
-    /// indices in the order taken and whether any edge's chosen orientation changed from
-    /// how it was written.
-    ///
-    /// Endpoint coverage weighting is applied only to the initial expansion from an
-    /// unfiltered node scan (`start_unfiltered && order.is_empty()`), where every node of
-    /// the label is scanned once so `fan_out * coverage = edges / node_rows` estimates the
-    /// first hop's output cardinality. Subsequent expansions and filtered starts retain
-    /// conditional mean fan-out, because reached or filtered subsets can have a very
-    /// different participation rate from the label as a whole.
     /// Pick the `(start_variable, edge_order)` with the lowest estimated total work across
     /// all unfiltered starts and connected edge orders.
     ///
-    /// Returns `None` when the pattern exceeds [`MAX_COST_ORDER_EDGES`], any node lacks a
-    /// positive row count, or any edge lacks fan-out statistics.
+    /// Returns `None` when the pattern has fewer than two or more than
+    /// [`MAX_COST_ORDER_EDGES`] edges, any node lacks a positive row count, or any edge
+    /// lacks fan-out statistics. A single hop keeps its written direction, which scans the
+    /// start table sequentially.
     fn cost_based_order<'a>(
         &'a self,
         filter: Option<&BooleanExpression>,
@@ -891,6 +882,18 @@ impl PatternGraph {
         (paths, orientation_changed)
     }
 
+    /// Re-emit every edge as paths that each start at an already-bound variable,
+    /// beginning at `start`, taking edges in the order [`Self::next_edge`] picks. A path
+    /// keeps extending while the next edge leaves its last node. Also returns the edges'
+    /// indices in the order taken and whether any edge's chosen orientation changed from
+    /// how it was written.
+    ///
+    /// Endpoint coverage weighting is applied only to the initial expansion from an
+    /// unfiltered node scan (`start_unfiltered && order.is_empty()`), where every node of
+    /// the label is scanned once so `fan_out * coverage = edges / node_rows` estimates the
+    /// first hop's output cardinality. Subsequent expansions and filtered starts retain
+    /// conditional mean fan-out, because reached or filtered subsets can have a very
+    /// different participation rate from the label as a whole.
     fn traverse_from(
         &self,
         start: &str,

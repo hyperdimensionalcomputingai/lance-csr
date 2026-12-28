@@ -260,7 +260,7 @@ print([line.strip(" |") for line in plan.splitlines() if "NodeLookupExec" in lin
 
 Grouping by `b.name` alone without `b.id` keeps a regular grouping because two people can share a name. On lazy
 Lance datasets, `NodeLookupExec` is used only when it replaces a per-edge fetch (never to re-read columns from
-disk a second time). Two-hop counts grouped by a single node's ID or properties can also count neighbours before
+disk a second time) or finds a start node by its ID (`{id: $id}` or `WHERE p.id = $id`). Two-hop counts grouped by a single node's ID or properties can also count neighbours before
 expanding; see [Grouped two-hop counts](internals/optimizer.md#grouped-two-hop-counts) and
 [`NodeLookup`](internals/operators.md#nodelookup-group-by-id-then-look-up).
 

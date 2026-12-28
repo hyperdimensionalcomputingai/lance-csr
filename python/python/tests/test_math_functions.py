@@ -35,8 +35,23 @@ def engine():
         ("floor(-1.5)", -2.0),
         ("ceil(-1.5)", -1.0),
         ("sqrt(9)", 3.0),
+        ("ln(1)", 0.0),
+        ("log10(100)", 2.0),
+        ("exp(0)", 1.0),
+        ("sin(0)", 0.0),
+        ("cos(0)", 1.0),
+        ("atan2(0, 1)", 0.0),
+        ("pow(2, 10)", 1024.0),
+        ("power(4, 0.5)", 2.0),
+        ("2 ^ 3", 8.0),
+        ("2 ^ 3 ^ 2", 64.0),
+        ("2 * 3 ^ 2", 18.0),
+        ("2 ^ null", None),
     ]
-    + [(f"{name}(null)", None) for name in ("abs", "round", "floor", "ceil", "sqrt")],
+    + [
+        (f"{name}(null)", None)
+        for name in ("abs", "round", "floor", "ceil", "sqrt", "ln", "log10", "exp")
+    ],
 )
 def test_math_value(engine, expression, expected):
     result = engine.execute(f"RETURN {expression} AS value")
