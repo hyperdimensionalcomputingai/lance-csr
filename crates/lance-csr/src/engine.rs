@@ -387,6 +387,11 @@ struct EngineState {
     sources: HashMap<String, EngineSource>,
     /// Unoptimized plan templates for this snapshot; `checkout_latest()` starts an empty cache.
     plans: PlanCache<CypherQuery>,
+    /// Compiled physical plans with no remaining placeholders (parameterless or ParamRow-backed).
+    physical_plans: PlanCache<(
+        Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        crate::path_value::EntityColumns,
+    )>,
     /// SQL plan templates for this snapshot, under the same rules.
     sql_plans: PlanCache<(datafusion::logical_expr::LogicalPlan, bool)>,
     catalog: Arc<dyn GraphSourceCatalog>,
@@ -1065,6 +1070,7 @@ async fn build_engine_state(
     Ok(EngineState {
         sources,
         plans: PlanCache::default(),
+        physical_plans: PlanCache::default(),
         sql_plans: PlanCache::default(),
         catalog: Arc::new(catalog),
         context: ctx,
@@ -1713,7 +1719,37 @@ impl CypherEngine {
         params: HashMap<String, JsonValue>,
     ) -> Result<RecordBatch> {
         let state = self.snapshot();
-        self.parse(query, params, &state, true)?
+        let parameters: HashMap<String, JsonValue> = params
+            .into_iter()
+            .map(|(name, value)| (name.to_lowercase(), value))
+            .collect();
+        let key = parameter_types(&parameters);
+        if let Some((physical, entity_columns)) = key
+            .as_ref()
+            .and_then(|k| state.physical_plans.get(query, k))
+        {
+            let physical = crate::query::reset_physical_plan(physical)?;
+            let task_ctx =
+                crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
+            return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
+        }
+        let parsed = self.parse(query, parameters.clone(), &state, true)?;
+        if let Some(parameter_types) = key {
+            if let Ok(Some((physical, entity_columns))) = parsed
+                .compile_cacheable_physical_plan(state.catalog.clone(), state.context.clone())
+                .await
+            {
+                state.physical_plans.insert(
+                    query,
+                    parameter_types,
+                    (physical.clone(), entity_columns.clone()),
+                );
+                let task_ctx =
+                    crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
+                return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
+            }
+        }
+        parsed
             .execute_with_catalog_and_context(state.catalog.clone(), state.context.clone())
             .await
     }
@@ -2735,6 +2771,90 @@ mod tests {
         engine.checkout_latest().await.unwrap();
         assert!(engine.snapshot().plans.0.lock().unwrap().is_empty());
         assert_eq!(cached(), PLAN_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn physical_plan_cache_reuses_pk_lookup_safely() {
+        let engine = Arc::new(
+            CypherEngine::with_target_partitions(
+                person_config(),
+                people_engine_sources(),
+                true,
+                Some(4),
+            )
+            .await
+            .unwrap(),
+        );
+        let pk_query = "MATCH (p:Person {id: $personId}) RETURN p.id";
+        let params = |id: i64| HashMap::from([("personId".to_string(), JsonValue::from(id))]);
+        let id_values = |batch: &RecordBatch| {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+        };
+
+        let explained = engine.explain(pk_query, params(1)).await.unwrap();
+        assert!(explained.contains("NodeLookupExec"), "{explained}");
+
+        let analyzed = engine.explain_analyze(pk_query, params(1)).await.unwrap();
+        assert!(analyzed.contains("NodeLookupExec"), "{analyzed}");
+        assert!(analyzed.contains("ParamRowExec"), "{analyzed}");
+
+        // First call compiles & caches; subsequent calls reset plan state and rebind QueryParams.
+        assert_eq!(
+            id_values(&engine.execute(pk_query, params(1)).await.unwrap()),
+            vec![1]
+        );
+        assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            id_values(&engine.execute(pk_query, params(2)).await.unwrap()),
+            vec![2]
+        );
+        assert_eq!(
+            engine
+                .execute(pk_query, params(999))
+                .await
+                .unwrap()
+                .num_rows(),
+            0
+        );
+
+        // Repeated and concurrent executions on the cached physical plan return each caller's row.
+        let (a, b, c) = tokio::join!(
+            engine.execute(pk_query, params(1)),
+            engine.execute(pk_query, params(2)),
+            engine.execute(pk_query, params(999)),
+        );
+        assert_eq!(id_values(&a.unwrap()), vec![1]);
+        assert_eq!(id_values(&b.unwrap()), vec![2]);
+        assert_eq!(c.unwrap().num_rows(), 0);
+
+        // Streaming also receives QueryParams.
+        let streamed: Vec<RecordBatch> = engine
+            .execute_stream(pk_query, params(2))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(streamed.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(id_values(&streamed[0]), vec![2]);
+
+        // Unabsorbed filter placeholders must not be cached as static physical plans.
+        let filter_query = "MATCH (p:Person) WHERE p.id = $value RETURN p.id";
+        let fparams = |v: i64| HashMap::from([("value".to_string(), JsonValue::from(v))]);
+        assert_eq!(
+            id_values(&engine.execute(filter_query, fparams(1)).await.unwrap()),
+            vec![1]
+        );
+        assert_eq!(
+            id_values(&engine.execute(filter_query, fparams(2)).await.unwrap()),
+            vec![2]
+        );
+        assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
