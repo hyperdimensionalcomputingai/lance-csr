@@ -38,6 +38,14 @@ def test_every_query_runs_and_phrasings_agree(graph, mode):
     # Each phrasing group answers something, so agreement is not vacuous.
     assert results["named_end_where"]["answer"] > 0
     assert results["hop_cheap_first"]["answer"] > 0
+    assert results["tri_cheap_first"]["answer"] > 0
+    assert results["chain_cheap_first"]["answer"] > 0
+    assert results["extend_literal"]["rows"] > 0
+    assert results["sparse_node_10pct"]["rows"] == 1
+    assert results["hist_factorizable"]["rows"] == 1
+    assert results["deg_match"]["rows"] > 0
+    assert results["deg_optional"]["rows"] > 0
+    assert results["deg_chained_opt"]["rows"] > 0
     assert results["cycle_10"]["answer"] == shapes.TRIANGLES
     assert results["both_hubs_10"]["answer"] == shapes.RING_PATHS
     assert results["predicate_100"]["answer"] == shapes.TRIANGLES
@@ -71,7 +79,7 @@ def test_generation_is_deterministic(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("size", "historical"), [("tiny", 53), ("small", 63), ("large", 63)]
+    ("size", "historical"), [("tiny", 73), ("small", 83), ("large", 83)]
 )
 def test_shape_inventory(graph, size, historical):
     meta = json.loads((graph / "meta.json").read_text())

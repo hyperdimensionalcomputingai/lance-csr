@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The lance-csr Authors
 
-"""Optional LadybugDB 0.23.1 reference for the synthetic shapes only."""
+"""Optional LadybugDB 0.24.1 reference for the synthetic shapes only."""
 
 import re
 from collections import Counter
@@ -20,7 +20,13 @@ match optional optional_where match_where far_filter_ids far_filter_notes
 cross_filter_ids cross_filter_notes top_k_ids top_k_notes all_ids all_notes
 hop_limit_ids hop_all_ids hop_limit_notes hop_all_notes hop_typed hop_untyped
 hop_anonymous two_hop_typed two_hop_untyped three_hop_typed three_hop_untyped
-mixed_typed mixed_untyped hop_type_typed hop_type_untyped citation_pairs citation_union
+mixed_typed mixed_untyped hop_type_typed hop_type_untyped
+sparse_node_10pct sparse_node_01pct sparse_rel_10pct sparse_rel_01pct
+tri_cheap_first tri_hub_first chain_cheap_first chain_hub_first
+hist_factorizable hist_cross_eq hist_cross_lt hist_rel_base hist_rel_lt
+deg_match deg_optional deg_chained_opt
+extend_literal extend_param extend_param_where extend_param_uncached
+citation_pairs citation_union
 path_unread path_length_guard path_alias parallel_return single_loop split_cycle
 reverse_only diamond_all shared_target outer_return outer_case outer_filter
 optional_rebind optional_chain optional_count mixed_steps type_choice bound_zero
@@ -107,9 +113,31 @@ def translate(spec):
         "two_hop_untyped",
         "three_hop_typed",
         "three_hop_untyped",
+        "sparse_node_10pct",
+        "sparse_node_01pct",
+        "sparse_rel_10pct",
+        "sparse_rel_01pct",
+        "hist_rel_base",
+        "hist_rel_lt",
     }:
         q = q.replace("MATCH ", "MATCH p = ", 1).replace(
             "WHERE ", "WHERE is_trail(p) AND ", 1
+        )
+    if name in {"chain_cheap_first", "chain_hub_first"}:
+        q = q.replace("MATCH ", "MATCH p = ", 1).replace(
+            " RETURN ", " WHERE is_trail(p) RETURN ", 1
+        )
+    if name in {"tri_cheap_first", "tri_hub_first"}:
+        # Avoid Ladybug's triangle intersection collapsing parallel edges.
+        return (
+            "MATCH (a:Account)-[:S]->(c)-[r:T]->(b) "
+            "WITH a.id AS src,b.id AS dst,id(r) AS used "
+            "MATCH (x:Account)-[s:T]->(y:Account) "
+            "WHERE x.id=src AND y.id=dst AND id(s)<>used RETURN count(*)"
+        )
+    if name in {"extend_param", "extend_param_uncached"}:
+        q = q.replace(" {id: $anchor}", "").replace(
+            "WHERE ", "WHERE a.id = $anchor AND ", 1
         )
     if name.startswith("hop_") and name.endswith("_first"):
         # Avoid Ladybug's triangle intersection collapsing parallel edges.
@@ -137,8 +165,8 @@ def translate(spec):
 def load_graph(data: Path, graph, levels):
     import ladybug
 
-    if ladybug.__version__ != "0.23.1":
-        raise RuntimeError("Expected ladybug==0.23.1")
+    if ladybug.__version__ != "0.24.1":
+        raise RuntimeError("Expected ladybug==0.24.1")
     db = ladybug.Database(":memory:", buffer_pool_size=2048 << 20, max_num_threads=2)
     conn = ladybug.Connection(db)
     conn.set_query_timeout(120000)
@@ -245,7 +273,9 @@ def cross_check(data, meta, record):
                     continue
                 name = spec["name"]
                 query = mappings[name]
-                params = {"target": 9} if name == "optional_rebind" else {}
+                params = spec.get("params") or (
+                    {"target": 9} if name == "optional_rebind" else {}
+                )
                 context = dict(
                     name=name,
                     graph=spec["graph"],
