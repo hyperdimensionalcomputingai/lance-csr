@@ -5,9 +5,9 @@ generated data. The two LDBC suites are independent.
 
 | When | Data and cases | Purpose |
 | --- | --- | --- |
-| Regular pytest and relevant PRs | Fast equivalence checks plus all 77 tiny shapes at seed 0, memory and lazy | Catch common planning and execution regressions without timing or LadybugDB |
-| On-demand timing | 63 historical small or large shapes and 12 additional shapes | Compare release wheels with the existing runner |
-| Wednesday 05:17 UTC | 77 tiny shapes at seeds 0, 1 and 2, 87 small shapes at seed 0, both modes, plus 100 multigraph seeds | Compare full projections with LadybugDB and enumerate edge occurrences independently |
+| Regular pytest and relevant PRs | Fast equivalence checks plus all 97 tiny shapes at seed 0, memory and lazy | Catch common planning and execution regressions without timing or LadybugDB |
+| On-demand timing | 83 historical small or large shapes and 12 additional shapes | Compare release wheels with the existing runner |
+| Wednesday 05:17 UTC | 97 tiny shapes at seeds 0, 1 and 2, 107 small shapes at seed 0, both modes, plus 100 multigraph seeds | Compare full projections with LadybugDB and enumerate edge occurrences independently |
 | Manual dispatch | Weekly run or one size and seed, including large | Replay a failure or expand coverage |
 
 ## Fast checks
@@ -50,7 +50,7 @@ Use the GitHub Actions job duration for total CI time including the build.
 
 ## What the reference checks
 
-LadybugDB 0.23.1 loads each of the four graph schemas separately from the same
+LadybugDB 0.24.1 loads each of the four graph schemas separately from the same
 Arrow tables. All physical edge rows survive. A mapping is mandatory for each
 case. The reference runs once per shape and seed and serves both storage modes.
 The checker compares complete projected values by position, including nested

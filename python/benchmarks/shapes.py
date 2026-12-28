@@ -281,7 +281,9 @@ def extra_groups():
     def group(name, timed, cases, graph="multigraph"):
         queries = []
         for key, query, rows in cases:
-            queries.append({**q(key, query, graph), "expected": rows, "timed": timed})
+            params = {"target": 9} if key == "optional_rebind" else None
+            spec = q(key, query, graph, params=params)
+            queries.append({**spec, "expected": rows, "timed": timed})
         groups.append({"group": name, "headlines": [], "queries": queries})
 
     group(
@@ -467,6 +469,8 @@ def execute_checked(engine, spec):
         for target, expected in [(9, spec["expected"]), (10, [(8, 10), (11, None)])]:
             check_rows(engine.execute(query, {"target": target}), expected)
         return engine.execute(query, {"target": 9})
+    if spec.get("params"):
+        return engine.execute(query, spec["params"])
     return engine.execute(query)
 
 
@@ -524,7 +528,16 @@ def engine_for(data: Path, graph: str, mode: str, use_csr: bool):
 # --- Queries ----------------------------------------------------------------------
 
 
-def q(name, cypher, graph="account", csr=True, operator=None, check=None, count=False):
+def q(
+    name,
+    cypher,
+    graph="account",
+    csr=True,
+    operator=None,
+    check=None,
+    count=False,
+    params=None,
+):
     """One query. `operator` must appear in its plan (`!X`: must not); queries with
     the same `check` must give the same answer; `count` compares a row count."""
     return locals()
@@ -532,6 +545,7 @@ def q(name, cypher, graph="account", csr=True, operator=None, check=None, count=
 
 def groups(meta: dict) -> list[dict]:
     a, name = meta["anchor"], meta["anchor_name"]
+    n = meta["accounts"]
     levels = meta["levels"]
     top = levels[-1]
     path = "(c:Account{s})-[:T*1..2]->(d:Account{e})"
@@ -687,6 +701,14 @@ def groups(meta: dict) -> list[dict]:
                 check="untyped_hop_type",
             )
         )
+
+    sparse_base = (
+        "MATCH (a:Account)-[:S]->(b:Account)-[r:T]->(c:Account)-[:S]->(d:Account)"
+    )
+    hist_two_hop = "MATCH (a:Account)-[:S]->(b:Account)-[:T]->(c:Account)"
+    hist_rel_two_hop = (
+        "MATCH (a:Account)-[r1:T]->(b:Account)-[r2:T]->(c:Account) WHERE a.rank < 200"
+    )
 
     result = [
         {
@@ -895,6 +917,220 @@ def groups(meta: dict) -> list[dict]:
             ],
             "queries": untyped,
         },
+        {
+            "group": "sparse",
+            "catches": "Selective filters on a middle node or rel pushed too late",
+            "headlines": [
+                (
+                    "middle node: 0.1% / 10%",
+                    ["sparse_node_01pct"],
+                    ["sparse_node_10pct"],
+                    "<< 1",
+                ),
+                (
+                    "middle rel: 0.1% / 10%",
+                    ["sparse_rel_01pct"],
+                    ["sparse_rel_10pct"],
+                    "<< 1",
+                ),
+            ],
+            "queries": [
+                q(
+                    "sparse_node_10pct",
+                    f"{sparse_base} WHERE b.rank < {n // 10} RETURN count(*) AS n",
+                ),
+                q(
+                    "sparse_node_01pct",
+                    f"{sparse_base} WHERE b.rank < {max(5, n // 1000)} "
+                    "RETURN count(*) AS n",
+                ),
+                q(
+                    "sparse_rel_10pct",
+                    f"{sparse_base} WHERE r.amount < 100.0 RETURN count(*) AS n",
+                ),
+                q(
+                    "sparse_rel_01pct",
+                    f"{sparse_base} WHERE r.amount < 1.0 RETURN count(*) AS n",
+                ),
+            ],
+        },
+        {
+            "group": "unfiltered_order",
+            "catches": "Unfiltered asymmetric patterns whose cost depends on phrasing",
+            "headlines": [
+                (
+                    "unfiltered triangle: slowest / fastest",
+                    ["tri_cheap_first", "tri_hub_first"],
+                    ["tri_cheap_first", "tri_hub_first"],
+                    "1",
+                ),
+                (
+                    "unfiltered 3-hop: slowest / fastest",
+                    ["chain_cheap_first", "chain_hub_first"],
+                    ["chain_cheap_first", "chain_hub_first"],
+                    "1",
+                ),
+            ],
+            "queries": [
+                q(
+                    "tri_cheap_first",
+                    "MATCH (a:Account)-[:S]->(c:Account), (c)-[:T]->(b:Account), "
+                    "(a)-[:T]->(b) WHERE a.id <> c.id RETURN count(*) AS n",
+                    check="unfiltered_tri",
+                ),
+                q(
+                    "tri_hub_first",
+                    "MATCH (a:Account)-[:T]->(b:Account), (b)<-[:T]-(c:Account), "
+                    "(c)<-[:S]-(a) WHERE a.id <> c.id RETURN count(*) AS n",
+                    check="unfiltered_tri",
+                ),
+                q(
+                    "chain_cheap_first",
+                    "MATCH (a:Account)-[:S]->(b:Account)-[:S]->(c:Account)"
+                    "-[:T]->(d:Account) RETURN count(*) AS n",
+                    check="unfiltered_chain",
+                ),
+                q(
+                    "chain_hub_first",
+                    "MATCH (d:Account)<-[:T]-(c:Account)<-[:S]-(b:Account)"
+                    "<-[:S]-(a:Account) RETURN count(*) AS n",
+                    check="unfiltered_chain",
+                ),
+            ],
+        },
+        {
+            "group": "histogram",
+            "catches": "Cross-endpoint and cross-rel predicates on 2-hop patterns",
+            "headlines": [
+                (
+                    "factorizable / cross-lt",
+                    ["hist_factorizable"],
+                    ["hist_cross_lt"],
+                    "<= 1",
+                ),
+                (
+                    "cross-eq / cross-lt",
+                    ["hist_cross_eq"],
+                    ["hist_cross_lt"],
+                    "about 1",
+                ),
+                (
+                    "rel-lt / rel-base",
+                    ["hist_rel_lt"],
+                    ["hist_rel_base"],
+                    "about 1",
+                ),
+            ],
+            "queries": [
+                q(
+                    "hist_factorizable",
+                    f"{hist_two_hop} WHERE a.active = 0 AND c.active = 1 "
+                    "RETURN count(*) AS n",
+                ),
+                q(
+                    "hist_cross_eq",
+                    f"{hist_two_hop} WHERE a.region = c.region RETURN count(*) AS n",
+                ),
+                q(
+                    "hist_cross_lt",
+                    f"{hist_two_hop} WHERE a.rank < c.rank RETURN count(*) AS n",
+                ),
+                q("hist_rel_base", f"{hist_rel_two_hop} RETURN count(*) AS n"),
+                q(
+                    "hist_rel_lt",
+                    f"{hist_rel_two_hop} AND r1.day < r2.day RETURN count(*) AS n",
+                ),
+            ],
+        },
+        {
+            "group": "degrees",
+            "catches": "Whole-graph OPTIONAL MATCH degree aggregations and chaining",
+            "headlines": [
+                (
+                    "optional / match degree",
+                    ["deg_optional"],
+                    ["deg_match"],
+                    "about 1",
+                ),
+                (
+                    "chained / single optional",
+                    ["deg_chained_opt"],
+                    ["deg_optional"],
+                    "<= 2",
+                ),
+            ],
+            "queries": [
+                q(
+                    "deg_match",
+                    "MATCH (a:Account)-[:T]->(b:Account) "
+                    "WITH a, count(b) AS d RETURN d / 10 AS bucket, count(*) AS n",
+                ),
+                q(
+                    "deg_optional",
+                    "MATCH (a:Account) OPTIONAL MATCH (a)-[:T]->(b:Account) "
+                    "WITH a, count(b) AS d RETURN d / 10 AS bucket, count(*) AS n",
+                ),
+                q(
+                    "deg_chained_opt",
+                    "MATCH (a:Account) OPTIONAL MATCH (a)-[:S]->(b:Account) "
+                    "OPTIONAL MATCH (b)-[:T]->(c:Account) "
+                    "WITH a, count(c) AS d RETURN d / 10 AS bucket, count(*) AS n",
+                ),
+            ],
+        },
+        {
+            "group": "extend",
+            "catches": "Parameterized lookup and template cache overhead vs. literals",
+            "headlines": [
+                (
+                    "cached param / literal",
+                    ["extend_param"],
+                    ["extend_literal"],
+                    "about 1",
+                ),
+                (
+                    "WHERE $id / inline $id",
+                    ["extend_param_where"],
+                    ["extend_param"],
+                    "1",
+                ),
+                (
+                    "uncached param / cached param",
+                    ["extend_param_uncached"],
+                    ["extend_param"],
+                    "about 1",
+                ),
+            ],
+            "queries": [
+                q(
+                    "extend_literal",
+                    f"MATCH (a:Account {{id: {a}}})-[r:T]->(b:Account) "
+                    "WHERE r.day < 15 RETURN b.id",
+                    check="extend_hop",
+                ),
+                q(
+                    "extend_param",
+                    "MATCH (a:Account {id: $anchor})-[r:T]->(b:Account) "
+                    "WHERE r.day < 15 RETURN b.id",
+                    check="extend_hop",
+                    params={"anchor": a},
+                ),
+                q(
+                    "extend_param_where",
+                    "MATCH (a:Account)-[r:T]->(b:Account) "
+                    "WHERE a.id = $anchor AND r.day < 15 RETURN b.id",
+                    check="extend_hop",
+                    params={"anchor": a},
+                ),
+                q(
+                    "extend_param_uncached",
+                    "MATCH (a:Account {id: $anchor})-[r:T]->(b:Account) "
+                    "WHERE r.day < $day RETURN b.id",
+                    check="extend_hop",
+                    params={"anchor": a, "day": 15},
+                ),
+            ],
+        },
     ]
     # Older fixtures contain only the account and ring graphs.
     if "citation_documents" in meta:
@@ -982,13 +1218,13 @@ def child(data: Path, mode: str, name: str, timed: bool = True) -> dict:
     meta = json.loads((data / "meta.json").read_text())
     spec = next(s for g in groups(meta) for s in g["queries"] if s["name"] == name)
     engine = engine_for(data, spec["graph"], mode, spec["csr"])
-    params = {"target": 9} if name == "optional_rebind" else None
+    params = spec.get("params")
     plan = (
         engine.explain(spec["cypher"], params)
         if params
         else engine.explain(spec["cypher"])
     )
-    if params:
+    if "expected" in spec and params:
         check_rows(execute_checked(engine, spec), spec["expected"])
     op = spec["operator"]
     plan_ok = op is None or (op[1:] not in plan if op.startswith("!") else op in plan)
