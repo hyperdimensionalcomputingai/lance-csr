@@ -761,13 +761,25 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     fn plan_query(&mut self, query: &CypherQuery) -> Result<LogicalOperator> {
-        // Plan main MATCH clauses; the WHERE clause guides where traversal starts.
-        let where_expr = query.where_clause.as_ref().map(|w| &w.expression);
-        let mut plan = self.plan_reading_clauses(None, &query.reading_clauses, where_expr)?;
+        // Plan main MATCH clauses; promote top-level `var.id = lit|$param` conjuncts into
+        // the node's inline properties so `{id: x}` and `WHERE v.id = x` share one plan.
+        let promoted = promote_pk_equalities(
+            &query.reading_clauses,
+            query.where_clause.as_ref().map(|w| &w.expression),
+            self.config,
+        );
+        let (reading_clauses, where_expr) = match &promoted {
+            Some((clauses, expr)) => (clauses.as_slice(), expr.as_ref()),
+            None => (
+                query.reading_clauses.as_slice(),
+                query.where_clause.as_ref().map(|w| &w.expression),
+            ),
+        };
+        let mut plan = self.plan_reading_clauses(None, reading_clauses, where_expr)?;
 
         // Apply WHERE clause if present (before WITH)
-        if let Some(where_clause) = &query.where_clause {
-            plan = self.filter(plan, &where_clause.expression)?;
+        if let Some(where_expr) = where_expr {
+            plan = self.filter(plan, where_expr)?;
         }
 
         // Apply WITH clause if present (intermediate projection/aggregation)
@@ -3881,6 +3893,193 @@ fn all_relationships_condition(
     condition
 }
 
+/// Promote top-level `AND` conjuncts of the form `var.id = <int|str|$param>` from `WHERE`
+/// into the matching non-optional node pattern's inline properties, removing the promoted
+/// conjuncts from `WHERE`.
+///
+/// This makes `{id: x}` and `WHERE v.id = x` produce identical logical and physical plans
+/// (including O(1) `NodeLookupExec` for primary-key lookups).
+fn promote_pk_equalities(
+    reading_clauses: &[ReadingClause],
+    where_expr: Option<&BooleanExpression>,
+    config: &GraphConfig,
+) -> Option<(Vec<ReadingClause>, Option<BooleanExpression>)> {
+    let expr = where_expr?;
+    if !matches!(
+        reading_clauses.first(),
+        Some(ReadingClause::Match(m)) if !m.optional && m.where_clause.is_none()
+    ) {
+        return None;
+    }
+
+    // Collect single-label nodes bound in non-optional MATCH clauses and check whether
+    // each variable already has an inline id property or conflicting/multiple labels.
+    let mut node_labels: HashMap<String, Option<String>> = HashMap::new();
+    let mut conflicted: HashSet<String> = HashSet::new();
+    let mut inline_keys: HashMap<String, Vec<String>> = HashMap::new();
+    let mut record_node = |node: &NodePattern| {
+        let Some(var) = node.variable.as_deref() else {
+            return;
+        };
+        if !node.properties.is_empty() {
+            inline_keys
+                .entry(var.to_string())
+                .or_default()
+                .extend(node.properties.keys().cloned());
+        }
+        if conflicted.contains(var) {
+            return;
+        }
+        if node.labels.len() > 1 {
+            conflicted.insert(var.to_string());
+            return;
+        }
+        let label = node.labels.first().cloned();
+        match node_labels.get(var) {
+            None => {
+                node_labels.insert(var.to_string(), label);
+            }
+            Some(Some(existing)) => {
+                if let Some(new_label) = label {
+                    if !existing.eq_ignore_ascii_case(&new_label) {
+                        conflicted.insert(var.to_string());
+                    }
+                }
+            }
+            Some(None) => {
+                if let Some(new_label) = label {
+                    node_labels.insert(var.to_string(), Some(new_label));
+                }
+            }
+        }
+    };
+    for clause in reading_clauses {
+        if let ReadingClause::Match(m) = clause {
+            if m.optional || m.where_clause.is_some() {
+                continue;
+            }
+            for pattern in &m.patterns {
+                match pattern {
+                    GraphPattern::Node(n) => record_node(n),
+                    GraphPattern::Path(p) => {
+                        record_node(&p.start_node);
+                        for seg in &p.segments {
+                            record_node(&seg.end_node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_inline_id: HashSet<String> = node_labels
+        .iter()
+        .filter(|(var, label)| {
+            if conflicted.contains(*var) {
+                return true;
+            }
+            let Some(lbl) = label.as_deref() else {
+                return false;
+            };
+            let Some(mapping) = config.get_node_mapping(lbl) else {
+                return false;
+            };
+            inline_keys.get(*var).is_some_and(|keys| {
+                keys.iter()
+                    .any(|k| k.eq_ignore_ascii_case(&mapping.id_field))
+            })
+        })
+        .map(|(var, _)| var.clone())
+        .collect();
+
+    // Extract eligible `var.id = lit` conjuncts (at most one per variable).
+    let all = crate::pattern_order::conjuncts(expr);
+    let mut promoted: HashMap<String, (String, PropertyValue)> = HashMap::new();
+    let mut remaining: Vec<BooleanExpression> = Vec::new();
+    let mut any_promoted = false;
+
+    let pk_eq = |c: &BooleanExpression| -> Option<(String, String, PropertyValue)> {
+        let BooleanExpression::Comparison {
+            left,
+            operator: ComparisonOperator::Equal,
+            right,
+        } = c
+        else {
+            return None;
+        };
+        let (prop, val) = match (left, right) {
+            (ValueExpression::Property(p), ValueExpression::Literal(v))
+            | (ValueExpression::Literal(v), ValueExpression::Property(p)) => (p, v),
+            _ => return None,
+        };
+        if !matches!(
+            val,
+            PropertyValue::Integer(_) | PropertyValue::String(_) | PropertyValue::Parameter(_)
+        ) {
+            return None;
+        }
+        Some((prop.variable.clone(), prop.property.clone(), val.clone()))
+    };
+
+    for c in all {
+        if let Some((var, prop, val)) = pk_eq(c) {
+            if !has_inline_id.contains(&var) && !promoted.contains_key(&var) {
+                if let Some(Some(label)) = node_labels.get(&var) {
+                    if config
+                        .get_node_mapping(label)
+                        .is_some_and(|m| m.id_field.eq_ignore_ascii_case(&prop))
+                    {
+                        promoted.insert(var, (prop, val));
+                        any_promoted = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        remaining.push(c.clone());
+    }
+    if !any_promoted {
+        return None;
+    }
+
+    let mut clauses = reading_clauses.to_vec();
+    let mut applied: HashSet<String> = HashSet::new();
+    let mut apply_node = |node: &mut NodePattern| {
+        let Some(var) = node.variable.as_deref() else {
+            return;
+        };
+        if applied.contains(var) {
+            return;
+        }
+        if let Some((prop, val)) = promoted.get(var) {
+            node.properties.insert(prop.clone(), val.clone());
+            applied.insert(var.to_string());
+        }
+    };
+    for clause in &mut clauses {
+        if let ReadingClause::Match(m) = clause {
+            if m.optional || m.where_clause.is_some() {
+                continue;
+            }
+            for pattern in &mut m.patterns {
+                match pattern {
+                    GraphPattern::Node(n) => apply_node(n),
+                    GraphPattern::Path(p) => {
+                        apply_node(&mut p.start_node);
+                        for seg in &mut p.segments {
+                            apply_node(&mut seg.end_node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let residual = remaining
+        .into_iter()
+        .reduce(|l, r| BooleanExpression::And(Box::new(l), Box::new(r)));
+    Some((clauses, residual))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5079,26 +5278,27 @@ mod tests {
              WHERE c.host_id = 7 AND c.host_id < d.host_id AND (c)-[:AUTH]->(:Computer) \
              RETURN count(p) AS n",
         );
-        fn scan_filter(plan: &LogicalOperator) -> &BooleanExpression {
+        fn scan_has_only_start_host_id(plan: &LogicalOperator) -> bool {
             match plan {
+                LogicalOperator::ScanByLabel { properties, .. } => {
+                    properties.get("host_id") == Some(&PropertyValue::Integer(7))
+                }
                 LogicalOperator::Filter { input, predicate }
                     if matches!(input.as_ref(), LogicalOperator::ScanByLabel { .. }) =>
                 {
-                    predicate
+                    let text = format!("{predicate:?}");
+                    text.contains("host_id")
+                        && !text.contains("\"d\"")
+                        && !text.contains("PatternExists")
                 }
                 LogicalOperator::Filter { input, .. }
                 | LogicalOperator::Project { input, .. }
                 | LogicalOperator::PathMatch { input, .. }
-                | LogicalOperator::PathExists { input, .. } => scan_filter(input),
+                | LogicalOperator::PathExists { input, .. } => scan_has_only_start_host_id(input),
                 other => panic!("unexpected operator {other:?}"),
             }
         }
-        let text = format!("{:?}", scan_filter(&plan));
-        assert!(
-            text.contains("host_id") && !text.contains("\"d\""),
-            "{text}"
-        );
-        assert!(!text.contains("PatternExists"), "{text}");
+        assert!(scan_has_only_start_host_id(&plan), "{plan:?}");
     }
 
     /// A MATCH after WITH uses the stage's WHERE to choose its start, as the first does.

@@ -2849,15 +2849,15 @@ mod tests {
         assert_eq!(id_values(&streamed[0]), vec![2]);
 
         // Unabsorbed filter placeholders must not be cached as static physical plans.
-        let filter_query = "MATCH (p:Person) WHERE p.id = $value RETURN p.id";
+        let filter_query = "MATCH (p:Person) WHERE p.id > $value RETURN p.id";
         let fparams = |v: i64| HashMap::from([("value".to_string(), JsonValue::from(v))]);
         assert_eq!(
             id_values(&engine.execute(filter_query, fparams(1)).await.unwrap()),
-            vec![1]
+            vec![2, 3]
         );
         assert_eq!(
             id_values(&engine.execute(filter_query, fparams(2)).await.unwrap()),
-            vec![2]
+            vec![3]
         );
         assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
     }
@@ -3782,7 +3782,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            plan.contains("CsrExpandExec") && plan.contains("id = Int64(1)"),
+            plan.contains("CsrExpandExec")
+                && (plan.contains("id = Int64(1)")
+                    || (plan.contains("NodeLookupExec")
+                        && plan.contains("1 as __root_lookup_key"))),
             "{plan}"
         );
 

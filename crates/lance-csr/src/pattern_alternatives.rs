@@ -803,7 +803,6 @@ pub(crate) fn expand(
     // Drop relationship type alternatives that cannot connect their endpoints' candidate
     // labels before computing the Cartesian product size (e.g. multi-pair types like
     // IS_LOCATED_IN when both ends already have explicit labels).
-    let mut rels = rels;
     for rel in &mut rels {
         if rel.types.len() <= 1 {
             continue;
