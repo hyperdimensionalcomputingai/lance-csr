@@ -2189,10 +2189,27 @@ impl<'a> LogicalPlanner<'a> {
         }
         let mut keys = Vec::with_capacity(shared.len());
         for var in &shared {
-            let label = &self.variables[var];
-            let mapping = self.config.get_node_mapping(label).ok_or_else(|| {
-                unsupported(&format!("from '{var}', whose label '{label}' is ambiguous"))
-            })?;
+            let label = self.variables[var].clone();
+            if self.config.get_node_mapping(&label).is_none() {
+                // When `base` is a UNION of alternation branches (e.g., `:Post:Comment`),
+                // distribute OPTIONAL MATCH into each branch where `var` has a concrete label.
+                if self.combined_labels.contains_key(&label) {
+                    if let LogicalOperator::Union { inputs } = base {
+                        if let Some(distributed) = self.plan_optional_match_on_branches(
+                            inputs,
+                            clause,
+                            mapped_value,
+                            &shared,
+                        )? {
+                            return Ok(distributed);
+                        }
+                    }
+                }
+                return Err(unsupported(&format!(
+                    "from '{var}', whose label '{label}' is ambiguous"
+                )));
+            }
+            let mapping = self.config.get_node_mapping(&label).expect("checked above");
             keys.push(qualify_column(var, &mapping.id_field));
         }
         let mut carried = shared.clone();
@@ -2887,7 +2904,235 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     /// Plan WITH clause - intermediate projection/aggregation with optional ORDER BY and LIMIT
+    /// Distribute `OPTIONAL MATCH` across UNION branches when a shared variable has a
+    /// combined label (such as `Post|Comment`) and every branch binds the shared variables
+    /// to concrete node labels.
+    fn plan_optional_match_on_branches(
+        &mut self,
+        inputs: Vec<LogicalOperator>,
+        clause: &MatchClause,
+        mapped_value: Option<&ValueExpression>,
+        shared: &[String],
+    ) -> Result<Option<LogicalOperator>> {
+        let mut branch_labels = Vec::with_capacity(inputs.len());
+        for branch in &inputs {
+            let Ok(analysis) = crate::datafusion_planner::analysis::analyze(branch) else {
+                return Ok(None);
+            };
+            let ok = shared.iter().all(|v| {
+                analysis
+                    .var_to_label
+                    .get(&v.to_lowercase())
+                    .is_some_and(|l| self.config.get_node_mapping(l).is_some())
+            });
+            if !ok {
+                return Ok(None);
+            }
+            branch_labels.push(analysis.var_to_label);
+        }
+        let before_vars = self.variables.clone();
+        let before_rels = self.relationship_types.clone();
+        let before_mixed = self.mixed_labels.clone();
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut merged_vars: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_rels: HashMap<String, Vec<String>> = HashMap::new();
+        let res: Result<()> = (|| {
+            for (branch, local_vars) in inputs.into_iter().zip(branch_labels) {
+                self.variables = before_vars
+                    .iter()
+                    .map(|(k, v)| {
+                        let resolved = if self.combined_labels.contains_key(v) {
+                            local_vars
+                                .get(&k.to_lowercase())
+                                .cloned()
+                                .unwrap_or_else(|| v.clone())
+                        } else {
+                            v.clone()
+                        };
+                        (k.clone(), resolved)
+                    })
+                    .collect();
+                self.relationship_types = before_rels.clone();
+                let planned = self.plan_optional_match(Some(branch), clause, None, mapped_value)?;
+                for (k, v) in &self.variables {
+                    let seen = merged_vars.entry(k.clone()).or_default();
+                    if !seen.contains(v) {
+                        seen.push(v.clone());
+                    }
+                }
+                for (k, vs) in &self.relationship_types {
+                    let seen = merged_rels.entry(k.clone()).or_default();
+                    for v in vs {
+                        if !seen.contains(v) {
+                            seen.push(v.clone());
+                        }
+                    }
+                }
+                out.push(planned);
+            }
+            Ok(())
+        })();
+        self.mixed_labels = before_mixed;
+        if let Err(e) = res {
+            self.variables = before_vars;
+            self.relationship_types = before_rels;
+            return Err(e);
+        }
+        self.variables = merged_vars
+            .into_iter()
+            .map(|(k, ls)| (k, self.combined_label(ls, false)))
+            .collect();
+        self.relationship_types = merged_rels;
+        Ok(Some(match <[_; 1]>::try_from(out) {
+            Ok([only]) => only,
+            Err(inputs) => LogicalOperator::Union { inputs },
+        }))
+    }
+
+    /// Distribute a grouping `WITH` across UNION branches when a grouping key variable
+    /// has mutually disjoint concrete labels across branches (e.g., `Post` vs `Comment`),
+    /// preserving the UNION so a subsequent `OPTIONAL MATCH` can stay per-branch.
+    fn try_distribute_with_on_union(
+        &mut self,
+        with_clause: &WithClause,
+        inputs: &[LogicalOperator],
+    ) -> Result<Option<LogicalOperator>> {
+        if with_clause.distinct || with_clause.order_by.is_some() || with_clause.limit.is_some() {
+            return Ok(None);
+        }
+        let has_agg = with_clause.items.iter().any(|item| {
+            crate::datafusion_planner::expression::contains_aggregate(&item.expression)
+        });
+        if !has_agg {
+            return Ok(None);
+        }
+        // Check if any grouping variable has a combined label with distinct concrete labels per branch.
+        let group_vars: Vec<&str> = with_clause
+            .items
+            .iter()
+            .filter_map(|item| match &item.expression {
+                ValueExpression::Variable(v) => Some(v.as_str()),
+                _ => None,
+            })
+            .collect();
+        let combined_keys: Vec<&str> = group_vars
+            .into_iter()
+            .filter(|v| {
+                self.variables
+                    .get(*v)
+                    .is_some_and(|l| self.combined_labels.contains_key(l))
+            })
+            .collect();
+        if combined_keys.is_empty() {
+            return Ok(None);
+        }
+        // Renaming a combined-label variable (`WITH x AS y`) must stay above the union so
+        // the alias keeps its mixed-label identity (distinguishing equal ids across tables).
+        if with_clause.items.iter().any(|item| {
+            item.alias.is_some()
+                && matches!(
+                    &item.expression,
+                    ValueExpression::Variable(v) if combined_keys.contains(&v.as_str())
+                )
+        }) {
+            return Ok(None);
+        }
+        let mut branch_analyses = Vec::with_capacity(inputs.len());
+        for branch in inputs {
+            let Ok(analysis) = crate::datafusion_planner::analysis::analyze(branch) else {
+                return Ok(None);
+            };
+            branch_analyses.push(analysis.var_to_label);
+        }
+        let disjoint = combined_keys.iter().any(|k| {
+            let mut seen = HashSet::new();
+            branch_analyses.iter().all(|m| {
+                m.get(&k.to_lowercase())
+                    .is_some_and(|l| self.config.get_node_mapping(l).is_some() && seen.insert(l))
+            })
+        });
+        if !disjoint {
+            return Ok(None);
+        }
+        let before_vars = self.variables.clone();
+        let before_rels = self.relationship_types.clone();
+        let before_lists = self.node_lists.clone();
+        let before_paths = self.path_labels.clone();
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut merged_vars: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_rels: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_lists: HashMap<String, String> = HashMap::new();
+        let mut merged_paths: HashMap<String, String> = HashMap::new();
+        for (branch, local_vars) in inputs.iter().zip(branch_analyses) {
+            self.variables = before_vars
+                .iter()
+                .map(|(k, v)| {
+                    let resolved = if self.combined_labels.contains_key(v) {
+                        local_vars
+                            .get(&k.to_lowercase())
+                            .cloned()
+                            .unwrap_or_else(|| v.clone())
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), resolved)
+                })
+                .collect();
+            self.relationship_types = before_rels.clone();
+            self.node_lists = before_lists.clone();
+            self.path_labels = before_paths.clone();
+            let planned = self.plan_with_clause_inner(with_clause, branch.clone())?;
+            for (k, v) in &self.variables {
+                let seen = merged_vars.entry(k.clone()).or_default();
+                if !seen.contains(v) {
+                    seen.push(v.clone());
+                }
+            }
+            for (k, vs) in &self.relationship_types {
+                let seen = merged_rels.entry(k.clone()).or_default();
+                for v in vs {
+                    if !seen.contains(v) {
+                        seen.push(v.clone());
+                    }
+                }
+            }
+            merged_lists.extend(self.node_lists.clone());
+            merged_paths.extend(self.path_labels.clone());
+            out.push(planned);
+        }
+        self.variables = merged_vars
+            .into_iter()
+            .map(|(k, ls)| (k, self.combined_label(ls, false)))
+            .collect();
+        self.relationship_types = merged_rels;
+        self.node_lists = merged_lists;
+        self.path_labels = merged_paths;
+        Ok(Some(match <[_; 1]>::try_from(out) {
+            Ok([only]) => only,
+            Err(inputs) => LogicalOperator::Union { inputs },
+        }))
+    }
+
     fn plan_with_clause(
+        &mut self,
+        with_clause: &WithClause,
+        input: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        let input = match input {
+            LogicalOperator::Union { inputs } => {
+                if let Some(distributed) =
+                    self.try_distribute_with_on_union(with_clause, &inputs)?
+                {
+                    return Ok(distributed);
+                }
+                LogicalOperator::Union { inputs }
+            }
+            other => other,
+        };
+        self.plan_with_clause_inner(with_clause, input)
+    }
+
+    fn plan_with_clause_inner(
         &mut self,
         with_clause: &WithClause,
         input: LogicalOperator,

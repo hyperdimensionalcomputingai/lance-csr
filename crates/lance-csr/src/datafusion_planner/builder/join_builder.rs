@@ -205,6 +205,9 @@ impl DataFusionPlanner {
             return Ok(None);
         }
         let saved = ctx.relationship_instance_idx.clone();
+        // `seed` carries a copy of `input` that this outer hop replaces; skip its
+        // relationship instances so the hop gets its own alias (not the skipped copy's).
+        ctx.skip_relationship_instances(seed, &LogicalOperator::SingleRow)?;
         let hop = self.expand_plan(
             ctx,
             input,
