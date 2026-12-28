@@ -203,8 +203,12 @@ def test_whole_node_projection_uses_the_actual_branch_tables(use_csr):
     engine = CypherEngine(config.build(), tables, use_csr=use_csr)
 
     # `b` is never in the unrelated table, so a later hop must not read it.
-    with pytest.raises(ValueError, match="no combination"):
-        engine.execute("MATCH (a)-[:R|S]->(b) MATCH (b)-[:T]->(c) RETURN c.pid")
+    assert (
+        engine.execute(
+            "MATCH (a)-[:R|S]->(b) MATCH (b)-[:T]->(c) RETURN c.pid"
+        ).to_pylist()
+        == []
+    )
 
     path = "(a)-[:R|S]->(b)"
     matched = engine.execute("MATCH (a:Person)-[:R|S]->(b)-[:R|S]->(c) RETURN b")
@@ -267,7 +271,7 @@ def test_equivalent_endpoint_spellings_preserve_both_edges(unicode_engine, edge)
     "creators", ["authorOfPost|authorOfComment", "authorOfComment|authorOfPost"]
 )
 @pytest.mark.parametrize("min_hops", [0, 1])
-def test_variable_length_alternation_rejects_ambiguous_bound_label(
+def test_variable_length_alternation_resolves_ambiguous_bound_label(
     use_csr, creators, min_hops
 ):
     config = GraphConfig.builder()
@@ -291,10 +295,15 @@ def test_variable_length_alternation_rejects_ambiguous_bound_label(
         f"MATCH (m)-[:replyToPost|replyToComment*{min_hops}..2]->(q:Post) "
         "RETURN m.id, q.id"
     )
-    with pytest.raises(
-        ValueError, match="no (combination|sequence) of relationship types"
-    ):
-        engine.execute(query)
+    expected = (
+        [{"m.id": 1, "q.id": 1}, {"m.id": 10, "q.id": 1}]
+        if min_hops == 0
+        else [{"m.id": 10, "q.id": 1}]
+    )
+    rows = sorted(
+        engine.execute(query).to_pylist(), key=lambda row: (row["m.id"], row["q.id"])
+    )
+    assert rows == expected
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
