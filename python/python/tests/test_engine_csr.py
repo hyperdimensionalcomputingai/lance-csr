@@ -618,6 +618,36 @@ def test_target_filter_runs_before_the_take(datasets):
     assert "FilterExec" not in plan.split("CsrExpandExec")[0]
 
 
+def test_lazy_target_filter_across_scan_thresholds(tmp_path):
+    # One hub spans several batches. A broad filter also scans the names.
+    n = 10_000
+    people = pa.table(
+        {"id": range(n), "age": range(n), "name": [str(i) for i in range(n)]}
+    )
+    knows = pa.table({"src": [0] * (2 * n), "dst": list(range(n)) * 2})
+    tables = {
+        "Person": lance.write_dataset(
+            people, tmp_path / "people", max_rows_per_file=3000
+        ),
+        "KNOWS": knows,
+    }
+    engine = CypherEngine(CONFIG, tables, use_csr=True)
+    query = (
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) "
+        "WHERE a.id = 0 AND b.age < $cut RETURN b.age, b.name"
+    )
+    plan = engine.explain(query, {"cut": 3})
+    assert any(
+        "CsrExpandExec" in line and "b__name" in line and "filter=" in line
+        for line in plan.splitlines()
+    )
+    for cut in (3, n, 0, 3):
+        result = engine.execute(query, {"cut": cut})
+        assert Counter(
+            zip(*(c.to_pylist() for c in result.columns), strict=True)
+        ) == Counter({(i, str(i)): 2 for i in range(cut)})
+
+
 def test_closing_edge_checks_bound_target(datasets):
     csr = CypherEngine(CONFIG, datasets, use_csr=True)
     plan = physical_plan(

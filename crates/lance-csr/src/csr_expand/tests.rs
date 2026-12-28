@@ -13,6 +13,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance::dataset::Dataset;
 
+use super::expand_exec::TargetScans;
 use super::*;
 use crate::csr_index::{CsrIndex, PackedU64};
 
@@ -471,7 +472,7 @@ async fn expansion_repeats_rows_per_neighbor_and_resumes_between_chunks() {
         chunk,
         (Some(0), true, true),
         None,
-        None,
+        (&TargetScans::default(), u64::MAX),
         None,
         (&EdgeScanState::default(), u64::MAX),
         None,
@@ -951,7 +952,9 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                 .chain(fields)
                 .collect::<Vec<_>>(),
             ));
-            for threshold in [2, 99] {
+            // Six candidates, at most four survivors. At five, only age should
+            // switch to a scan. At four, name should switch as well.
+            for (threshold, scan_after) in [(2, 7), (2, 5), (2, 4), (99, 5)] {
                 source.fetched_cells.store(0, Ordering::Relaxed);
                 let predicate = col("b__age")
                     .gt_eq(lit(threshold))
@@ -972,7 +975,7 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                     expanded,
                     (Some(0), true, false),
                     Some(&target),
-                    None,
+                    (&TargetScans::default(), scan_after),
                     None,
                     (&EdgeScanState::default(), u64::MAX),
                     Some(&filter),
@@ -997,15 +1000,22 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                     .unwrap();
                     assert_eq!(out.column(3 + i).to_data(), expected.to_data());
                 }
-                // Only age is read for six candidates; only name needs a later read.
-                let projection_cells = if selected.contains(&2) {
-                    expected_rows.len()
+                // The counter records per-row takes, excluding full scans.
+                let takes = |rows: usize| {
+                    if source.in_memory() || (rows as u64) < scan_after {
+                        rows
+                    } else {
+                        0
+                    }
+                };
+                let names = if selected.contains(&2) {
+                    takes(expected_rows.len())
                 } else {
                     0
                 };
                 assert_eq!(
                     source.fetched_cells.load(Ordering::Relaxed),
-                    6 + projection_cells
+                    takes(6) + names
                 );
             }
         }
@@ -1087,7 +1097,7 @@ async fn relationship_filter_runs_per_chunk_or_as_a_mask() {
         chunk,
         (Some(0), true, false),
         None,
-        None,
+        (&TargetScans::default(), u64::MAX),
         Some(&edge),
         (&EdgeScanState::default(), u64::MAX),
         None,
@@ -1112,7 +1122,7 @@ async fn relationship_filter_runs_per_chunk_or_as_a_mask() {
         chunk,
         (Some(0), true, false),
         None,
-        None,
+        (&TargetScans::default(), u64::MAX),
         Some(&edge),
         (&EdgeScanState::default(), u64::MAX),
         None,
@@ -1173,7 +1183,7 @@ async fn target_columns_read_once_match_fetches_by_row_id() {
     assert!(NodeRows::from_batch(nodes.clone(), "id")
         .unwrap()
         .unwrap()
-        .scan_columns(&[1])
+        .scan_columns(&[1], 0)
         .await
         .unwrap()
         .is_none());
@@ -1195,7 +1205,14 @@ async fn target_columns_read_once_match_fetches_by_row_id() {
             .await
             .unwrap()
             .unwrap();
-        let scanned = rows.scan_columns(&[1, 2]).await.unwrap().unwrap();
+        let scanned = rows.scan_columns(&[1, 2], 0).await.unwrap().unwrap();
+        // A prior filter scan leaves one byte too little for the output scan.
+        let reserved = storage::TARGET_SCAN_BYTES - scanned.bytes + 1;
+        assert!(rows
+            .scan_columns(&[1, 2], reserved)
+            .await
+            .unwrap()
+            .is_none());
         let positions: Vec<u64> = [6, 0, 4, 6, 3]
             .iter()
             .map(|&id| rows.position(id).unwrap())

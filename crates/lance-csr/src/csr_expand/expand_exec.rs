@@ -28,20 +28,17 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
-use super::prune_columns::filtered::{Hint, Observation};
 use super::{
     cooperative_yield, necessary_input_columns, placeholders, plan_error, read_once_after,
     replace_placeholders, take_target, CompiledFilter, CsrBase, EdgeFilterState, EdgeLookup,
     EdgeMask, EdgeScanState, FastMap, NeighborPosition, Neighbors, PushCsrTargetFilters, Sources,
-    TargetColumns, TargetLookup, TargetScanState, Targets, TrailCursor, TrailWalk,
-    EDGE_MASK_FRACTION,
+    TargetLookup, TargetScanState, Targets, TrailCursor, TrailWalk, EDGE_MASK_FRACTION,
 };
 use crate::error::Result;
 
 /// Logical node: append `(key_output, neighbor_output)` for every neighbour of `key_column`.
 #[derive(Clone)]
 pub struct CsrExpandNode {
-    pub(super) hint: Hint,
     pub(super) input: LogicalPlan,
     /// Input column holding the source node id.
     pub(super) key_column: String,
@@ -109,7 +106,6 @@ impl CsrExpandNode {
             .join(&added)
             .map_err(|e| plan_error(format!("CsrExpand schema: {}", e)))?;
         Ok(Self {
-            hint: Hint::default(),
             input,
             key_column,
             endpoints,
@@ -268,7 +264,6 @@ impl CsrExpandNode {
             target,
             edge,
         )?;
-        node.hint = self.hint.clone();
         node.target_filter = self.target_filter.clone();
         node.edge_filter = self.edge_filter.clone();
         node.closing_column = self.closing_column.clone();
@@ -540,10 +535,16 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
     }
 }
 
+/// Filter columns see every candidate. Other columns see only the surviving rows.
+#[derive(Debug, Default)]
+pub(super) struct TargetScans {
+    filter: TargetScanState,
+    output: TargetScanState,
+}
+
 /// Physical operator for [`CsrExpandNode`]; expands input rows in bounded chunks.
 #[derive(Debug)]
 pub struct CsrExpandExec {
-    observation: Option<Arc<Observation>>,
     output_endpoints: [bool; 3],
     /// Per-partition metrics for `EXPLAIN ANALYZE`.
     metrics: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
@@ -557,9 +558,8 @@ pub struct CsrExpandExec {
     /// The moved relationship filter, if any, and its shared progress.
     edge_filter: Option<CompiledFilter>,
     edge_state: Arc<EdgeFilterState>,
-    /// Target rows fetched so far, and the target columns once read whole.
-    target_state: Arc<TargetScanState>,
-    /// The same, for the named relationship's output columns.
+    target_scans: Arc<TargetScans>,
+    /// Adaptive scan of the named relationship's output columns.
     edge_columns_state: Arc<EdgeScanState>,
     closing_column: Option<String>,
     traversal: Option<Arc<TrailWalk>>,
@@ -574,11 +574,6 @@ pub struct CsrExpandExec {
 }
 
 impl CsrExpandExec {
-    pub(super) fn observe(mut self, observation: Option<Arc<Observation>>) -> Self {
-        self.observation = observation;
-        self
-    }
-
     fn limited(mut self, fetch: Option<usize>) -> Self {
         self.fetch = fetch;
         self
@@ -617,13 +612,12 @@ impl CsrExpandExec {
             target_filter,
             edge_filter,
             edge_state: Arc::default(),
-            target_state: Arc::default(),
+            target_scans: Arc::default(),
             edge_columns_state: Arc::default(),
             closing_column,
             traversal,
             degrees,
             outer,
-            observation: None,
             fetch: None,
             schema,
             properties,
@@ -1209,7 +1203,7 @@ pub(super) async fn materialize(
     expanded: ExpandedRows,
     (key_output, neighbor_output, row_output): (Option<usize>, bool, bool),
     target: Option<&TargetLookup>,
-    scanned: Option<&TargetColumns>,
+    (scans, scan_after): (&TargetScans, u64),
     edge: Option<&EdgeLookup>,
     (edge_state, edge_scan_after): (&EdgeScanState, u64),
     target_filter: Option<&CompiledFilter>,
@@ -1237,7 +1231,14 @@ pub(super) async fn materialize(
     }
     let reused = match (target, target_filter) {
         (Some(target), Some(filter)) => {
-            filter_targets(target, scanned, filter, &mut expanded, &mut reused_edge).await?
+            filter_targets(
+                target,
+                (&scans.filter, scan_after),
+                filter,
+                &mut expanded,
+                &mut reused_edge,
+            )
+            .await?
         }
         _ => vec![],
     };
@@ -1281,7 +1282,14 @@ pub(super) async fn materialize(
             .copied()
             .filter(|&c| c != id_index && !reused.iter().any(|(column, _)| *column == c))
             .collect();
-        let fetched = take_target(target, scanned, &target_positions, &fetch).await?;
+        let fetched = take_target(
+            target,
+            (&scans.output, scan_after),
+            Some(&scans.filter),
+            &target_positions,
+            &fetch,
+        )
+        .await?;
         // The target id equals the neighbour value, so it is never fetched.
         let cast_id = |dt: &DataType| cast(&neighbor_values, dt);
         columns.extend(assemble_fetched_columns(
@@ -1393,7 +1401,7 @@ pub(super) fn assemble_fetched_columns<F: Borrow<Field>>(
 /// Null counts as false, as in a WHERE clause.
 async fn filter_targets(
     target: &TargetLookup,
-    scanned: Option<&TargetColumns>,
+    scan: (&TargetScanState, u64),
     filter: &CompiledFilter,
     expanded: &mut ExpandedRows,
     reused_edge: &mut [(usize, ArrayRef)],
@@ -1404,7 +1412,7 @@ async fn filter_targets(
         .copied()
         .filter(|&c| c != target.rows.id_index)
         .collect();
-    let taken = take_target(target, scanned, &expanded.target_positions, &fetch).await?;
+    let taken = take_target(target, scan, None, &expanded.target_positions, &fetch).await?;
     let cast_id = |dt: &DataType| cast(&Int64Array::from(expanded.neighbor_values.clone()), dt);
     let arrays = assemble_fetched_columns(
         "target filter",
@@ -1577,7 +1585,6 @@ impl ExecutionPlan for CsrExpandExec {
                 self.outer,
                 self.schema.clone(),
             )
-            .observe(self.observation.clone())
             .limited(self.fetch),
         ))
     }
@@ -1636,26 +1643,7 @@ impl ExecutionPlan for CsrExpandExec {
             Some(edge) if edge.rows.in_memory() => u64::MAX,
             _ => (self.adjacency.num_edges() / EDGE_MASK_FRACTION).max(1),
         };
-        let target_state = self.target_state.clone();
-        // Every non-id column the target fetches: its output and its filter's columns.
-        let scan_columns: Arc<Vec<usize>> = Arc::new(
-            self.target
-                .as_ref()
-                .map(|t| {
-                    let filter = self.target_filter.iter().flat_map(|f| &f.columns);
-                    let mut columns: Vec<usize> = t
-                        .columns
-                        .iter()
-                        .chain(filter)
-                        .copied()
-                        .filter(|&c| c != t.rows.id_index)
-                        .collect();
-                    columns.sort_unstable();
-                    columns.dedup();
-                    columns
-                })
-                .unwrap_or_default(),
-        );
+        let target_scans = self.target_scans.clone();
         let batch_size = context.session_config().batch_size();
         let scan_after = self
             .target
@@ -1697,8 +1685,6 @@ impl ExecutionPlan for CsrExpandExec {
         };
         // Keep one input and one materialization in flight per partition. A hub's
         // remaining neighbours stay in the immutable adjacency until the next poll.
-        let observation = self.observation.clone();
-        let partitions = self.input.output_partitioning().partition_count();
         let state = (input, None, self.fetch);
         let stream =
             futures::stream::try_unfold(state, move |(mut input, mut pending, mut remaining)| {
@@ -1710,10 +1696,9 @@ impl ExecutionPlan for CsrExpandExec {
                     schema.clone(),
                 );
                 let (edge_filter, edge_state) = (edge_filter.clone(), edge_state.clone());
-                let (target_state, scan_columns) = (target_state.clone(), scan_columns.clone());
+                let target_scans = target_scans.clone();
                 let edge_columns_state = edge_columns_state.clone();
                 let traversal = traversal.clone();
-                let observation = observation.clone();
                 async move {
                     loop {
                         if remaining == Some(0) {
@@ -1725,16 +1710,10 @@ impl ExecutionPlan for CsrExpandExec {
                         };
                         if pending.is_none() {
                             let Some(batch) = input.next().await else {
-                                if let Some(obs) = &observation {
-                                    obs.finish(partitions);
-                                }
                                 return Ok(None);
                             };
                             let mut expansion =
                                 BatchExpansion::try_new(batch?, key_index, closing_index)?;
-                            if let Some(obs) = &observation {
-                                obs.read(&expansion.batch, &expansion.keys);
-                            }
                             expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
@@ -1809,32 +1788,13 @@ impl ExecutionPlan for CsrExpandExec {
                                 filter = None;
                             }
                         }
-                        if let Some(target) = target.as_deref().filter(|_| !scan_columns.is_empty())
-                        {
-                            let fetched = chunk.target_positions.len() as u64;
-                            if target_state.0.should_build(fetched, scan_after) {
-                                Box::pin(target_state.0.get_or_try_init(|| async {
-                                    let cols =
-                                        target.rows.scan_columns(&scan_columns).await.map_err(
-                                            |e| {
-                                                datafusion::common::DataFusionError::External(
-                                                    Box::new(e),
-                                                )
-                                            },
-                                        )?;
-                                    Ok::<_, datafusion::common::DataFusionError>(cols.map(Arc::new))
-                                }))
-                                .await?;
-                            }
-                        }
-                        let scanned = target_state.0.get().cloned().flatten();
                         if let Some((counts, loops)) = expansion.degrees.as_mut() {
                             if let (Some(target), Some(compiled)) =
                                 (target.as_deref(), target_filter.as_deref())
                             {
                                 filter_targets(
                                     target,
-                                    scanned.as_deref(),
+                                    (&target_scans.filter, scan_after),
                                     compiled,
                                     &mut chunk,
                                     &mut [],
@@ -1853,7 +1813,7 @@ impl ExecutionPlan for CsrExpandExec {
                             chunk,
                             (key_output.then_some(key_index), neighbor_output, row_output),
                             target.as_deref(),
-                            scanned.as_deref(),
+                            (&target_scans, scan_after),
                             edge.as_deref(),
                             (&edge_columns_state, edge_scan_after),
                             target_filter.as_deref(),
@@ -1864,9 +1824,6 @@ impl ExecutionPlan for CsrExpandExec {
                         .await?;
                         if batch.num_rows() == 0 {
                             continue;
-                        }
-                        if let Some(obs) = &observation {
-                            obs.emitted(batch.num_rows());
                         }
                         let batch = cut(batch, &mut remaining);
                         return Ok(Some((batch, (input, pending, remaining))));

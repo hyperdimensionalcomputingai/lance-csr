@@ -518,13 +518,17 @@ impl NodeRows {
     /// `columns` (ascending schema indices) of every row, from one sequential read.
     /// `None` for an in-memory table, which already gathers without I/O, or when the
     /// scanned columns plus row-id map would exceed [`TARGET_SCAN_BYTES`].
-    pub(super) async fn scan_columns(&self, columns: &[usize]) -> Result<Option<TargetColumns>> {
+    pub(super) async fn scan_columns(
+        &self,
+        columns: &[usize],
+        reserved: usize,
+    ) -> Result<Option<TargetColumns>> {
         let TableData::Lance(dataset) = &self.data else {
             return Ok(None);
         };
         // Row-id map alone is ~16 bytes per entry; skip the scan early if that exceeds budget.
-        let est_index_bytes = self.num_rows().saturating_mul(16);
-        if est_index_bytes > TARGET_SCAN_BYTES {
+        let mut bytes = reserved.saturating_add(self.num_rows().saturating_mul(16));
+        if bytes > TARGET_SCAN_BYTES {
             return Ok(None);
         }
         let scan_error = |e: lance::Error| exec_error(format!("Failed to scan nodes: {}", e));
@@ -539,7 +543,6 @@ impl NodeRows {
         let mut index: FastMap<u64, (u32, u32)> =
             FastMap::with_capacity_and_hasher(self.num_rows(), Default::default());
         let mut parts: Vec<Vec<ArrayRef>> = vec![Vec::new(); columns.len()];
-        let mut bytes = est_index_bytes;
         let mut chunk_idx = 0usize;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(scan_error)?;
@@ -575,6 +578,7 @@ impl NodeRows {
         }
         let arrays = columns.iter().copied().zip(parts).collect();
         Ok(Some(TargetColumns {
+            bytes: bytes - reserved,
             schema: self.schema.clone(),
             index,
             columns: arrays,
@@ -582,13 +586,15 @@ impl NodeRows {
     }
 }
 
-/// Byte budget for one adaptive [`TargetColumns`] scan, matching [`EDGE_SCAN_BYTES`].
+/// Byte budget shared by a hop's target scans, matching [`EDGE_SCAN_BYTES`].
 /// Past it, chunks fall back to per-batch `take_rows` instead of caching whole columns.
-const TARGET_SCAN_BYTES: usize = EDGE_SCAN_BYTES as usize;
+pub(super) const TARGET_SCAN_BYTES: usize = EDGE_SCAN_BYTES as usize;
 
 /// A target table's columns read once, sequentially, for a hop that fetches a large
 /// share of it; later fetches gather from memory instead of reading pages again.
 pub(super) struct TargetColumns {
+    /// Column chunks and estimated row-id map size.
+    pub(super) bytes: usize,
     schema: SchemaRef,
     /// Lance row id -> `(chunk index, row offset in chunk)`.
     index: FastMap<u64, (u32, u32)>,
@@ -689,12 +695,18 @@ impl TargetScanState {
         columns: &[usize],
         fetched: u64,
         scan_after: u64,
+        filter: Option<&Self>,
     ) -> datafusion::common::Result<Option<Arc<TargetColumns>>> {
         if self.0.should_build(fetched, scan_after) {
             self.0
                 .get_or_try_init(|| async {
+                    // Every survivor has already passed the filter. With the same
+                    // threshold, its scan (if any) finishes before the output scan.
+                    let reserved = filter
+                        .and_then(|s| s.0.get()?.as_ref())
+                        .map_or(0, |cols| cols.bytes);
                     let cols = rows
-                        .scan_columns(columns)
+                        .scan_columns(columns, reserved)
                         .await
                         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
                     Ok::<_, datafusion::common::DataFusionError>(cols.map(Arc::new))
@@ -705,16 +717,29 @@ impl TargetScanState {
     }
 }
 
-/// Fetch a target's columns from the read-once columns when present, else by row id.
+/// Count rows at the point of use so filtered-out rows never trigger an output scan.
 pub(super) async fn take_target(
     target: &TargetLookup,
-    scanned: Option<&TargetColumns>,
+    (state, scan_after): (&TargetScanState, u64),
+    filter: Option<&TargetScanState>,
     positions: &[u64],
     columns: &[usize],
 ) -> datafusion::common::Result<Vec<ArrayRef>> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scanned = state
+        .read_once(
+            &target.rows,
+            columns,
+            positions.len() as u64,
+            scan_after,
+            filter,
+        )
+        .await?;
     match scanned {
-        Some(scanned) if !columns.is_empty() => scanned.take(positions, columns),
-        _ => target.rows.take(positions, columns).await,
+        Some(scanned) => scanned.take(positions, columns),
+        None => target.rows.take(positions, columns).await,
     }
     .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
 }

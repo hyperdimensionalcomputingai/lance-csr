@@ -301,7 +301,7 @@ impl NodeLookupExec {
             })
             .collect();
         let scanned = scan_state
-            .read_once(rows, columns, positions.len() as u64, scan_after)
+            .read_once(rows, columns, positions.len() as u64, scan_after, None)
             .await?;
         let fetched = match scanned {
             Some(scanned) => scanned.take(&positions, columns),
