@@ -1343,6 +1343,7 @@ mod tests {
             Default::default(),
             &[HashMap::new(), HashMap::new(), HashMap::new()],
             None,
+            None,
             false,
         )
         .unwrap();

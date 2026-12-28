@@ -1334,8 +1334,10 @@ async fn closing_edge_orientation_is_independent_of_query_phrasing() {
             .collect();
         expands.reverse();
         assert_eq!(expands.len(), 3, "{query}:\n{plan}");
+        // Cost-based ordering starts from Person (2 rows) -> Post (20) -> Comment (20),
+        // then closes commentHasCreator from the lower fan-out Comment end (1.0 < 20.0).
         assert!(expands[0].contains("take=post["), "{query}: {expands:?}");
-        assert!(expands[1].contains("take=creator["), "{query}: {expands:?}");
+        assert!(expands[1].contains("take=c["), "{query}: {expands:?}");
         assert!(
             expands[2].contains("key=c__id") && expands[2].contains("match=creator__id"),
             "{query}: expected closing edge to walk from c to creator, got {expands:?}"

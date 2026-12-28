@@ -39,19 +39,55 @@ enum Selectivity {
     IdEquality,
 }
 
+/// Maximum edges considered by the exhaustive cost-based orderer for unfiltered patterns.
+const MAX_COST_ORDER_EDGES: usize = 8;
+
+/// Extract pairs of distinct variables compared with an ordering operator (`<`, `<=`, `>`, `>=`)
+/// in top-level `AND` conjuncts, so the cost model credits the ~0.5x reduction once both bind.
+fn ordering_pairs(filter: &BooleanExpression) -> Vec<(&str, &str)> {
+    conjuncts(filter)
+        .into_iter()
+        .filter_map(|expr| match expr {
+            BooleanExpression::Comparison {
+                left,
+                operator:
+                    ComparisonOperator::LessThan
+                    | ComparisonOperator::LessThanOrEqual
+                    | ComparisonOperator::GreaterThan
+                    | ComparisonOperator::GreaterThanOrEqual,
+                right,
+            } => {
+                let (a, b) = (property_var(left)?, property_var(right)?);
+                (a != b).then_some((a, b))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn property_var(expr: &ValueExpression) -> Option<&str> {
+    match expr {
+        ValueExpression::Property(prop) => Some(prop.variable.as_str()),
+        _ => None,
+    }
+}
+
 /// The patterns rewritten to start at their most selective node, with hops in the order
-/// [`PatternGraph::next_edge`] picks, or `None` to keep them.
+/// [`PatternGraph::next_edge`] picks (or the lowest-cost order when every node is unfiltered
+/// and full table statistics are available), or `None` to keep them.
 ///
 /// Returns `None` (plan as written) when neither the start, the hop order, nor any chosen
 /// edge orientation differs from the text, or when the patterns are outside what this
-/// rewrite handles: variable-length segments, more than one connected component, bare node
-/// patterns, or repeated inline property keys / conflicting labels on the same variable.
+/// rewrite handles: variable-length segments, more than one connected component, anonymous
+/// or multi-label bare node patterns, or repeated inline property keys / conflicting labels
+/// on the same variable.
 pub(crate) fn reorder_patterns(
     patterns: &[GraphPattern],
     filter: Option<&BooleanExpression>,
     config: &GraphConfig,
     fan_out: Option<&FanOut>,
     coverage: Option<&FanOut>,
+    node_rows: Option<&HashMap<String, usize>>,
 ) -> Option<Vec<GraphPattern>> {
     if patterns.iter().any(|p| matches!(p, GraphPattern::Path(path) if path.variable.is_some() || path.shortest.is_some())) { return None; }
     let graph = PatternGraph::from_patterns(patterns)?;
@@ -82,9 +118,27 @@ pub(crate) fn reorder_patterns(
         return None;
     }
     let start_unfiltered = scores[start] == Selectivity::None;
-    let (paths, order, orientation_changed) =
-        graph.traverse_from(start, start_unfiltered, fan_out, coverage);
-    if start == textual_start && order.is_sorted() && !orientation_changed {
+    let (chosen_start, paths, order, orientation_changed) = if start_unfiltered {
+        if let (Some(fan), Some(cov), Some(nr)) = (fan_out, coverage, node_rows) {
+            if let Some((best_start, best_order)) = graph.cost_based_order(filter, fan, cov, nr) {
+                let (paths, orientation_changed) = graph.emit_order(best_start, &best_order, fan);
+                (best_start, paths, best_order, orientation_changed)
+            } else {
+                let (paths, order, orientation_changed) =
+                    graph.traverse_from(start, start_unfiltered, fan_out, coverage);
+                (start, paths, order, orientation_changed)
+            }
+        } else {
+            let (paths, order, orientation_changed) =
+                graph.traverse_from(start, start_unfiltered, fan_out, coverage);
+            (start, paths, order, orientation_changed)
+        }
+    } else {
+        let (paths, order, orientation_changed) =
+            graph.traverse_from(start, start_unfiltered, fan_out, coverage);
+        (start, paths, order, orientation_changed)
+    };
+    if chosen_start == textual_start && order.is_sorted() && !orientation_changed {
         return None;
     }
     Some(paths)
@@ -472,9 +526,9 @@ struct Edge {
 }
 
 impl PatternGraph {
-    /// `None` for shapes this rewrite does not handle: bare node patterns,
-    /// variable-length segments, or repeated mentions of a variable with overlapping
-    /// inline property keys or conflicting labels.
+    /// `None` for shapes this rewrite does not handle: anonymous or multi-label bare node
+    /// patterns, variable-length segments, or repeated mentions of a variable with
+    /// overlapping inline property keys or conflicting labels.
     fn from_patterns(patterns: &[GraphPattern]) -> Option<Self> {
         let mut graph = Self {
             nodes: Vec::new(),
@@ -487,8 +541,15 @@ impl PatternGraph {
             .map(str::to_lowercase)
             .collect();
         for pattern in patterns {
-            let GraphPattern::Path(path) = pattern else {
-                return None;
+            let path = match pattern {
+                GraphPattern::Node(node) => {
+                    if node.variable.is_none() || node.labels.len() > 1 {
+                        return None;
+                    }
+                    graph.add_node(node, &mut reserved)?;
+                    continue;
+                }
+                GraphPattern::Path(path) => path,
             };
             let mut from = graph.add_node(&path.start_node, &mut reserved)?;
             for segment in &path.segments {
@@ -579,6 +640,264 @@ impl PatternGraph {
             }
         }
         reached.len() == self.nodes.len()
+    }
+
+    /// Pick the `(start_variable, edge_order)` with the lowest estimated total work across
+    /// all unfiltered starts and connected edge orders.
+    ///
+    /// Returns `None` when the pattern has fewer than two or more than
+    /// [`MAX_COST_ORDER_EDGES`] edges, any node lacks a positive row count, or any edge
+    /// lacks fan-out statistics. A single hop keeps its written direction, which scans the
+    /// start table sequentially.
+    fn cost_based_order<'a>(
+        &'a self,
+        filter: Option<&BooleanExpression>,
+        fan_out: &FanOut,
+        coverage: &FanOut,
+        node_rows: &HashMap<String, usize>,
+    ) -> Option<(&'a str, Vec<usize>)> {
+        if !(2..=MAX_COST_ORDER_EDGES).contains(&self.edges.len()) {
+            return None;
+        }
+        let rows_by_var: HashMap<&str, f64> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                if n.labels.len() != 1 {
+                    return None;
+                }
+                let r = *node_rows.get(&n.labels[0].to_lowercase())?;
+                (r > 0).then_some((name(n), r as f64))
+            })
+            .collect::<Option<_>>()?;
+        let edge_stats: Vec<(f64, f64, f64, f64)> = self
+            .edges
+            .iter()
+            .map(|e| {
+                Some((
+                    hop_fan_out(fan_out, &e.relationship, true)?,
+                    hop_fan_out(fan_out, &e.relationship, false)?,
+                    hop_effective_fan_out(fan_out, Some(coverage), &e.relationship, true)?,
+                    hop_effective_fan_out(fan_out, Some(coverage), &e.relationship, false)?,
+                ))
+            })
+            .collect::<Option<_>>()?;
+        let ord_pairs = filter.map(ordering_pairs).unwrap_or_default();
+
+        struct Search<'g, 's, 'f> {
+            graph: &'g PatternGraph,
+            rows_by_var: &'s HashMap<&'g str, f64>,
+            edge_stats: &'s [(f64, f64, f64, f64)],
+            ord_pairs: &'f [(&'f str, &'f str)],
+            best_cost: f64,
+            best_start: &'g str,
+            best_order: Vec<usize>,
+        }
+
+        impl<'g, 's, 'f> Search<'g, 's, 'f> {
+            #[allow(clippy::too_many_arguments)]
+            fn dfs(
+                &mut self,
+                start: &'g str,
+                bound: &mut HashSet<&'g str>,
+                used: &mut [bool],
+                applied_ord: u64,
+                rows: f64,
+                cost: f64,
+                order: &mut Vec<usize>,
+            ) {
+                if cost >= self.best_cost {
+                    return;
+                }
+                if order.len() == self.graph.edges.len() {
+                    self.best_cost = cost;
+                    self.best_start = start;
+                    self.best_order.clear();
+                    self.best_order.extend_from_slice(order);
+                    return;
+                }
+                let closing = self.graph.edges.iter().enumerate().find(|(i, e)| {
+                    !used[*i] && bound.contains(e.from.as_str()) && bound.contains(e.to.as_str())
+                });
+                let candidates: Vec<usize> = if let Some((i, _)) = closing {
+                    vec![i]
+                } else {
+                    self.graph
+                        .edges
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, e)| {
+                            !used[*i]
+                                && (bound.contains(e.from.as_str())
+                                    || bound.contains(e.to.as_str()))
+                        })
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                for i in candidates {
+                    let e = &self.graph.edges[i];
+                    let from_bound = bound.contains(e.from.as_str());
+                    let to_bound = bound.contains(e.to.as_str());
+                    let (fan_t, fan_f, eff_t, eff_f) = self.edge_stats[i];
+                    used[i] = true;
+                    order.push(i);
+                    if from_bound && to_bound {
+                        let (list_len, dst) = if fan_t <= fan_f {
+                            (fan_t, e.to.as_str())
+                        } else {
+                            (fan_f, e.from.as_str())
+                        };
+                        let dst_rows = self.rows_by_var[dst];
+                        let sel = (list_len / dst_rows).clamp(1e-4, 1.0);
+                        let new_rows = rows * sel;
+                        let work = rows * (1.0 + 0.5 * list_len);
+                        self.dfs(
+                            start,
+                            bound,
+                            used,
+                            applied_ord,
+                            new_rows,
+                            cost + work,
+                            order,
+                        );
+                    } else {
+                        let (dst, mult) = if from_bound {
+                            (e.to.as_str(), if order.len() == 1 { eff_t } else { fan_t })
+                        } else {
+                            (
+                                e.from.as_str(),
+                                if order.len() == 1 { eff_f } else { fan_f },
+                            )
+                        };
+                        let mut new_rows = rows * mult;
+                        bound.insert(dst);
+                        let mut new_applied = applied_ord;
+                        for (k, (a, b)) in self.ord_pairs.iter().enumerate() {
+                            if k < 64
+                                && (new_applied & (1u64 << k)) == 0
+                                && bound.contains(a)
+                                && bound.contains(b)
+                            {
+                                new_rows *= 0.5;
+                                new_applied |= 1u64 << k;
+                            }
+                        }
+                        self.dfs(
+                            start,
+                            bound,
+                            used,
+                            new_applied,
+                            new_rows,
+                            cost + new_rows,
+                            order,
+                        );
+                        bound.remove(dst);
+                    }
+                    order.pop();
+                    used[i] = false;
+                }
+            }
+        }
+
+        let mut search = Search {
+            graph: self,
+            rows_by_var: &rows_by_var,
+            edge_stats: &edge_stats,
+            ord_pairs: &ord_pairs,
+            best_cost: f64::INFINITY,
+            best_start: name(&self.nodes[0]),
+            best_order: Vec::with_capacity(self.edges.len()),
+        };
+        let mut bound = HashSet::with_capacity(self.nodes.len());
+        let mut used = vec![false; self.edges.len()];
+        let mut order = Vec::with_capacity(self.edges.len());
+        for node in &self.nodes {
+            let s = name(node);
+            let n0 = rows_by_var[s];
+            bound.clear();
+            bound.insert(s);
+            order.clear();
+            search.dfs(s, &mut bound, &mut used, 0, n0, n0, &mut order);
+        }
+        (search.best_order.len() == self.edges.len())
+            .then_some((search.best_start, search.best_order))
+    }
+
+    fn emit_order(
+        &self,
+        start: &str,
+        order: &[usize],
+        fan_out: &FanOut,
+    ) -> (Vec<GraphPattern>, bool) {
+        let mut bound: HashSet<String> = HashSet::from([start.to_string()]);
+        let mut paths = Vec::new();
+        let first_mention = |variable: &str, bound: &HashSet<String>| -> NodePattern {
+            let node = self.node(variable);
+            if bound.contains(variable) {
+                NodePattern {
+                    properties: HashMap::new(),
+                    ..node.clone()
+                }
+            } else {
+                node.clone()
+            }
+        };
+        let finish = |start_node: NodePattern, segments: Vec<PathSegment>| {
+            GraphPattern::Path(PathPattern {
+                start_node,
+                segments,
+                shortest: None,
+                variable: None,
+            })
+        };
+
+        let mut current = start.to_string();
+        let mut start_node = self.node(start).clone();
+        let mut segments = Vec::new();
+        let mut orientation_changed = false;
+        for &i in order {
+            let edge = &self.edges[i];
+            let prefer_current =
+                edge.from == current || (edge.to != current && bound.contains(edge.from.as_str()));
+            let both_bound = bound.contains(edge.from.as_str()) && bound.contains(edge.to.as_str());
+            let (forward, edge_flipped) = if both_bound {
+                match (
+                    hop_fan_out(fan_out, &edge.relationship, true),
+                    hop_fan_out(fan_out, &edge.relationship, false),
+                ) {
+                    (Some(from_out), Some(from_in)) if from_out != from_in => {
+                        let forward = from_out < from_in;
+                        (forward, !forward)
+                    }
+                    _ => (prefer_current, false),
+                }
+            } else {
+                (prefer_current, !prefer_current)
+            };
+            orientation_changed |= edge_flipped;
+            let (from, relationship, next) = if forward {
+                (&edge.from, edge.relationship.clone(), &edge.to)
+            } else {
+                (&edge.to, reversed(&edge.relationship), &edge.from)
+            };
+            if *from != current {
+                if !segments.is_empty() {
+                    paths.push(finish(start_node, std::mem::take(&mut segments)));
+                }
+                start_node = first_mention(from, &bound);
+            }
+            let end_node = first_mention(next, &bound);
+            bound.insert(next.clone());
+            segments.push(PathSegment {
+                relationship,
+                end_node,
+            });
+            current = next.clone();
+        }
+        if !segments.is_empty() {
+            paths.push(finish(start_node, segments));
+        }
+        (paths, orientation_changed)
     }
 
     /// Re-emit every edge as paths that each start at an already-bound variable,
@@ -787,7 +1106,8 @@ mod tests {
             panic!("expected MATCH");
         };
         let filter = ast.where_clause.as_ref().map(|w| &w.expression);
-        reorder_patterns(&clause.patterns, filter, &config(), None, None).map(|ps| describe(&ps))
+        reorder_patterns(&clause.patterns, filter, &config(), None, None, None)
+            .map(|ps| describe(&ps))
     }
 
     /// `a>b,b<c` style summary: start variable then each hop's direction and end.
@@ -853,7 +1173,7 @@ mod tests {
         let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
             panic!();
         };
-        let out = reorder_patterns(&clause.patterns, None, &config(), None, None).unwrap();
+        let out = reorder_patterns(&clause.patterns, None, &config(), None, None, None).unwrap();
         let GraphPattern::Path(path) = &out[0] else {
             panic!()
         };
@@ -896,8 +1216,15 @@ mod tests {
             let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
                 panic!("expected MATCH");
             };
-            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out), None)
-                .map(|ps| describe(&ps))
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&fan_out),
+                None,
+                None,
+            )
+            .map(|ps| describe(&ps))
         };
         // The start stays at the anchor; its tags (2) come before its members (50).
         let star = "MATCH (f:Forum {id: 1})-[:hasMember]->(p:Person), (f)-[:forumHasTag]->(t:Tag) RETURN p, t";
@@ -951,6 +1278,7 @@ mod tests {
                 &config(),
                 Some(&fan_out),
                 Some(&coverage),
+                None,
             )
             .map(|ps| describe(&ps))
             .as_deref(),
@@ -960,7 +1288,14 @@ mod tests {
         // Without coverage (None): all outgoing fan-outs tie at 1.0, so textual order
         // wins (`order.is_sorted()` -> returns None, keeping the query as written).
         assert_eq!(
-            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out), None),
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&fan_out),
+                None,
+                None
+            ),
             None
         );
 
@@ -973,6 +1308,7 @@ mod tests {
                 &config(),
                 Some(&fan_out),
                 Some(&empty_coverage),
+                None,
             ),
             None
         );
@@ -1012,6 +1348,7 @@ mod tests {
                 &config(),
                 Some(&asymmetric),
                 Some(&coverage),
+                None,
             )
             .map(|ps| describe(&ps))
             .as_deref(),
@@ -1035,6 +1372,7 @@ mod tests {
                 &config(),
                 Some(&tied),
                 Some(&coverage),
+                None,
             )
             .map(|ps| describe(&ps))
             .as_deref(),
@@ -1057,6 +1395,7 @@ mod tests {
                 &config(),
                 Some(&missing_incoming),
                 Some(&coverage),
+                None,
             )
             .map(|ps| describe(&ps))
             .as_deref(),
@@ -1129,6 +1468,7 @@ mod tests {
                 &config(),
                 Some(&fan_out),
                 Some(&coverage),
+                None,
             )
             .map(|ps| describe(&ps))
         };
@@ -1191,6 +1531,7 @@ mod tests {
                 &config(),
                 Some(&fan_out),
                 Some(&coverage),
+                None,
             )
             .map(|ps| describe(&ps))
         };
@@ -1239,8 +1580,15 @@ mod tests {
             let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
                 panic!("expected MATCH");
             };
-            reorder_patterns(&clause.patterns, None, &config(), Some(f), Some(&coverage))
-                .map(|ps| describe(&ps))
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(f),
+                Some(&coverage),
+                None,
+            )
+            .map(|ps| describe(&ps))
         };
 
         // Chained spelling: edges are already in [0, 1, 2] order, but the closing edge
@@ -1329,7 +1677,7 @@ mod tests {
 
         let filter = ast.where_clause.as_ref().map(|w| &w.expression);
         assert_eq!(
-            reorder_patterns(&clause.patterns, filter, &config(), None, None)
+            reorder_patterns(&clause.patterns, filter, &config(), None, None, None)
                 .map(|ps| describe_with_types(&ps))
                 .as_deref(),
             Some("_anon_1<[:KNOWS]_anon_2<[:CREATED_BY]c")
@@ -1361,9 +1709,16 @@ mod tests {
         // before expensive closing edge `forumHasTag` (min 200.0, oriented from `b`), and
         // both precede open hop `open` (0.5).
         assert_eq!(
-            reorder_patterns(&clause.patterns, None, &config(), Some(&fan_out), None)
-                .map(|ps| describe_with_types(&ps))
-                .as_deref(),
+            reorder_patterns(
+                &clause.patterns,
+                None,
+                &config(),
+                Some(&fan_out),
+                None,
+                None
+            )
+            .map(|ps| describe_with_types(&ps))
+            .as_deref(),
             Some("a>[:hasMember]b<[:hasType]a,b<[:forumHasTag]a,b>[:open]c")
         );
 
@@ -1378,6 +1733,7 @@ mod tests {
                 None,
                 &config(),
                 Some(&missing_hastype),
+                None,
                 None,
             )
             .map(|ps| describe_with_types(&ps))
@@ -1434,5 +1790,101 @@ mod tests {
         // Nothing to drop: the implied predicate would be the OR itself.
         assert!(implied("(a.id = 1 AND a.age = 2) OR a.id = 3").is_empty());
         assert!(implied("a.id = 1 AND b.id = 2").is_empty());
+    }
+
+    #[test]
+    fn unfiltered_cost_order_avoids_hub_expansion_for_t3_and_q2() {
+        let run = |cypher: &str,
+                   fan_out: &FanOut,
+                   coverage: &FanOut,
+                   node_rows: Option<&HashMap<String, usize>>| {
+            let ast = parse_cypher_query(cypher).unwrap();
+            let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+                panic!("expected MATCH");
+            };
+            let filter = ast.where_clause.as_ref().map(|w| &w.expression);
+            reorder_patterns(
+                &clause.patterns,
+                filter,
+                &config(),
+                Some(fan_out),
+                Some(coverage),
+                node_rows,
+            )
+            .map(|ps| describe(&ps))
+        };
+
+        // triangles/t3 shape: without node_rows, greedy picks p1-knows-p2 -> p1-likes-m (huge).
+        // With node_rows, cost order keeps p1->m->p2 and closes with p2-knows-p1.
+        let t3 = "MATCH (p1:Person)-[:likes]->(m:Post)-[:hasCreator]->(p2:Person)-[:knows]-(p1) \
+                  RETURN count(*)";
+        let t3_fan_out: FanOut = [
+            (("likes".to_string(), true), 40.96),
+            (("likes".to_string(), false), 5.58),
+            (("hascreator".to_string(), true), 1.0),
+            (("hascreator".to_string(), false), 104.93),
+            (("knows".to_string(), true), 12.07),
+            (("knows".to_string(), false), 10.76),
+        ]
+        .into();
+        let t3_cov: FanOut = [
+            (("likes".to_string(), true), 0.94),
+            (("likes".to_string(), false), 0.07),
+            (("hascreator".to_string(), true), 1.0),
+            (("hascreator".to_string(), false), 0.94),
+            (("knows".to_string(), true), 0.73),
+            (("knows".to_string(), false), 0.81),
+        ]
+        .into();
+        let t3_rows: HashMap<String, usize> =
+            [("person".to_string(), 1639), ("post".to_string(), 161074)].into();
+        assert_eq!(
+            run(t3, &t3_fan_out, &t3_cov, None).as_deref(),
+            Some("p1-p2,p1>m>p2")
+        );
+        assert_eq!(run(t3, &t3_fan_out, &t3_cov, Some(&t3_rows)), None);
+
+        // lsqb/q2 shape: with node_rows, starts at Post (0.62 -> 107k) with 1.0 fan-out hops
+        // instead of Person -knows- Person -> Post (3.67M).
+        let q2 = "MATCH (person1:Person)-[:knows]-(person2:Person), \
+                  (person1)<-[:cCreator]-(comment:Comment)-[:replyOf]->(post:Post)-[:pCreator]->(person2) \
+                  RETURN count(*)";
+        let q2_fan_out: FanOut = [
+            (("knows".to_string(), true), 13.57),
+            (("knows".to_string(), false), 12.91),
+            (("ccreator".to_string(), true), 1.0),
+            (("ccreator".to_string(), false), 129.11),
+            (("replyof".to_string(), true), 1.0),
+            (("replyof".to_string(), false), 5.14),
+            (("pcreator".to_string(), true), 1.0),
+            (("pcreator".to_string(), false), 105.21),
+        ]
+        .into();
+        let q2_cov: FanOut = [
+            (("knows".to_string(), true), 0.79),
+            (("knows".to_string(), false), 0.83),
+            (("ccreator".to_string(), true), 1.0),
+            (("ccreator".to_string(), false), 0.98),
+            (("replyof".to_string(), true), 0.50),
+            (("replyof".to_string(), false), 0.12),
+            (("pcreator".to_string(), true), 1.0),
+            (("pcreator".to_string(), false), 0.96),
+        ]
+        .into();
+        let q2_rows: HashMap<String, usize> = [
+            ("person".to_string(), 1700),
+            ("post".to_string(), 172438),
+            ("comment".to_string(), 215488),
+        ]
+        .into();
+        assert_eq!(
+            run(q2, &q2_fan_out, &q2_cov, Some(&q2_rows)).as_deref(),
+            Some("post<comment>person1,post>person2-person1")
+        );
+
+        // Single-hop unfiltered patterns keep their written direction (avoid trading a
+        // sequential scan for a random gather on the larger table).
+        let one_hop = "MATCH (comment:Comment)-[:ccreator]->(p:Person) RETURN count(*)";
+        assert_eq!(run(one_hop, &q2_fan_out, &q2_cov, Some(&q2_rows)), None);
     }
 }

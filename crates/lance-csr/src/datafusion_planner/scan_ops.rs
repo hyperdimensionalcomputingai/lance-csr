@@ -88,7 +88,11 @@ impl DataFusionPlanner {
             .map_err(|e| self.plan_error("Failed to build scan plan", e))
     }
 
-    /// Build a qualified node scan with property filters and column aliasing
+    /// Build a qualified node scan with property filters and column aliasing.
+    ///
+    /// When the node has an in-memory `NodeRows` index (unique primary key) and `properties`
+    /// pins `id_field` to a single value or parameter, use an O(1) `NodeLookupNode` seeded
+    /// from one row instead of scanning the table.
     pub(crate) fn build_scan(
         &self,
         _ctx: &PlanningContext,
@@ -98,6 +102,11 @@ impl DataFusionPlanner {
     ) -> Result<LogicalPlan> {
         if let Some(cat) = &self.catalog {
             if let Some(source) = cat.node_source(label) {
+                if let Some(plan) =
+                    self.try_build_pk_lookup(label, variable, properties, &source)?
+                {
+                    return Ok(plan);
+                }
                 return self.scan_node_source(source, label, variable, properties);
             } else {
                 return Err(crate::error::GraphError::ConfigError {
@@ -116,6 +125,162 @@ impl DataFusionPlanner {
             })?
             .build()
             .map_err(|e| self.plan_error("Failed to build scan plan", e))
+    }
+
+    fn try_build_pk_lookup(
+        &self,
+        label: &str,
+        variable: &str,
+        properties: &HashMap<String, PropertyValue>,
+        source: &Arc<dyn datafusion::logical_expr::TableSource>,
+    ) -> Result<Option<LogicalPlan>> {
+        use crate::csr_expand::{is_supported_id_type, NodeLookupNode};
+        use datafusion::logical_expr::Extension;
+
+        let (Some(catalog), Some(mapping)) =
+            (self.adjacency.as_ref(), self.config.get_node_mapping(label))
+        else {
+            return Ok(None);
+        };
+        let Some(rows) = catalog.nodes(label) else {
+            return Ok(None);
+        };
+        let Some((pk_key, pk_value)) = properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&mapping.id_field))
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            pk_value,
+            PropertyValue::Integer(_) | PropertyValue::String(_) | PropertyValue::Parameter(_)
+        ) {
+            return Ok(None);
+        }
+        let schema = source.schema();
+        let Some(id_field) = schema
+            .fields()
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(&mapping.id_field))
+        else {
+            return Ok(None);
+        };
+        if !is_supported_id_type(id_field.data_type()) {
+            return Ok(None);
+        }
+
+        let key_col = "__root_lookup_key";
+        let seed = if let PropertyValue::Parameter(name) = pk_value {
+            let param_key = name.trim_start_matches('$').to_lowercase();
+            let Some(pt) = self.parameter_types.get(&param_key) else {
+                return Ok(None);
+            };
+            if pt != id_field.data_type() && !(pt.is_integer() && id_field.data_type().is_integer())
+            {
+                return Ok(None);
+            }
+            LogicalPlan::Extension(Extension {
+                node: Arc::new(crate::csr_expand::ParamRowNode::try_new(
+                    param_key,
+                    key_col.to_string(),
+                    id_field.data_type().clone(),
+                )?),
+            })
+        } else {
+            if matches!(pk_value, PropertyValue::String(_))
+                && !matches!(
+                    id_field.data_type(),
+                    arrow_schema::DataType::Utf8
+                        | arrow_schema::DataType::LargeUtf8
+                        | arrow_schema::DataType::Utf8View
+                )
+            {
+                return Ok(None);
+            }
+            if let PropertyValue::Integer(value) = pk_value {
+                // A literal outside the key type (or a non-integer key) keeps the scan, whose
+                // equality filter compares without narrowing and matches nothing.
+                let fits = datafusion::common::ScalarValue::Int64(Some(*value))
+                    .cast_to_with_options(
+                        id_field.data_type(),
+                        &arrow::compute::CastOptions {
+                            safe: true,
+                            ..Default::default()
+                        },
+                    )
+                    .is_ok_and(|cast| !cast.is_null());
+                if !id_field.data_type().is_integer() || !fits {
+                    return Ok(None);
+                }
+            }
+            let id_expr =
+                self.unresolved_value_expr(&crate::ast::ValueExpression::Literal(pk_value.clone()));
+            LogicalPlanBuilder::empty(true)
+                .project(vec![datafusion::logical_expr::cast(
+                    id_expr,
+                    id_field.data_type().clone(),
+                )
+                .alias(key_col)])
+                .and_then(|b| b.build())
+                .map_err(|e| self.plan_error("Failed to build root lookup seed", e))?
+        };
+
+        let wanted: Vec<(String, String)> = schema
+            .fields()
+            .iter()
+            .map(|f| (qualify_column(variable, f.name()), f.name().clone()))
+            .collect();
+        let lookup = NodeLookupNode::try_new(
+            seed,
+            key_col.to_string(),
+            variable.to_string(),
+            rows.clone(),
+            &wanted,
+        )?;
+        let mut builder = LogicalPlanBuilder::from(LogicalPlan::Extension(Extension {
+            node: Arc::new(lookup),
+        }));
+
+        // An unknown id produces a row of nulls from NodeLookup; drop it to match a scan.
+        let id_col_name = qualify_column(variable, id_field.name());
+        let mut filters = vec![col(Column::new_unqualified(&id_col_name)).is_not_null()];
+        for (k, v) in properties {
+            if k == pk_key {
+                continue;
+            }
+            let Some(f) = schema
+                .fields()
+                .iter()
+                .find(|f| f.name().eq_ignore_ascii_case(k))
+            else {
+                return Ok(None);
+            };
+            let lit_expr =
+                self.unresolved_value_expr(&crate::ast::ValueExpression::Literal(v.clone()));
+            filters.push(Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(col(Column::new_unqualified(qualify_column(
+                    variable,
+                    f.name(),
+                )))),
+                op: Operator::Eq,
+                right: Box::new(lit_expr),
+            }));
+        }
+        let combined =
+            datafusion::logical_expr::utils::conjunction(filters).expect("at least id IS NOT NULL");
+        builder = builder
+            .filter(combined)
+            .map_err(|e| self.plan_error("Failed to filter root lookup", e))?;
+
+        let proj: Vec<Expr> = wanted
+            .iter()
+            .map(|(name, _)| col(Column::new_unqualified(name)))
+            .collect();
+        builder
+            .project(proj)
+            .and_then(|b| b.build())
+            .map(Some)
+            .map_err(|e| self.plan_error("Failed to project root lookup", e))
     }
 
     /// Build a qualified relationship scan with property filters.

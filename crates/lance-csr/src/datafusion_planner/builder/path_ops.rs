@@ -260,6 +260,7 @@ impl DataFusionPlanner {
             .map_err(|e| self.plan_error("Failed to filter path node properties", e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_path_match(
         &self,
         ctx: &mut PlanningContext,
@@ -267,6 +268,7 @@ impl DataFusionPlanner {
         path: &PathPattern,
         node_values: bool,
         relationship_condition: Option<&BooleanExpression>,
+        step_order: Option<&crate::path_match::StepOrder>,
         reversed: bool,
     ) -> Result<LogicalPlan> {
         let error = |message: String| GraphError::UnsupportedFeature {
@@ -521,6 +523,7 @@ impl DataFusionPlanner {
                         .map(|segment| &segment.relationship.properties),
                 ),
             relationship_condition.map(crate::datafusion_planner::expression::to_df_boolean_expr),
+            step_order.cloned(),
             ctx.unmatchable,
         )
         .map_err(|e| self.plan_error("Failed to plan path value", e))?;

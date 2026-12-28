@@ -196,3 +196,21 @@ def test_scalar_varying_arguments(engine):
         {"id": 2, "prefix": None, "numbers": [0, 2]},
         {"id": 3, "prefix": "", "numbers": [0, 2]},
     ]
+
+
+def test_string_concatenation_and_regex():
+    config = GraphConfig.builder().node_table("Person", "id").build()
+    engine = CypherEngine(
+        config,
+        {"Person": pa.table({"id": [1, 2, 3], "name": ["Ada", "ada", None]})},
+    )
+    rows = engine.execute(
+        "MATCH (p:Person) RETURN p.id AS id, p.name + '!' AS loud, "
+        "p.name =~ 'A.*' AS upper, p.name =~ '(?i)A.*' AS any_case, "
+        "p.name =~ 'd' AS partial ORDER BY id"
+    ).to_pylist()
+    assert rows == [
+        {"id": 1, "loud": "Ada!", "upper": True, "any_case": True, "partial": False},
+        {"id": 2, "loud": "ada!", "upper": False, "any_case": True, "partial": False},
+        {"id": 3, "loud": None, "upper": None, "any_case": None, "partial": None},
+    ]

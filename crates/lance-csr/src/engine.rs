@@ -387,6 +387,11 @@ struct EngineState {
     sources: HashMap<String, EngineSource>,
     /// Unoptimized plan templates for this snapshot; `checkout_latest()` starts an empty cache.
     plans: PlanCache<CypherQuery>,
+    /// Compiled physical plans with no remaining placeholders (parameterless or ParamRow-backed).
+    physical_plans: PlanCache<(
+        Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        crate::path_value::EntityColumns,
+    )>,
     /// SQL plan templates for this snapshot, under the same rules.
     sql_plans: PlanCache<(datafusion::logical_expr::LogicalPlan, bool)>,
     catalog: Arc<dyn GraphSourceCatalog>,
@@ -470,6 +475,7 @@ fn configured_query(
         .with_config(config.clone())
         .with_fan_out(state.fan_out())
         .with_coverage(state.coverage())
+        .with_node_rows(state.node_rows())
         .with_checked_sources();
     Ok(if use_csr {
         query.with_adjacency(state.adjacency_catalog())
@@ -664,13 +670,17 @@ impl EngineState {
             .collect()
     }
 
-    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
-    fn coverage(&self) -> FanOut {
-        let node_rows: HashMap<String, usize> = self
-            .key_stats
+    /// Total row count per node label (lowercased), for cost-based ordering of unfiltered patterns.
+    fn node_rows(&self) -> HashMap<String, usize> {
+        self.key_stats
             .iter()
             .filter_map(|(name, entry)| entry.node_rows.map(|rows| (name.to_lowercase(), rows)))
-            .collect();
+            .collect()
+    }
+
+    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
+    fn coverage(&self) -> FanOut {
+        let node_rows = self.node_rows();
         compute_coverage(
             &node_rows,
             self.key_stats
@@ -1065,6 +1075,7 @@ async fn build_engine_state(
     Ok(EngineState {
         sources,
         plans: PlanCache::default(),
+        physical_plans: PlanCache::default(),
         sql_plans: PlanCache::default(),
         catalog: Arc::new(catalog),
         context: ctx,
@@ -1713,7 +1724,39 @@ impl CypherEngine {
         params: HashMap<String, JsonValue>,
     ) -> Result<RecordBatch> {
         let state = self.snapshot();
-        self.parse(query, params, &state, true)?
+        let parameters: HashMap<String, JsonValue> = params
+            .into_iter()
+            .map(|(name, value)| (name.to_lowercase(), value))
+            .collect();
+        let key = parameter_types(&parameters);
+        if let Some((physical, entity_columns)) = key
+            .as_ref()
+            .and_then(|k| state.physical_plans.get(query, k))
+        {
+            let physical = crate::query::reset_physical_plan(physical)?;
+            let task_ctx =
+                crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
+            return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
+        }
+        let parsed = self.parse(query, parameters.clone(), &state, true)?;
+        if let Some(parameter_types) = key {
+            if let Ok(Some((physical, entity_columns, cacheable))) = parsed
+                .compile_cacheable_physical_plan(state.catalog.clone(), state.context.clone())
+                .await
+            {
+                if cacheable {
+                    state.physical_plans.insert(
+                        query,
+                        parameter_types,
+                        (physical.clone(), entity_columns.clone()),
+                    );
+                }
+                let task_ctx =
+                    crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
+                return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
+            }
+        }
+        parsed
             .execute_with_catalog_and_context(state.catalog.clone(), state.context.clone())
             .await
     }
@@ -1854,6 +1897,7 @@ impl CypherEngine {
             .filter_map(|(name, value)| Some((name.clone(), crate::query::scalar_value(value)?)))
             .collect();
         let plan = crate::query::bind_plan_parameters(plan, values, refresh_sources)?;
+        let ctx = crate::query::session_context_with_params(ctx, &params);
         Ok(crate::query::planned_dataframe(ctx, plan))
     }
 
@@ -2738,6 +2782,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn physical_plan_cache_reuses_pk_lookup_safely() {
+        let engine = Arc::new(
+            CypherEngine::with_target_partitions(
+                person_config(),
+                people_engine_sources(),
+                true,
+                Some(4),
+            )
+            .await
+            .unwrap(),
+        );
+        let pk_query = "MATCH (p:Person {id: $personId}) RETURN p.id";
+        let params = |id: i64| HashMap::from([("personId".to_string(), JsonValue::from(id))]);
+        let id_values = |batch: &RecordBatch| {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+        };
+
+        let explained = engine.explain(pk_query, params(1)).await.unwrap();
+        assert!(explained.contains("NodeLookupExec"), "{explained}");
+
+        let analyzed = engine.explain_analyze(pk_query, params(1)).await.unwrap();
+        assert!(analyzed.contains("NodeLookupExec"), "{analyzed}");
+        assert!(analyzed.contains("ParamRowExec"), "{analyzed}");
+
+        // First call compiles & caches; subsequent calls reset plan state and rebind QueryParams.
+        assert_eq!(
+            id_values(&engine.execute(pk_query, params(1)).await.unwrap()),
+            vec![1]
+        );
+        assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            id_values(&engine.execute(pk_query, params(2)).await.unwrap()),
+            vec![2]
+        );
+        assert_eq!(
+            engine
+                .execute(pk_query, params(999))
+                .await
+                .unwrap()
+                .num_rows(),
+            0
+        );
+
+        // Repeated and concurrent executions on the cached physical plan return each caller's row.
+        let (a, b, c) = tokio::join!(
+            engine.execute(pk_query, params(1)),
+            engine.execute(pk_query, params(2)),
+            engine.execute(pk_query, params(999)),
+        );
+        assert_eq!(id_values(&a.unwrap()), vec![1]);
+        assert_eq!(id_values(&b.unwrap()), vec![2]);
+        assert_eq!(c.unwrap().num_rows(), 0);
+
+        // Streaming also receives QueryParams.
+        let streamed: Vec<RecordBatch> = engine
+            .execute_stream(pk_query, params(2))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(streamed.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(id_values(&streamed[0]), vec![2]);
+
+        // Unabsorbed filter placeholders must not be cached as static physical plans.
+        let filter_query = "MATCH (p:Person) WHERE p.id > $value RETURN p.id";
+        let fparams = |v: i64| HashMap::from([("value".to_string(), JsonValue::from(v))]);
+        assert_eq!(
+            id_values(&engine.execute(filter_query, fparams(1)).await.unwrap()),
+            vec![2, 3]
+        );
+        assert_eq!(
+            id_values(&engine.execute(filter_query, fparams(2)).await.unwrap()),
+            vec![3]
+        );
+        assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn execution_deadline_stops_nested_loop_joins() {
         let engine = CypherEngine::new(person_config(), people_engine_sources(), false)
             .await
@@ -2761,6 +2889,16 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(batch.num_rows(), 1);
+            assert!(
+                engine
+                    .snapshot()
+                    .physical_plans
+                    .0
+                    .lock()
+                    .unwrap()
+                    .is_empty(),
+                "nested-loop join plans must not be cached"
+            );
         }
     }
 
@@ -3657,7 +3795,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            plan.contains("CsrExpandExec") && plan.contains("id = Int64(1)"),
+            plan.contains("CsrExpandExec")
+                && (plan.contains("id = Int64(1)")
+                    || (plan.contains("NodeLookupExec")
+                        && plan.contains("1 as __root_lookup_key"))),
             "{plan}"
         );
 
@@ -3695,6 +3836,291 @@ mod tests {
             .is_err());
         sql_engine.checkout_latest().await.unwrap();
         assert_eq!(cached(), 0);
+    }
+
+    /// `GRAPH_TABLE` `{id: $start}` uses `ParamRowExec` + `NodeLookupExec`, so `execute`,
+    /// `execute_stream`, and `explain_analyze` must all attach `QueryParams` to the SQL context.
+    #[tokio::test]
+    async fn sql_graph_table_pk_lookup_binds_params_across_sql_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(lance_graph_engine(dir.path(), true).await);
+        let sql_engine = SqlEngine::from_engine(engine);
+        let sql = "SELECT g.b FROM GRAPH_TABLE (
+                       MATCH (a:Person {id: $start})-[:KNOWS]->(b:Person)
+                       COLUMNS (b.id AS b)
+                   ) g ORDER BY g.b";
+        for (start, expected) in [(1, vec![2, 4]), (2, vec![3, 5]), (999, vec![])] {
+            let values = params(&[("start", start.into())]);
+            let batch = sql_engine.execute(sql, values.clone()).await.unwrap();
+            assert_eq!(int_column(&batch, "b"), expected);
+
+            let batches: Vec<RecordBatch> = sql_engine
+                .execute_stream(sql, values.clone())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let streamed: Vec<i64> = batches.iter().flat_map(|b| int_column(b, "b")).collect();
+            assert_eq!(streamed, expected);
+
+            let analyzed = sql_engine.explain_analyze(sql, values).await.unwrap();
+            assert!(
+                analyzed.contains("ParamRowExec") && analyzed.contains("NodeLookupExec"),
+                "{analyzed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn first_clause_optional_match_emits_null_when_unmatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = lance_graph_engine(dir.path(), true).await;
+
+        let node_query = "OPTIONAL MATCH (p:Person {id: $id}) RETURN p.id AS id";
+        let hit = engine
+            .execute(node_query, params(&[("id", 1.into())]))
+            .await
+            .unwrap();
+        assert_eq!(int_column(&hit, "id"), vec![1]);
+        let miss = engine
+            .execute(node_query, params(&[("id", 999.into())]))
+            .await
+            .unwrap();
+        assert_eq!(miss.num_rows(), 1);
+        assert!(miss.column(0).is_null(0));
+
+        // Matches finbench/tcr3 shape: leading OPTIONAL MATCH shortestPath + NULL fallback.
+        let path_query =
+            "OPTIONAL MATCH p = shortestPath((a:Person {id: $s})-[:KNOWS*]->(b:Person {id: $t})) \
+                          WHERE all(e IN relationships(p) WHERE $min_id < a.id) \
+                          RETURN CASE WHEN p IS NULL THEN -1 ELSE length(p) END AS len";
+        let connected = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 2.into()), ("min_id", 0.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&connected, "len"), vec![1]);
+        let filtered_out = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 2.into()), ("min_id", 10.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&filtered_out, "len"), vec![-1]);
+        let missing = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 999.into()), ("min_id", 0.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&missing, "len"), vec![-1]);
+    }
+
+    #[tokio::test]
+    async fn mixed_label_variable_rebinds_across_match_clauses() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Post", "id")
+            .node_table("Comment", "id")
+            .node_table("Tag", "id")
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Post",
+                "Person",
+                "src",
+                "dst",
+                Some("post_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Comment",
+                "Person",
+                "src",
+                "dst",
+                Some("comment_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Post",
+                "Tag",
+                "src",
+                "dst",
+                Some("post_tag".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Comment",
+                "Tag",
+                "src",
+                "dst",
+                Some("comment_tag".to_string()),
+            )
+            .build()
+            .unwrap();
+        let node_src = |vals: Vec<i64>| {
+            let batch = RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int64Array::from(vals)) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            EngineSource::from_batches(batch.schema(), vec![batch])
+        };
+        let rel_src = |src: Vec<i64>, dst: Vec<i64>| {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "src",
+                    Arc::new(Int64Array::from(src)) as arrow_array::ArrayRef,
+                ),
+                (
+                    "dst",
+                    Arc::new(Int64Array::from(dst)) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            EngineSource::from_batches(batch.schema(), vec![batch])
+        };
+        let mut sources = HashMap::new();
+        sources.insert("Person".to_string(), node_src(vec![10]));
+        // Overlapping id=1 across Post and Comment.
+        sources.insert("Post".to_string(), node_src(vec![1]));
+        sources.insert("Comment".to_string(), node_src(vec![1]));
+        sources.insert("Tag".to_string(), node_src(vec![100, 200]));
+        sources.insert("post_creator".to_string(), rel_src(vec![1], vec![10]));
+        sources.insert("comment_creator".to_string(), rel_src(vec![1], vec![10]));
+        // Post 1 has tag 100; Comment 1 has tag 200.
+        sources.insert("post_tag".to_string(), rel_src(vec![1], vec![100]));
+        sources.insert("comment_tag".to_string(), rel_src(vec![1], vec![200]));
+
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        // Separate MATCH clauses allow traversing the same HAS_TAG edge twice (t1 == t2)
+        // and must NOT cross Post(1) with Comment(1)'s tags.
+        let query = "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Post:Comment)-[:HAS_TAG]->(t1:Tag) \
+                     MATCH (m)-[:HAS_TAG]->(t2:Tag) \
+                     RETURN t1.id AS t1, t2.id AS t2 \
+                     ORDER BY t1, t2";
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(int_column(&batch, "t1"), vec![100, 200]);
+        assert_eq!(int_column(&batch, "t2"), vec![100, 200]);
+    }
+
+    #[tokio::test]
+    async fn temporal_step_order_pushdown_matches_post_filter_semantics() {
+        use arrow_array::TimestampMicrosecondArray;
+        let config = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("Transfer", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let accounts = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        // Microsecond timestamps: 1000s, 2000s, 3000s (within 86400s), 90000s (outside),
+        // and one NULL timestamp.
+        let s = 1_000_000i64;
+        let transfers = RecordBatch::try_from_iter([
+            (
+                "src",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 2, 2, 1])) as arrow_array::ArrayRef,
+            ),
+            (
+                "dst",
+                Arc::new(Int64Array::from(vec![2, 3, 4, 3, 4, 4])) as arrow_array::ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(1_000 * s),
+                    Some(2_000 * s),
+                    Some(3_000 * s),
+                    Some(500 * s),    // non-monotonic (500 <= 1000)
+                    Some(90_000 * s), // outside 86400s window from 1000s
+                    None,             // NULL timestamp
+                ])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut sources = HashMap::new();
+        sources.insert(
+            "Account".to_string(),
+            EngineSource::from_batches(accounts.schema(), vec![accounts]),
+        );
+        sources.insert(
+            "Transfer".to_string(),
+            EngineSource::from_batches(transfers.schema(), vec![transfers]),
+        );
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        // Valid paths of length 2..3 with strictly increasing ts and span < 86400s:
+        //   1->2 (1000) -> 3 (2000)
+        //   1->2 (1000) -> 3 (2000) -> 4 (3000)
+        //   2->3 (2000) -> 4 (3000)
+        //   2->3 (500)  -> 4 (3000)
+        // Rejected: 1->2 (1000) -> 3 (500) [non-monotonic], 1->2 (1000) -> 4 (90000) [span > 86400s],
+        //           and anything using 1->4 (NULL).
+        let query = "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+                     WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                       AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) < 86400000 \
+                     RETURN count(*) AS paths";
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(int_column(&batch, "paths"), vec![4]);
+
+        // Sub-millisecond boundary with `<=`: to_epoch_ms(86_400_000_999 us) - to_epoch_ms(0 us)
+        // is 86_400_000 <= 86_400_000, so the pruning slack must NOT drop the path.
+        let subms_accounts = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let subms_transfers = RecordBatch::try_from_iter([
+            (
+                "src",
+                Arc::new(Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "dst",
+                Arc::new(Int64Array::from(vec![2, 3])) as arrow_array::ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(0),
+                    Some(86_400_000_999),
+                ])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut subms_sources = HashMap::new();
+        subms_sources.insert(
+            "Account".to_string(),
+            EngineSource::from_batches(subms_accounts.schema(), vec![subms_accounts]),
+        );
+        subms_sources.insert(
+            "Transfer".to_string(),
+            EngineSource::from_batches(subms_transfers.schema(), vec![subms_transfers]),
+        );
+        let subms_cfg = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("Transfer", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let subms_engine = CypherEngine::new(subms_cfg, subms_sources, true)
+            .await
+            .unwrap();
+        let le_query = "MATCH p = (a:Account)-[:Transfer*2..2]->(b:Account) \
+                        WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                          AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) <= 86400000 \
+                        RETURN count(*) AS paths";
+        let subms_batch = subms_engine
+            .execute(le_query, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(int_column(&subms_batch, "paths"), vec![1]);
     }
 
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves

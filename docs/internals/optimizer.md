@@ -141,6 +141,18 @@ edge from `a` to `b` last as a closing edge. Taking the hops as written would ex
 before the cheap `S` hop could prune them. Mean fan-out says nothing about a single hub, so a pattern can still
 expand a hub's list early.
 
+When no node has a filter and the pattern has two to eight edges, the rewrite instead tries every start and connected
+hop order and keeps the one with the fewest estimated intermediate rows, using each label's row count, the fan-outs
+above, and about half the rows for each `<`/`>` comparison between two variables' properties once both are bound. A closing edge keeps a row
+with probability `fan_out / target_rows`. A single unfiltered hop keeps its written direction, so its start table is
+still read sequentially.
+
+Two related rewrites run first. A `WHERE` conjunct `v.id = <literal or $parameter>` on a node of a non-optional
+`MATCH` moves into `v`'s inline properties, so `WHERE v.id = $id` and `{id: $id}` plan the same way. Consecutive
+non-optional `MATCH` clauses without their own `WHERE` are planned starting from the clause with a filter (then one
+with a cycle), each next one preferring a clause that shares variables with those already planned; each stays a separate
+`MATCH`, so its own rule that a path uses each edge once still holds.
+
 A single named path (`p = ...`) whose name the query reads, or a path with a variable-length segment, is not split,
 so it can only be walked from one end or the other. The planner walks it from its written end when that end is bound,
 or when its conditions score higher than the start's. A named path walked backwards is marked `reversed` in `PathMatch`, which reverses each
@@ -296,14 +308,14 @@ ProjectionExec: expr=[CASE WHEN __paths@0 IS NOT NULL THEN __paths@0 ELSE 0 END 
         HashJoinExec: mode=Partitioned, join_type=Inner, on=[(__m1@0, __m2@0)], projection=[__n1@1, __s1@2, __n2@4, __s2@5]
           RepartitionExec: partitioning=Hash([__m1@0], 10), input_partitions=10
             ProjectionExec: expr=[b__id@0 as __m1, __n1@1 as __n1, __s1@2 as __s1]
-              CsrExpandExec: key=b__id, edges=2417738, take=a[], degrees=[__n1, __s1]
+              CsrExpandExec: key=b__id, edges=2417738, take=c[], filter=age@0 > 25, degrees=[__n1, __s1]
                 ProjectionExec: expr=[id@0 as b__id]
                   FilterExec: age@1 < 50, projection=[id@0]
                     KeyStatisticsExec: distinct=[id=100000]
                       DataSourceExec: partitions=10, partition_sizes=[2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
           RepartitionExec: partitioning=Hash([__m2@0], 10), input_partitions=10
             ProjectionExec: expr=[b__id@0 as __m2, __n2@1 as __n2, __s2@2 as __s2]
-              CsrExpandExec: key=b__id, edges=2417738, take=c[], filter=age@0 > 25, degrees=[__n2, __s2]
+              CsrExpandExec: key=b__id, edges=2417738, take=a[], degrees=[__n2, __s2]
                 ProjectionExec: expr=[id@0 as b__id]
                   FilterExec: age@1 < 50, projection=[id@0]
                     KeyStatisticsExec: distinct=[id=100000]
@@ -358,10 +370,13 @@ CsrExpandExec: key=b__id, edges=144, take=a[a__id*]
 
 `MATCH (x)-[:R]->(m)-[:S]->(c) RETURN c.name, count(x)` doesn't need `x`'s rows, only how many there are for each
 `m`. When every aggregate is a plain count of rows and nothing else reads `x` or the relationship, the planner
-counts each `m`'s `x` neighbours once, through the same in-place degree count, plans the rest of the pattern from `m`,
-joins the counts on `m`'s id, and sums them in place of the count. Conditions on `x` alone filter the counted
-neighbours. It applies only with the CSR, when the hop's mean fan-out at `m` is at least two, so that the counts
-are fewer than the edges, and when `x`'s id isn't fixed, as for the two-hop count.
+counts each `m`'s `x` neighbours through the same in-place degree count and sums them in place of the count. Where
+the [start order](#re-rooting-start-at-the-most-selective-node) begins at `x`, it counts every `m`'s neighbours
+once, plans the rest of the pattern from `m`, and joins the counts on `m`'s id. Where `x` comes later, it plans the
+rest of the pattern without that hop and counts `x` on each of its rows, so a selective start still bounds the work.
+Conditions on `x` alone filter the counted neighbours. It applies only with the CSR, when the hop's mean fan-out at
+`m` is at least two, so that the counts are fewer than the edges, and when `x`'s id isn't fixed, as for the two-hop
+count.
 
 Without it, the first hop's edges come out of the CSR expansion one row each, and those rows reach the aggregate spread
 over every partition, so each partition's partial aggregate holds a row for nearly every group. On the benchmark
@@ -379,18 +394,14 @@ SortPreservingMergeExec: [numfollowers@1 DESC], fetch=1
     ProjectionExec: expr=[person__name@0 as name, CASE WHEN __agg_0@4 IS NOT NULL THEN __agg_0@4 ELSE 0 END as numfollowers, city__city@1 as city, city__state@2 as state, city__country@3 as country]
       AggregateExec: mode=FinalPartitioned, gby=[person__name@0 as person__name, city__city@1 as city__city, city__state@2 as city__state, city__country@3 as city__country], aggr=[sum(__n0) as __agg_0]
         RepartitionExec: partitioning=Hash([person__name@0, city__city@1, city__state@2, city__country@3], 10), input_partitions=10
-          AggregateExec: mode=Partial, gby=[person__name@0 as person__name, city__city@1 as city__city, city__state@2 as city__state, city__country@3 as city__country], aggr=[sum(__n0) as __agg_0]
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(person__id@0, __m0@0)], projection=[person__name@1, city__city@2, city__state@3, city__country@4, __n0@6]
-              CoalescePartitionsExec
-                CsrExpandExec: key=person__id, edges=100000, take=city[city__city, city__state, city__country]
-                  ProjectionExec: expr=[id@0 as person__id, name@1 as person__name]
-                    KeyStatisticsExec: distinct=[id=100000]
-                      DataSourceExec: partitions=10, partition_sizes=[2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
-              ProjectionExec: expr=[person__id@0 as __m0, __n0@1 as __n0]
-                CsrExpandExec: key=person__id, edges=2417738, take=follower[], degrees=[__n0, __s0]
-                  ProjectionExec: expr=[id@0 as person__id]
-                    KeyStatisticsExec: distinct=[id=100000]
-                      DataSourceExec: partitions=10, partition_sizes=[2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
+          AggregateExec: mode=Partial, gby=[person__name@3 as person__name, city__city@0 as city__city, city__state@1 as city__state, city__country@2 as city__country], aggr=[sum(__n0) as __agg_0]
+            ProjectionExec: expr=[city__city@1 as city__city, city__state@2 as city__state, city__country@3 as city__country, person__name@5 as person__name, __n0@6 as __n0]
+              CsrExpandExec: key=person__id, edges=2417738, take=follower[], degrees=[__n0, __s0]
+                RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+                  CsrExpandExec: key=city__id, edges=100000, take=person[person__id*, person__name]
+                    ProjectionExec: expr=[id@0 as city__id, city@1 as city__city, state@2 as city__state, country@3 as city__country]
+                      KeyStatisticsExec: distinct=[id=7117]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
 ```
 
 ## Join statistics for graph workloads

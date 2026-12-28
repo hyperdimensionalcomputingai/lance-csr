@@ -1082,6 +1082,58 @@ impl EdgeRows {
         Ok(mask)
     }
 
+    /// Read one orderable column whole into a row-address -> value map (skipping nulls).
+    pub(crate) async fn order_values(
+        &self,
+        column: usize,
+        extract: impl Fn(&ArrayRef) -> Option<Vec<Option<i64>>>,
+    ) -> Result<HashMap<u64, i64, ahash::RandomState>> {
+        let mut map = HashMap::default();
+        match &self.data {
+            TableData::Memory(table) => {
+                for (batch, &start) in table.batches.iter().zip(&table.starts) {
+                    let values = extract(batch.column(column))
+                        .ok_or_else(|| exec_error("Unsupported step order column type".into()))?;
+                    for (i, val) in values.into_iter().enumerate() {
+                        if let Some(v) = val {
+                            map.insert(start + i as u64, v);
+                        }
+                    }
+                }
+            }
+            TableData::Lance(dataset) => {
+                let scan_error =
+                    |e: lance::Error| exec_error(format!("Failed to scan edges: {}", e));
+                let name = self.schema.field(column).name().as_str();
+                let mut scanner = dataset.scan();
+                scanner.project(&[name]).map_err(scan_error)?;
+                scanner.with_row_address();
+                let mut stream = scanner.try_into_stream().await.map_err(scan_error)?;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.map_err(scan_error)?;
+                    let arr = batch
+                        .column_by_name(name)
+                        .ok_or_else(|| exec_error("Edge scan lost order column".into()))?
+                        .clone();
+                    let addresses = batch
+                        .column_by_name(ROW_ADDR)
+                        .ok_or_else(|| exec_error("Edge scan returned no row addresses".into()))?
+                        .as_primitive::<arrow::datatypes::UInt64Type>()
+                        .clone();
+                    let values = extract(&arr)
+                        .ok_or_else(|| exec_error("Unsupported step order column type".into()))?;
+                    for (addr, val) in addresses.values().iter().zip(values) {
+                        if let Some(v) = val {
+                            map.insert(*addr, v);
+                        }
+                    }
+                    cooperative_yield().await;
+                }
+            }
+        }
+        Ok(map)
+    }
+
     /// `columns` (schema indices) of every row, from one sequential read. `None` when
     /// gathering per chunk is the better plan: an in-memory table, a column that is
     /// not fixed-width, or a read over [`EDGE_SCAN_BYTES`].
@@ -1224,6 +1276,41 @@ impl EdgeFilterState {
     }
 }
 
+/// Shared by an operator's partitions: order values read lazily per row until enough
+/// edges have been checked to justify a single sequential scan of the column.
+#[derive(Default)]
+pub(crate) struct EdgeOrderState(
+    pub(super) AdaptiveOnce<Arc<HashMap<u64, i64, ahash::RandomState>>>,
+);
+
+impl EdgeOrderState {
+    pub(crate) async fn values(
+        &self,
+        rows: &EdgeRows,
+        column: usize,
+        edge_rows: &[u64],
+        mask_after: u64,
+        extract: impl Fn(&ArrayRef) -> Option<Vec<Option<i64>>>,
+    ) -> Result<Vec<Option<i64>>> {
+        let checked = edge_rows.len() as u64;
+        if self.0.should_build(checked, mask_after) {
+            self.0
+                .get_or_try_init(|| async {
+                    Ok::<_, GraphError>(Arc::new(rows.order_values(column, &extract).await?))
+                })
+                .await?;
+        }
+        if let Some(map) = self.0.get() {
+            return Ok(edge_rows.iter().map(|r| map.get(r).copied()).collect());
+        }
+        let cols = rows.take(edge_rows, &[column]).await?;
+        let arr = cols
+            .first()
+            .ok_or_else(|| exec_error("Missing step order column".into()))?;
+        extract(arr).ok_or_else(|| exec_error("Unsupported step order column type".into()))
+    }
+}
+
 /// When a named path's [`EdgeFilterState`] switches to a whole-column mask, by the same
 /// rule as [`CsrExpandExec`]: never in memory, where each check gathers from loaded
 /// arrays; the shared mask only beats scattered Lance reads.
@@ -1239,6 +1326,14 @@ impl fmt::Debug for EdgeFilterState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("EdgeFilterState")
             .field("masked", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl fmt::Debug for EdgeOrderState {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("EdgeOrderState")
+            .field("cached", &self.0.get().is_some())
             .finish()
     }
 }

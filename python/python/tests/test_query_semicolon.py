@@ -33,6 +33,8 @@ def engine():
         ),
         ("MATCH (p:Person) WHERE p.id = 1 RETURN 'a;b' AS text;", [{"text": "a;b"}]),
         ("MATCH (p:Person) RETURN count(*) AS n;", [{"n": 2}]),
+        ("RETURN 1 AS n; // trailing comment", [{"n": 1}]),
+        ("/* a; b */ RETURN '//;' AS text;", [{"text": "//;"}]),
     ],
 )
 def test_optional_query_semicolon(engine, query, expected):

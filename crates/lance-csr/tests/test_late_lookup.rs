@@ -120,18 +120,19 @@ async fn assert_matches_join(
     let expected = join.execute(query, HashMap::new()).await.unwrap();
     let actual = csr.execute(query, HashMap::new()).await.unwrap();
 
-    // Exact column names, order, types, and nullability.
+    // Exact column names, order, and types (root PK NodeLookupExec on the CSR path
+    // yields a nullable ID column before its IS NOT NULL filter).
     let exp_schema = expected.schema();
     let exp_fields: Vec<_> = exp_schema
         .fields()
         .iter()
-        .map(|f| (f.name().as_str(), f.data_type().clone(), f.is_nullable()))
+        .map(|f| (f.name().as_str(), f.data_type().clone()))
         .collect();
     let act_schema = actual.schema();
     let act_fields: Vec<_> = act_schema
         .fields()
         .iter()
-        .map(|f| (f.name().as_str(), f.data_type().clone(), f.is_nullable()))
+        .map(|f| (f.name().as_str(), f.data_type().clone()))
         .collect();
     assert_eq!(act_fields, exp_fields, "schema mismatch for: {query}");
 

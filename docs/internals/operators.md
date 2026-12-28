@@ -91,11 +91,13 @@ MATCH (a:Person {id: 1})-[k:KNOWS]->(b:Person) WHERE k.since > 2020 AND b.age > 
 
 ProjectionExec: expr=[b__name@1 as b.name]
   CsrExpandExec: key=a__id, edges=4, take=b[b__name], edge=k[], filter=age@0 > 35, edge_filter=since@0 > 2020
-    RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
-      ProjectionExec: expr=[id@0 as a__id]
-        FilterExec: id@0 = 1
-          KeyStatisticsExec: distinct=[id=4]
-            DataSourceExec: partitions=1, partition_sizes=[1]
+    FilterExec: a__id@0 IS NOT NULL
+      RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+        SliceBatchesExec: pieces=10
+          ProjectionExec: expr=[a__id@1 as a__id]
+            NodeLookupExec: key=__root_lookup_key, take=a[a__id]
+              ProjectionExec: expr=[1 as __root_lookup_key]
+                PlaceholderRowExec
 ```
 
 Both `WHERE` conditions moved into the expansion, and the columns only they read (`age`, `since`) are gone from its
@@ -182,6 +184,12 @@ it too, to bind each element to its node, and so do top-k sorts and reducing CSR
 a pushed `target_filter`, `edge_filter`, or `closing_column`), to fetch wide properties for the rows they keep
 ([`PruneCsrTargetColumns`](optimizer.md#prunecsrtargetcolumns)). The lookup emits one row per input row in the same
 order, so it keeps a sort's order and lets a `LIMIT` above it run below it.
+
+A start node whose ID is fixed (`{id: 1}`, `WHERE a.id = $id`) is found the same way instead of by a filtered scan:
+the lookup reads a one-row input holding the ID (`ProjectionExec` over `PlaceholderRowExec`, or `ParamRowExec`
+for a parameter) and a `FilterExec: a__id IS NOT NULL` drops the null row an unknown ID produces. `ParamRowExec`
+reads the parameter's value when the plan runs, so a cached physical plan serves every value; a value that doesn't
+fit the ID column's type becomes null and matches nothing.
 
 ## `PathExists`: pattern predicates walked in place
 
@@ -285,7 +293,7 @@ with nulls through a left join for OPTIONAL MATCH.
 ```text
 MATCH (a:Person {id: 1}), (b:Person {id: 4}) MATCH p = shortestPath((a)-[:KNOWS*]-(b)) RETURN length(p)
 
-ProjectionExec: expr=[p__length@6 as length(p)]
+ProjectionExec: expr=[p__length@2 as length(p)]
   ShortestPathExec: a__id -> b__id, Undirected, hops 1..4294967295, one, length only
     CrossJoinExec
       ...

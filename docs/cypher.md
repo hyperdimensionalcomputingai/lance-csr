@@ -9,7 +9,8 @@ This reference applies equally across [Python](running-queries.md), [Rust](rust.
 [TypeScript](typescript.md). For engine setup, parameters, streaming, deadlines and `explain()`, see
 [Running queries](running-queries.md).
 
-A query may end with one optional semicolon; each execution call accepts a single statement. The runnable
+A query may end with one optional semicolon; each execution call accepts a single statement. `//` line comments
+and `/* */` block comments are ignored. The runnable
 examples below use this graph:
 
 ```python
@@ -332,10 +333,10 @@ print(paths.to_pylist())
 
 | Kind | Supported |
 | --- | --- |
-| Arithmetic | `+ - * / %` |
+| Arithmetic | `+ - * / %`, and `^` (exponentiation, binding tighter than `*`) |
 | Comparison | `= <> != < <= > >=`, and chains such as `18 <= p.age < 65` |
 | Boolean | `AND OR NOT`; bare boolean properties/expressions work directly (`WHERE n.active`) |
-| Strings | `STARTS WITH`, `ENDS WITH`, `CONTAINS`, and `LIKE` / `ILIKE` with SQL wildcards |
+| Strings | `+` (concatenation), `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (regular expression), and `LIKE` / `ILIKE` with SQL wildcards |
 | Lists | `IN`, literals `[1, 2]`, indexing `list[0]` (`list[-1]` is the last item), list comprehensions <code>[x IN list WHERE ... &#124; ...]</code> |
 | Maps | Literals `{k: v}` and key access `m.k` |
 | Patterns | `EXISTS { MATCH ... WHERE ... }`, bare pattern predicates `NOT (a)-[:R]->(b)`, pattern comprehensions <code>[(a)--&gt;(b) &#124; b.name]</code> |
@@ -343,10 +344,11 @@ print(paths.to_pylist())
 | Nulls | `IS NULL`, `IS NOT NULL` |
 | Temporal | `d.year`, `d.month`, `d.day`, `d.hour` and other component access |
 
-!!! note "No regular expressions"
+!!! note "Regular expressions and literal text"
 
-    Regular expressions (`=~`) are not supported. `STARTS WITH`, `ENDS WITH` and `CONTAINS` match literal text;
-    use `LIKE` or `ILIKE` for wildcards.
+    `=~` matches the whole string, using the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) syntax
+    (`(?i)` at the start ignores case). `STARTS WITH`, `ENDS WITH` and `CONTAINS` match literal text; use `LIKE`
+    or `ILIKE` for wildcards. `+` with a null string operand returns null.
 
 Aggregate results can be compared in `RETURN` or `WITH`, combined with `AND`/`OR`/`NOT`, or used in `CASE`:
 
@@ -369,7 +371,7 @@ constant.
 | Properties | `keys(map)`, `keys(node)`, `keys(relationship)`, `labels(node)`, `labels(relationship)`, `type(relationship)` |
 | Lists | `size`, `head`, `last`, `tail`, `reverse`, `range(start, end [, step])` (inclusive), `reduce` |
 | List predicates | `all`, `any`, `none`, `single` |
-| Math | `abs`, `round`, `floor`, `ceil`, `sqrt` |
+| Math | `abs`, `round`, `floor`, `ceil`, `sqrt`, `ln`, `log10`, `exp`, `sin`, `cos`, `atan2`, `pow` / `power` |
 | Temporal | `date`, `datetime`, `date_part('month', d)`, `to_epoch_ms`, `duration.inSeconds(a, b).seconds` |
 | Paths | `length(p)`, `nodes(p)`, `relationships(p)`; `startNode(r)`, `endNode(r)` on relationship values |
 | Vectors | `vector_distance(a, b, metric)`, `vector_similarity(a, b, metric)`; see [Vector search](vector-search.md) |
@@ -439,6 +441,7 @@ assert result.to_pylist() == [
     - **Math:** `abs` preserves integers and raises on overflow or unsigned inputs outside `Int64` range. `round`,
       `floor`, `ceil` and `sqrt` convert numeric inputs (including `UInt64`) to `Float64`. `round` takes one
       argument and breaks ties toward $+\infty$ (`round(-1.5) == -1.0`). `sqrt` of a negative number returns `NaN`.
+      `ln`, `log10`, `exp`, `sin`, `cos`, `atan2`, `pow` and `^` also return `Float64`.
       All math functions return null for null input and reject non-numeric values.
     - **Properties:** `keys(entity)` returns normalized column spellings in unspecified order (including ID or
       endpoint columns); `keys({})` returns `[]`.

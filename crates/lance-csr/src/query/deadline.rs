@@ -65,6 +65,12 @@ pub async fn with_execution_deadline<F: Future>(deadline: Option<Instant>, futur
     EXECUTION_DEADLINE.scope(deadline, future).await
 }
 
+pub(super) fn has_deadline() -> bool {
+    EXECUTION_DEADLINE
+        .try_with(|deadline| deadline.is_some())
+        .unwrap_or(false)
+}
+
 pub(super) fn context(ctx: SessionContext) -> SessionContext {
     let Some(deadline) = EXECUTION_DEADLINE
         .try_with(|deadline| *deadline)

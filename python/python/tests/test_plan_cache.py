@@ -159,3 +159,34 @@ def test_named_exists_matches_unnamed_with_current_parameters():
         params = {"t": target}
         assert engine.execute(named, params).to_pylist() == expected
         assert engine.execute(unnamed, params).to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "MATCH (p:Person {id: $id}) RETURN p.age AS age",
+        "MATCH (p:Person) WHERE p.id = $id RETURN p.age AS age",
+    ],
+)
+def test_cached_id_lookup_binds_each_value(engine, query):
+    for value, ages in [(1, [20]), (3, [40]), (9, []), (2**40, []), (1, [20])]:
+        expected = [{"age": age} for age in ages]
+        assert engine.execute(query, {"id": value}).to_pylist() == expected
+
+
+def test_id_lookup_out_of_range_for_key_type_matches_nothing():
+    config = GraphConfig.builder().node_table("Person", "id").build()
+    people = pa.table({"id": pa.array([1, 2], pa.int32()), "age": [20, 30]})
+    engine = CypherEngine(config, {"Person": people}, use_csr=True)
+    query = "MATCH (p:Person {id: $id}) RETURN p.age AS age"
+    for value, ages in [(2, [30]), (2**40, []), (-(2**40), []), (1, [20])]:
+        expected = [{"age": age} for age in ages]
+        assert engine.execute(query, {"id": value}).to_pylist() == expected
+        literal = f"MATCH (p:Person) WHERE p.id = {value} RETURN p.age AS age"
+        assert engine.execute(literal).to_pylist() == expected
+    assert "NodeLookupExec" in engine.explain(query, {"id": 2})
+    # explain() substitutes the literal parameter, so out-of-range Int64 values
+    # skip NodeLookupExec.
+    assert "NodeLookupExec" not in engine.explain(query, {"id": 2**40})
+    literal_oob = f"MATCH (p:Person) WHERE p.id = {2**40} RETURN p.age AS age"
+    assert "NodeLookupExec" not in engine.explain(literal_oob)

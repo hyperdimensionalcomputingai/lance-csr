@@ -464,10 +464,253 @@ pub(super) fn plan_node_lookup(
     Arc::new(NodeLookupExec::new(node, physical_inputs[0].clone()))
 }
 
+/// Scalar query parameters injected into [`TaskContext`] for cached physical plans.
+#[derive(Clone, Debug)]
+pub(crate) struct QueryParams(
+    pub(crate) Arc<std::collections::HashMap<String, datafusion::common::ScalarValue>>,
+);
+
+/// A single-row source yielding one query parameter cast to `data_type`.
+///
+/// Used by cached physical plans so root `{id: $id}` lookups reuse the compiled
+/// `Arc<dyn ExecutionPlan>` across calls with different parameter values without
+/// re-running DataFusion's optimizer or physical planner.
+#[derive(Clone)]
+pub(crate) struct ParamRowNode {
+    param_name: String,
+    output_name: String,
+    data_type: arrow::datatypes::DataType,
+    schema: DFSchemaRef,
+}
+
+impl ParamRowNode {
+    pub(crate) fn try_new(
+        param_name: String,
+        output_name: String,
+        data_type: arrow::datatypes::DataType,
+    ) -> Result<Self> {
+        let schema = DFSchema::try_from(Schema::new(vec![Field::new(
+            &output_name,
+            data_type.clone(),
+            true,
+        )]))
+        .map_err(|e| plan_error(format!("ParamRow schema: {e}")))?;
+        Ok(Self {
+            param_name,
+            output_name,
+            data_type,
+            schema: Arc::new(schema),
+        })
+    }
+}
+
+impl PartialEq for ParamRowNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.param_name == other.param_name
+            && self.output_name == other.output_name
+            && self.data_type == other.data_type
+    }
+}
+impl Eq for ParamRowNode {}
+impl Hash for ParamRowNode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.param_name.hash(state);
+        self.output_name.hash(state);
+        self.data_type.hash(state);
+    }
+}
+impl PartialOrd for ParamRowNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (&self.param_name, &self.output_name)
+            .partial_cmp(&(&other.param_name, &other.output_name))
+            .filter(|order| *order != Ordering::Equal || self == other)
+    }
+}
+impl fmt::Debug for ParamRowNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        UserDefinedLogicalNodeCore::fmt_for_explain(self, f)
+    }
+}
+
+impl UserDefinedLogicalNodeCore for ParamRowNode {
+    fn name(&self) -> &str {
+        "ParamRow"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        vec![]
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ParamRow: ${} as {}", self.param_name, self.output_name)
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        _exprs: Vec<Expr>,
+        _inputs: Vec<LogicalPlan>,
+    ) -> datafusion::common::Result<Self> {
+        Ok(self.clone())
+    }
+}
+
+#[derive(Debug)]
+struct ParamRowExec {
+    param_name: String,
+    output_name: String,
+    data_type: arrow::datatypes::DataType,
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+}
+
+impl ParamRowExec {
+    fn new(node: &ParamRowNode) -> Self {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            &node.output_name,
+            node.data_type.clone(),
+            true,
+        )]));
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            datafusion::physical_expr::Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Self {
+            param_name: node.param_name.clone(),
+            output_name: node.output_name.clone(),
+            data_type: node.data_type.clone(),
+            schema,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for ParamRowExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ParamRowExec: ${} as {}",
+            self.param_name, self.output_name
+        )
+    }
+}
+
+impl ExecutionPlan for ParamRowExec {
+    fn name(&self) -> &str {
+        "ParamRowExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::common::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        context: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        let value = context
+            .session_config()
+            .get_extension::<QueryParams>()
+            .and_then(|p| p.0.get(&self.param_name).cloned())
+            .ok_or_else(|| {
+                datafusion::common::exec_datafusion_err!(
+                    "missing query parameter '${}'",
+                    self.param_name
+                )
+            })?;
+        // An id that does not fit the key type matches no row: cast it to null, which the
+        // lookup's `IS NOT NULL` filter drops, as a scan's equality filter would.
+        let cast_val = value.cast_to_with_options(
+            &self.data_type,
+            &arrow::compute::CastOptions {
+                safe: true,
+                ..Default::default()
+            },
+        )?;
+        let array = cast_val.to_array_of_size(1)?;
+        let batch = RecordBatch::try_new(self.schema.clone(), vec![array])?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            futures::stream::once(async move { Ok(batch) }),
+        )))
+    }
+}
+
+pub(super) fn plan_param_row(node: &ParamRowNode) -> Arc<dyn ExecutionPlan> {
+    Arc::new(ParamRowExec::new(node))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::StringArray;
+
+    #[tokio::test]
+    async fn param_row_casts_out_of_range_ids_to_null() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::SessionConfig;
+
+        let node = ParamRowNode::try_new("id".into(), "key".into(), DataType::Int32).unwrap();
+        let exec = plan_param_row(&node);
+        let run = |value: i64| {
+            let params = std::collections::HashMap::from([(
+                "id".to_string(),
+                ScalarValue::Int64(Some(value)),
+            )]);
+            let config =
+                SessionConfig::new().with_extension(Arc::new(QueryParams(Arc::new(params))));
+            let ctx = Arc::new(TaskContext::default().with_session_config(config));
+            let exec = exec.clone();
+            async move {
+                let batches = datafusion::physical_plan::collect(exec, ctx).await.unwrap();
+                batches[0].column(0).clone()
+            }
+        };
+        assert_eq!(
+            run(7)
+                .await
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .value(0),
+            7
+        );
+        assert!(run(i64::from(i32::MAX) + 1).await.is_null(0));
+    }
 
     #[tokio::test]
     async fn looks_up_columns_with_nulls_for_unknown_ids() {

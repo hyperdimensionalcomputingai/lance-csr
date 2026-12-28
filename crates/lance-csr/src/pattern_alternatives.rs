@@ -800,6 +800,49 @@ pub(crate) fn expand(
         }
     }
 
+    // Drop relationship type alternatives that cannot connect their endpoints' candidate
+    // labels before computing the Cartesian product size (e.g. multi-pair types like
+    // IS_LOCATED_IN when both ends already have explicit labels).
+    for rel in &mut rels {
+        if rel.types.len() <= 1 {
+            continue;
+        }
+        let left_labels: Vec<&str> = match candidates[rel.left]
+            .iter()
+            .filter_map(Option::as_deref)
+            .collect::<Vec<_>>()
+        {
+            v if v.is_empty() => all_labels(config),
+            v => v,
+        };
+        let right_labels: Vec<&str> = match candidates[rel.right]
+            .iter()
+            .filter_map(Option::as_deref)
+            .collect::<Vec<_>>()
+        {
+            v if v.is_empty() => all_labels(config),
+            v => v,
+        };
+        let compatible: Vec<String> = rel
+            .types
+            .iter()
+            .filter(|t| {
+                can_connect(
+                    config,
+                    &[t.as_str()],
+                    &rel.direction,
+                    rel.range,
+                    &left_labels,
+                    &right_labels,
+                )
+            })
+            .cloned()
+            .collect();
+        if !compatible.is_empty() {
+            rel.types = compatible;
+        }
+    }
+
     let total = rels
         .iter()
         .map(|r| r.types.len())

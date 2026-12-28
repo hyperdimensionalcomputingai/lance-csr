@@ -128,6 +128,11 @@ impl DataFusionPlanner {
             left_keys.push(key.clone());
         }
         let right_keys: Vec<String> = left_keys.iter().map(|k| renamed(k)).collect();
+        // Leading OPTIONAL MATCH joins against SingleRow with no keys; an explicit
+        // `true` filter keeps the single seed row with NULLs when the optional side is empty.
+        let join_filter = left_keys
+            .is_empty()
+            .then(|| datafusion::logical_expr::lit(true));
         let joined = LogicalPlanBuilder::from(right)
             .project(right_exprs)
             .and_then(|right| right.build())
@@ -136,7 +141,7 @@ impl DataFusionPlanner {
                     right,
                     datafusion::logical_expr::JoinType::Left,
                     (left_keys, right_keys),
-                    None,
+                    join_filter,
                     // Captured scalar nulls identify the same correlation binding.
                     datafusion::common::NullEquality::NullEqualsNull,
                 )
@@ -205,6 +210,9 @@ impl DataFusionPlanner {
             return Ok(None);
         }
         let saved = ctx.relationship_instance_idx.clone();
+        // `seed` carries a copy of `input` that this outer hop replaces; skip its
+        // relationship instances so the hop gets its own alias (not the skipped copy's).
+        ctx.skip_relationship_instances(seed, &LogicalOperator::SingleRow)?;
         let hop = self.expand_plan(
             ctx,
             input,

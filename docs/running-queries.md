@@ -242,6 +242,9 @@ binds its own parameter values before optimization and physical planning; rows a
     - `explain()` plans values directly; `explain(..., analyze=True)` uses the cache as `execute()` does.
     - A successful [`checkout_latest()`](lance.md#checkout-latest) starts the new snapshot with an empty cache,
       even if no dataset changed; active readers keep their existing plans.
+    - When no parameter value is left to bind into the plan (no parameters, or only a start node's ID that the
+      CSR looks up), `execute()` also keeps the physical plan, so repeated calls skip optimization too. Plans with
+      nested-loop or cross joins, recursive queries or dynamic filters are not kept.
     - Caching applies with and without the CSR and does not guarantee a speedup for every workload.
 
 ### Query parallelism { #query-parallelism }

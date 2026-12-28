@@ -68,10 +68,11 @@ use expand_exec::SCAN_CLOSING_UP_TO;
 use expand_exec::{assemble_fetched_columns, materialize, BatchExpansion, ExpandedRows};
 pub use expand_exec::{CsrExpandExec, CsrExpandNode};
 pub use node_lookup::NodeLookupNode;
+pub(crate) use node_lookup::{ParamRowNode, QueryParams};
 pub(crate) use path_exists::PathExistsExec;
 pub use path_exists::{Hop, PathExistsNode};
 pub use prune_columns::PruneCsrTargetColumns;
-pub(crate) use storage::{mask_after, CompiledFilter, EdgeFilterState};
+pub(crate) use storage::{mask_after, CompiledFilter, EdgeFilterState, EdgeOrderState};
 use storage::{
     read_once_after, take_target, EdgeMask, EdgeScanState, TargetColumns, TargetScanState,
     EDGE_MASK_FRACTION,
@@ -289,6 +290,9 @@ impl ExtensionPlanner for CsrExtensionPlanner {
         }
         if let Some(node) = node.as_any().downcast_ref::<NodeLookupNode>() {
             return Ok(Some(node_lookup::plan_node_lookup(node, physical_inputs)));
+        }
+        if let Some(node) = node.as_any().downcast_ref::<ParamRowNode>() {
+            return Ok(Some(node_lookup::plan_param_row(node)));
         }
         if let Some(node) = node.as_any().downcast_ref::<PathExistsNode>() {
             return Ok(Some(path_exists::plan_path_exists(node, physical_inputs)));

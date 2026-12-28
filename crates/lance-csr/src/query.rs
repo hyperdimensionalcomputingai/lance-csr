@@ -172,22 +172,13 @@ pub(crate) fn planned_dataframe(
 }
 
 /// Run `df` and return its rows as one batch, with the physical plan's schema.
-pub(crate) async fn collect_batch(
-    df: datafusion::dataframe::DataFrame,
+pub(crate) async fn collect_physical(
+    physical: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    task_context: Arc<datafusion::execution::TaskContext>,
+    entity_columns: &EntityColumns,
 ) -> Result<arrow::record_batch::RecordBatch> {
     use arrow::compute::concat_batches;
 
-    // Capture the final schema after type coercion, exactly as DataFrame::collect
-    // creates its physical plan. UNION batches can differ in nullability, while
-    // the unoptimized logical schema can still have a narrower data type.
-    let task_context = Arc::new(df.task_ctx());
-    let physical = df
-        .create_physical_plan()
-        .await
-        .map_err(|e| GraphError::ExecutionError {
-            message: format!("Failed to plan query results: {e}"),
-            location: snafu::Location::new(file!(), line!(), column!()),
-        })?;
     let result_schema = physical.schema();
     let batches = datafusion::physical_plan::collect(physical, task_context)
         .await
@@ -196,18 +187,160 @@ pub(crate) async fn collect_batch(
             location: snafu::Location::new(file!(), line!(), column!()),
         })?;
 
-    if batches.is_empty() {
-        // Return empty batch with the schema from the DataFrame
-        // This preserves column structure even when there are no rows
-        return Ok(arrow::record_batch::RecordBatch::new_empty(result_schema));
+    let batch = if batches.is_empty() {
+        arrow::record_batch::RecordBatch::new_empty(result_schema)
+    } else {
+        // UNION branches may emit batches with narrower nullability. The complete
+        // result schema must govern concatenation regardless of which branch finishes first.
+        concat_batches(&result_schema, &batches).map_err(|e| GraphError::ExecutionError {
+            message: format!("Failed to concatenate result batches: {}", e),
+            location: snafu::Location::new(file!(), line!(), column!()),
+        })?
+    };
+    if entity_columns.is_empty() {
+        return Ok(batch);
     }
+    let schema = crate::path_value::tag_entity_columns(&batch.schema(), entity_columns);
+    batch
+        .with_schema(schema)
+        .map_err(|e| GraphError::internal(format!("tag entity columns: {e}")))
+}
 
-    // UNION branches may emit batches with narrower nullability. The complete
-    // result schema must govern concatenation regardless of which branch finishes first.
-    concat_batches(&result_schema, &batches).map_err(|e| GraphError::ExecutionError {
-        message: format!("Failed to concatenate result batches: {}", e),
-        location: snafu::Location::new(file!(), line!(), column!()),
+pub(crate) fn task_context_with_params(
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+    parameters: &HashMap<String, serde_json::Value>,
+) -> Arc<datafusion::execution::TaskContext> {
+    if let Some(values) = scalar_values(parameters) {
+        if !values.is_empty() {
+            let config = task_ctx
+                .session_config()
+                .clone()
+                .with_extension(Arc::new(crate::csr_expand::QueryParams(Arc::new(values))));
+            let new_ctx = datafusion::execution::TaskContext::new(
+                task_ctx.task_id(),
+                task_ctx.session_id(),
+                config,
+                task_ctx.scalar_functions().clone(),
+                task_ctx.higher_order_functions().clone(),
+                task_ctx.aggregate_functions().clone(),
+                task_ctx.window_functions().clone(),
+                task_ctx.runtime_env().clone(),
+            );
+            return Arc::new(new_ctx);
+        }
+    }
+    task_ctx
+}
+
+pub(crate) fn reset_physical_plan(
+    physical: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    datafusion::physical_plan::execution_plan::reset_plan_states(physical).map_err(|e| {
+        GraphError::ExecutionError {
+            message: format!("Failed to reset cached physical plan: {e}"),
+            location: snafu::Location::new(file!(), line!(), column!()),
+        }
     })
+}
+
+fn physical_plan_is_cacheable(
+    physical: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+    use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
+
+    let mut cacheable = true;
+    let _ = physical.apply(|node| {
+        if node.downcast_ref::<RecursiveQueryExec>().is_some()
+            || node.downcast_ref::<NestedLoopJoinExec>().is_some()
+            || node.downcast_ref::<CrossJoinExec>().is_some()
+            || !node.dynamic_expressions_produced().is_empty()
+        {
+            cacheable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        let mut has_dynamic_filter = false;
+        let _ = node.apply_expressions(&mut |expr: &Arc<dyn PhysicalExpr>| {
+            let _ = expr.apply(|e| {
+                if e.is::<DynamicFilterPhysicalExpr>() {
+                    has_dynamic_filter = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            if has_dynamic_filter {
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        });
+        if has_dynamic_filter {
+            cacheable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    cacheable
+}
+
+pub(crate) fn session_context_with_params(
+    ctx: datafusion::execution::context::SessionContext,
+    parameters: &HashMap<String, serde_json::Value>,
+) -> datafusion::execution::context::SessionContext {
+    if let Some(values) = scalar_values(parameters) {
+        if !values.is_empty() {
+            let state = ctx.state();
+            let config = state
+                .config()
+                .clone()
+                .with_extension(Arc::new(crate::csr_expand::QueryParams(Arc::new(values))));
+            let new_state = datafusion::execution::session_state::SessionStateBuilder::from(state)
+                .with_config(config)
+                .build();
+            return datafusion::execution::context::SessionContext::new_with_state(new_state);
+        }
+    }
+    ctx
+}
+
+pub(crate) fn plan_has_placeholders(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if node.expressions().iter().any(|expr| {
+            let mut has = false;
+            let _ = expr.apply(|e| {
+                if matches!(e, datafusion::logical_expr::Expr::Placeholder(_)) {
+                    has = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            has
+        }) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+pub(crate) async fn collect_batch(
+    df: datafusion::dataframe::DataFrame,
+) -> Result<arrow::record_batch::RecordBatch> {
+    let task_context = Arc::new(df.task_ctx());
+    let physical = df
+        .create_physical_plan()
+        .await
+        .map_err(|e| GraphError::ExecutionError {
+            message: format!("Failed to plan query results: {e}"),
+            location: snafu::Location::new(file!(), line!(), column!()),
+        })?;
+    collect_physical(physical, task_context, &EntityColumns::default()).await
 }
 
 /// Bind scalar parameter values into a template plan, refreshing any shared
@@ -281,6 +414,8 @@ pub struct CypherQuery {
     fan_out: Option<crate::logical_plan::FanOut>,
     /// Optional endpoint coverage per relationship type and direction; see [`FanOut`]
     coverage: Option<crate::logical_plan::FanOut>,
+    /// Optional total row count per lowercased node label, for unfiltered cost-based ordering.
+    node_rows: Option<HashMap<String, usize>>,
     /// An unoptimized template belonging to the caller's catalog snapshot.
     cached_plan: Option<Arc<CachedPlan>>,
     /// Whether an engine already checked the sources against `config` when it opened them.
@@ -316,6 +451,7 @@ impl CypherQuery {
             adjacency: None,
             fan_out: None,
             coverage: None,
+            node_rows: None,
             cached_plan: None,
             sources_checked: false,
         })
@@ -360,6 +496,14 @@ impl CypherQuery {
     pub fn with_coverage(mut self, coverage: crate::logical_plan::FanOut) -> Self {
         self.cached_plan = None;
         self.coverage = Some(coverage);
+        self
+    }
+
+    /// Total row count per lowercased node label, used to pick the start node and hop order
+    /// of unfiltered patterns by estimated intermediate row count.
+    pub(crate) fn with_node_rows(mut self, node_rows: HashMap<String, usize>) -> Self {
+        self.cached_plan = None;
+        self.node_rows = Some(node_rows);
         self
     }
 
@@ -873,6 +1017,50 @@ impl CypherQuery {
     ///     .with_config(config);
     /// let result = query.execute_with_catalog_and_context(Arc::new(catalog), ctx).await?;
     /// ```
+    /// Compile a physical plan from this query's logical template when it has no remaining
+    /// `Expr::Placeholder`s (all parameters absorbed into `ParamRowNode` or none) and no
+    /// mutable `PathMatch` caches. The returned `bool` indicates whether the plan may be
+    /// stored in the snapshot's `physical_plans` cache; when `false`, the caller should
+    /// still execute the compiled plan directly to avoid planning it twice.
+    ///
+    /// Returns `None` when a caller execution deadline is active and the plan contains
+    /// nested-loop or cross joins (which must be wrapped with `deadline::context`).
+    #[doc(hidden)]
+    pub async fn compile_cacheable_physical_plan(
+        &self,
+        catalog: Arc<dyn crate::GraphSourceCatalog>,
+        ctx: datafusion::execution::context::SessionContext,
+    ) -> Result<
+        Option<(
+            Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+            EntityColumns,
+            bool,
+        )>,
+    > {
+        let Some(template) = &self.cached_plan else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(&catalog, &template.catalog)
+            || template.has_path_match
+            || plan_has_placeholders(&template.datafusion)
+        {
+            return Ok(None);
+        }
+        // Do not bake a caller-specific execution deadline into a cached physical plan.
+        let physical = query_dataframe(&ctx, template.datafusion.clone())
+            .create_physical_plan()
+            .await
+            .map_err(|e| GraphError::ExecutionError {
+                message: format!("Failed to plan query results: {e}"),
+                location: snafu::Location::new(file!(), line!(), column!()),
+            })?;
+        let cacheable = physical_plan_is_cacheable(&physical);
+        if !cacheable && deadline::has_deadline() {
+            return Ok(None);
+        }
+        Ok(Some((physical, template.entity_columns.clone(), cacheable)))
+    }
+
     pub async fn execute_with_catalog_and_context(
         &self,
         catalog: std::sync::Arc<dyn crate::GraphSourceCatalog>,
@@ -881,14 +1069,15 @@ impl CypherQuery {
         let (df, entity_columns) = self
             .dataframe_with_catalog_and_context(catalog, ctx)
             .await?;
-        let batch = collect_batch(df).await?;
-        if entity_columns.is_empty() {
-            return Ok(batch);
-        }
-        let schema = crate::path_value::tag_entity_columns(&batch.schema(), &entity_columns);
-        batch
-            .with_schema(schema)
-            .map_err(|e| GraphError::internal(format!("tag entity columns: {e}")))
+        let task_context = task_context_with_params(Arc::new(df.task_ctx()), &self.parameters);
+        let physical = df
+            .create_physical_plan()
+            .await
+            .map_err(|e| GraphError::ExecutionError {
+                message: format!("Failed to plan query results: {e}"),
+                location: snafu::Location::new(file!(), line!(), column!()),
+            })?;
+        collect_physical(physical, task_context, &entity_columns).await
     }
 
     /// Execute query with an explicit catalog and session context, returning a stream.
@@ -907,12 +1096,20 @@ impl CypherQuery {
         let (df, entity_columns) = self
             .dataframe_with_catalog_and_context(catalog, ctx)
             .await?;
-        let stream = df
-            .execute_stream()
+        let task_context = task_context_with_params(Arc::new(df.task_ctx()), &self.parameters);
+        let physical = df
+            .create_physical_plan()
             .await
             .map_err(|e| GraphError::ExecutionError {
-                message: format!("Failed to start query stream: {}", e),
+                message: format!("Failed to plan query results: {e}"),
                 location: snafu::Location::new(file!(), line!(), column!()),
+            })?;
+        let stream =
+            datafusion::physical_plan::execute_stream(physical, task_context).map_err(|e| {
+                GraphError::ExecutionError {
+                    message: format!("Failed to start query stream: {}", e),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                }
             })?;
         if entity_columns.is_empty() {
             return Ok(stream);
@@ -944,7 +1141,7 @@ impl CypherQuery {
         ctx: datafusion::execution::context::SessionContext,
     ) -> Result<String> {
         let (logical_plan, df_logical_plan, _) = self.create_logical_plans(catalog)?;
-        let ctx = deadline::context(ctx);
+        let ctx = session_context_with_params(deadline::context(ctx), &self.parameters);
         let metrics = analyze_dataframe(query_dataframe(&ctx, df_logical_plan.clone())).await?;
         self.format_explain_output(
             &logical_plan,
@@ -1282,6 +1479,7 @@ impl CypherQuery {
         let mut logical_planner = LogicalPlanner::new(config)
             .with_fan_out(self.fan_out.as_ref())
             .with_coverage(self.coverage.as_ref())
+            .with_node_rows(self.node_rows.as_ref())
             .with_adjacency(self.adjacency.as_ref());
         let ast = if parameterized {
             written
@@ -1707,6 +1905,7 @@ impl CypherQueryBuilder {
             adjacency: None,
             fan_out: None,
             coverage: None,
+            node_rows: None,
             cached_plan: None,
             sources_checked: false,
         };
