@@ -72,7 +72,7 @@ pub(crate) use node_lookup::{ParamRowNode, QueryParams};
 pub(crate) use path_exists::PathExistsExec;
 pub use path_exists::{Hop, PathExistsNode};
 pub use prune_columns::PruneCsrTargetColumns;
-pub(crate) use storage::{mask_after, CompiledFilter, EdgeFilterState};
+pub(crate) use storage::{mask_after, CompiledFilter, EdgeFilterState, EdgeOrderState};
 use storage::{
     read_once_after, take_target, EdgeMask, EdgeScanState, TargetColumns, TargetScanState,
     EDGE_MASK_FRACTION,

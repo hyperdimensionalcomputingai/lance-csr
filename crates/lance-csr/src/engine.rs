@@ -3872,6 +3872,257 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn first_clause_optional_match_emits_null_when_unmatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = lance_graph_engine(dir.path(), true).await;
+
+        let node_query = "OPTIONAL MATCH (p:Person {id: $id}) RETURN p.id AS id";
+        let hit = engine
+            .execute(node_query, params(&[("id", 1.into())]))
+            .await
+            .unwrap();
+        assert_eq!(int_column(&hit, "id"), vec![1]);
+        let miss = engine
+            .execute(node_query, params(&[("id", 999.into())]))
+            .await
+            .unwrap();
+        assert_eq!(miss.num_rows(), 1);
+        assert!(miss.column(0).is_null(0));
+
+        // Matches finbench/tcr3 shape: leading OPTIONAL MATCH shortestPath + NULL fallback.
+        let path_query =
+            "OPTIONAL MATCH p = shortestPath((a:Person {id: $s})-[:KNOWS*]->(b:Person {id: $t})) \
+                          WHERE all(e IN relationships(p) WHERE $min_id < a.id) \
+                          RETURN CASE WHEN p IS NULL THEN -1 ELSE length(p) END AS len";
+        let connected = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 2.into()), ("min_id", 0.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&connected, "len"), vec![1]);
+        let filtered_out = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 2.into()), ("min_id", 10.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&filtered_out, "len"), vec![-1]);
+        let missing = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 999.into()), ("min_id", 0.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&missing, "len"), vec![-1]);
+    }
+
+    #[tokio::test]
+    async fn mixed_label_variable_rebinds_across_match_clauses() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Post", "id")
+            .node_table("Comment", "id")
+            .node_table("Tag", "id")
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Post",
+                "Person",
+                "src",
+                "dst",
+                Some("post_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_CREATOR",
+                "Comment",
+                "Person",
+                "src",
+                "dst",
+                Some("comment_creator".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Post",
+                "Tag",
+                "src",
+                "dst",
+                Some("post_tag".to_string()),
+            )
+            .rel_table_with_table(
+                "HAS_TAG",
+                "Comment",
+                "Tag",
+                "src",
+                "dst",
+                Some("comment_tag".to_string()),
+            )
+            .build()
+            .unwrap();
+        let node_src = |vals: Vec<i64>| {
+            let batch = RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int64Array::from(vals)) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            EngineSource::from_batches(batch.schema(), vec![batch])
+        };
+        let rel_src = |src: Vec<i64>, dst: Vec<i64>| {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "src",
+                    Arc::new(Int64Array::from(src)) as arrow_array::ArrayRef,
+                ),
+                (
+                    "dst",
+                    Arc::new(Int64Array::from(dst)) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            EngineSource::from_batches(batch.schema(), vec![batch])
+        };
+        let mut sources = HashMap::new();
+        sources.insert("Person".to_string(), node_src(vec![10]));
+        // Overlapping id=1 across Post and Comment.
+        sources.insert("Post".to_string(), node_src(vec![1]));
+        sources.insert("Comment".to_string(), node_src(vec![1]));
+        sources.insert("Tag".to_string(), node_src(vec![100, 200]));
+        sources.insert("post_creator".to_string(), rel_src(vec![1], vec![10]));
+        sources.insert("comment_creator".to_string(), rel_src(vec![1], vec![10]));
+        // Post 1 has tag 100; Comment 1 has tag 200.
+        sources.insert("post_tag".to_string(), rel_src(vec![1], vec![100]));
+        sources.insert("comment_tag".to_string(), rel_src(vec![1], vec![200]));
+
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        // Separate MATCH clauses allow traversing the same HAS_TAG edge twice (t1 == t2)
+        // and must NOT cross Post(1) with Comment(1)'s tags.
+        let query = "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Post:Comment)-[:HAS_TAG]->(t1:Tag) \
+                     MATCH (m)-[:HAS_TAG]->(t2:Tag) \
+                     RETURN t1.id AS t1, t2.id AS t2 \
+                     ORDER BY t1, t2";
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(int_column(&batch, "t1"), vec![100, 200]);
+        assert_eq!(int_column(&batch, "t2"), vec![100, 200]);
+    }
+
+    #[tokio::test]
+    async fn temporal_step_order_pushdown_matches_post_filter_semantics() {
+        use arrow_array::TimestampMicrosecondArray;
+        let config = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("Transfer", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let accounts = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        // Microsecond timestamps: 1000s, 2000s, 3000s (within 86400s), 90000s (outside),
+        // and one NULL timestamp.
+        let s = 1_000_000i64;
+        let transfers = RecordBatch::try_from_iter([
+            (
+                "src",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 2, 2, 1])) as arrow_array::ArrayRef,
+            ),
+            (
+                "dst",
+                Arc::new(Int64Array::from(vec![2, 3, 4, 3, 4, 4])) as arrow_array::ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(1_000 * s),
+                    Some(2_000 * s),
+                    Some(3_000 * s),
+                    Some(500 * s),    // non-monotonic (500 <= 1000)
+                    Some(90_000 * s), // outside 86400s window from 1000s
+                    None,             // NULL timestamp
+                ])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut sources = HashMap::new();
+        sources.insert(
+            "Account".to_string(),
+            EngineSource::from_batches(accounts.schema(), vec![accounts]),
+        );
+        sources.insert(
+            "Transfer".to_string(),
+            EngineSource::from_batches(transfers.schema(), vec![transfers]),
+        );
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        // Valid paths of length 2..3 with strictly increasing ts and span < 86400s:
+        //   1->2 (1000) -> 3 (2000)
+        //   1->2 (1000) -> 3 (2000) -> 4 (3000)
+        //   2->3 (2000) -> 4 (3000)
+        //   2->3 (500)  -> 4 (3000)
+        // Rejected: 1->2 (1000) -> 3 (500) [non-monotonic], 1->2 (1000) -> 4 (90000) [span > 86400s],
+        //           and anything using 1->4 (NULL).
+        let query = "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+                     WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                       AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) < 86400000 \
+                     RETURN count(*) AS paths";
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(int_column(&batch, "paths"), vec![4]);
+
+        // Sub-millisecond boundary with `<=`: to_epoch_ms(86_400_000_999 us) - to_epoch_ms(0 us)
+        // is 86_400_000 <= 86_400_000, so the pruning slack must NOT drop the path.
+        let subms_accounts = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let subms_transfers = RecordBatch::try_from_iter([
+            (
+                "src",
+                Arc::new(Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "dst",
+                Arc::new(Int64Array::from(vec![2, 3])) as arrow_array::ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(0),
+                    Some(86_400_000_999),
+                ])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut subms_sources = HashMap::new();
+        subms_sources.insert(
+            "Account".to_string(),
+            EngineSource::from_batches(subms_accounts.schema(), vec![subms_accounts]),
+        );
+        subms_sources.insert(
+            "Transfer".to_string(),
+            EngineSource::from_batches(subms_transfers.schema(), vec![subms_transfers]),
+        );
+        let subms_cfg = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("Transfer", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let subms_engine = CypherEngine::new(subms_cfg, subms_sources, true)
+            .await
+            .unwrap();
+        let le_query = "MATCH p = (a:Account)-[:Transfer*2..2]->(b:Account) \
+                        WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                          AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) <= 86400000 \
+                        RETURN count(*) AS paths";
+        let subms_batch = subms_engine
+            .execute(le_query, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(int_column(&subms_batch, "paths"), vec![1]);
+    }
+
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves
     /// schema on empty results, and enforces the same read-only checks as `execute`.
     #[tokio::test]

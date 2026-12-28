@@ -183,6 +183,7 @@ impl DataFusionPlanner {
                 path,
                 node_values,
                 relationship_condition,
+                step_order,
                 reversed,
             } => self.build_path_match(
                 ctx,
@@ -190,6 +191,7 @@ impl DataFusionPlanner {
                 path,
                 *node_values,
                 relationship_condition.as_ref(),
+                step_order.as_ref(),
                 *reversed,
             ),
             LogicalOperator::ShortestPath {

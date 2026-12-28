@@ -109,6 +109,162 @@ pub(crate) struct CsrHop {
     pub skip_self_loops: bool,
 }
 
+/// Monotonic ordering and optional bounded span across consecutive relationships of a
+/// named path, pushed into CSR traversal so failing branches stop before deeper hops.
+/// The enclosing `WHERE` still runs, so unrepresented predicates fall back safely.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct StepOrder {
+    /// Property column name on every relationship table (e.g. `"ts"`).
+    pub column: String,
+    /// `true` for ascending (`next > prev` / `next >= prev`), `false` for descending.
+    pub ascending: bool,
+    /// `true` for strict inequality (`>` / `<`), `false` for inclusive (`>=` / `<=`).
+    pub strict: bool,
+    /// Optional span bound between the first and last hop: `(bound, strict, is_epoch_ms)`.
+    pub max_span: Option<(i64, bool, bool)>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedStepOrder {
+    /// Column index into each `spec.rows(kind).schema`, indexed by `kind`.
+    col_indices: Vec<usize>,
+    ascending: bool,
+    strict: bool,
+    /// `(bound, strict)` scaled to the common integer unit of `edge_order`.
+    max_span: Option<(i64, bool)>,
+    is_epoch_ms: bool,
+}
+
+impl ResolvedStepOrder {
+    fn allows_step(&self, prev: i64, next: i64) -> bool {
+        match (self.ascending, self.strict) {
+            (true, true) => next > prev,
+            (true, false) => next >= prev,
+            (false, true) => next < prev,
+            (false, false) => next <= prev,
+        }
+    }
+
+    fn allows_span(&self, first: i64, current: i64) -> bool {
+        let Some((bound, strict)) = self.max_span else {
+            return true;
+        };
+        let span = if self.ascending {
+            current.saturating_sub(first)
+        } else {
+            first.saturating_sub(current)
+        };
+        if strict {
+            span < bound
+        } else {
+            span <= bound
+        }
+    }
+}
+
+/// Resolve `StepOrder` against every relationship table's schema so all tables share one
+/// comparable `i64` unit. Returns `None` if any table lacks the column or uses an
+/// unsupported type (falling back to post-path filtering).
+fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStepOrder> {
+    use arrow_schema::{DataType, TimeUnit};
+    if spec.edges.is_empty() {
+        return None;
+    }
+    let is_epoch_ms = order.max_span.is_some_and(|(_, _, is_ms)| is_ms);
+    let mut unit: Option<Option<TimeUnit>> = None;
+    let mut col_indices = Vec::with_capacity(spec.edges.len());
+    for edge in &spec.edges {
+        let rows = edge.rows.as_ref()?;
+        let (idx, field) = rows
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name().eq_ignore_ascii_case(&order.column))?;
+        let this_unit = match field.data_type() {
+            DataType::Timestamp(u, _) => Some(u),
+            DataType::Int64 | DataType::Int32 | DataType::Date32 | DataType::Date64
+                if !is_epoch_ms =>
+            {
+                None
+            }
+            _ => return None,
+        };
+        match unit {
+            None => unit = Some(this_unit.copied()),
+            Some(prev) if prev == this_unit.copied() => {}
+            Some(_) => return None,
+        }
+        col_indices.push(idx);
+    }
+    let max_span = match order.max_span {
+        None => None,
+        Some((bound, strict, false)) => Some((bound, strict)),
+        Some((bound, strict, true)) => {
+            // `to_epoch_ms` truncates toward zero, so two timestamps can differ by up to
+            // almost 2 ms more than their truncated difference (e.g. across 0 or sub-ms
+            // `<=` boundaries). Keep exact units for monotonicity and add safe slack to
+            // the pruning bound; the enclosing WHERE still enforces the exact cutoff.
+            let slack = if strict { 1 } else { 2 };
+            let (scaled, kept_strict) = match unit?? {
+                TimeUnit::Second if bound % 1_000 == 0 => (bound / 1_000, strict),
+                TimeUnit::Second => return None,
+                TimeUnit::Millisecond => (bound, strict),
+                TimeUnit::Microsecond => (bound.checked_add(slack)?.checked_mul(1_000)?, true),
+                TimeUnit::Nanosecond => (bound.checked_add(slack)?.checked_mul(1_000_000)?, true),
+            };
+            Some((scaled, kept_strict))
+        }
+    };
+    Some(ResolvedStepOrder {
+        col_indices,
+        ascending: order.ascending,
+        strict: order.strict,
+        max_span,
+        is_epoch_ms,
+    })
+}
+
+fn extract_order_values(array: &ArrayRef, is_epoch_ms: bool) -> Option<Vec<Option<i64>>> {
+    use arrow_array::types::*;
+    use arrow_schema::{DataType, TimeUnit};
+    macro_rules! prim {
+        ($ty:ty) => {{
+            let arr = array.as_primitive::<$ty>();
+            Some(
+                (0..arr.len())
+                    .map(|i| arr.is_valid(i).then(|| arr.value(i)))
+                    .collect(),
+            )
+        }};
+    }
+    match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => prim!(TimestampSecondType),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => prim!(TimestampMillisecondType),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => prim!(TimestampMicrosecondType),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => prim!(TimestampNanosecondType),
+        DataType::Int64 if !is_epoch_ms => prim!(Int64Type),
+        DataType::Int32 if !is_epoch_ms => {
+            let arr = array.as_primitive::<Int32Type>();
+            Some(
+                (0..arr.len())
+                    .map(|i| arr.is_valid(i).then(|| i64::from(arr.value(i))))
+                    .collect(),
+            )
+        }
+        DataType::Date32 if !is_epoch_ms => {
+            let arr = array.as_primitive::<Date32Type>();
+            Some(
+                (0..arr.len())
+                    .map(|i| arr.is_valid(i).then(|| i64::from(arr.value(i))))
+                    .collect(),
+            )
+        }
+        DataType::Date64 if !is_epoch_ms => prim!(Date64Type),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PathMatchNode {
     inputs: Vec<LogicalPlan>,
@@ -118,6 +274,8 @@ pub(crate) struct PathMatchNode {
     filters: Vec<Vec<(String, Expr)>>,
     /// A condition every relationship of the path meets, over its property columns.
     relationship_condition: Option<Expr>,
+    /// Optional monotonic/span ordering across consecutive relationships (CSR route).
+    step_order: Option<StepOrder>,
     schema: DFSchemaRef,
     outputs: Vec<Output>,
 }
@@ -164,6 +322,7 @@ impl PathMatchNode {
         sources: SourceBatches,
         properties: impl IntoIterator<Item = &'a HashMap<String, PropertyValue>>,
         relationship_condition: Option<Expr>,
+        step_order: Option<StepOrder>,
         unmatchable: bool,
     ) -> Result<Self> {
         let filters = properties
@@ -269,6 +428,7 @@ impl PathMatchNode {
             sources,
             filters,
             relationship_condition,
+            step_order,
             schema,
             outputs,
         })
@@ -308,6 +468,7 @@ impl PartialEq for PathMatchNode {
             && Arc::ptr_eq(&self.spec, &other.spec)
             && self.filters == other.filters
             && self.relationship_condition == other.relationship_condition
+            && self.step_order == other.step_order
     }
 }
 impl Eq for PathMatchNode {}
@@ -317,6 +478,7 @@ impl Hash for PathMatchNode {
         Arc::as_ptr(&self.spec).hash(state);
         self.filters.hash(state);
         self.relationship_condition.hash(state);
+        self.step_order.hash(state);
     }
 }
 impl PartialOrd for PathMatchNode {
@@ -516,6 +678,10 @@ enum ReadyMode {
         edge_fields: arrow_schema::Fields,
         /// Each node's key, by inventory position.
         node_keys: Int64Array,
+        /// Optional monotonic/span ordering checked during DFS walk.
+        step_order: Option<ResolvedStepOrder>,
+        /// Per relationship kind, adaptive cache for the step-order column.
+        order_states: Vec<Arc<crate::csr_expand::EdgeOrderState>>,
     },
     Inventory {
         edges_allowed: Vec<Option<BooleanArray>>,
@@ -547,6 +713,7 @@ struct PathMatchExec {
     predicates: Vec<Option<Arc<dyn PhysicalExpr>>>,
     /// CSR route only: per step and hop, its relationship filter.
     hop_filters: Vec<Vec<HopFilter>>,
+    step_order: Option<ResolvedStepOrder>,
     ready: Arc<Mutex<Option<Arc<Ready>>>>,
 }
 
@@ -670,6 +837,13 @@ pub(crate) fn plan_path_match(
         EmissionType::Incremental,
         Boundedness::Bounded,
     ));
+    let step_order = node
+        .spec
+        .csr
+        .is_some()
+        .then_some(node.step_order.as_ref())
+        .flatten()
+        .and_then(|o| resolve_step_order(o, &node.spec));
     Ok(Arc::new(PathMatchExec {
         metrics: Default::default(),
         inputs: plans,
@@ -680,6 +854,7 @@ pub(crate) fn plan_path_match(
         properties,
         predicates,
         hop_filters,
+        step_order,
         ready: Arc::new(Mutex::new(None)),
     }))
 }
@@ -760,6 +935,7 @@ impl ExecutionPlan for PathMatchExec {
             properties,
             predicates: self.predicates.clone(),
             hop_filters: self.hop_filters.clone(),
+            step_order: self.step_order.clone(),
             ready: self.ready.clone(),
         }))
     }
@@ -770,7 +946,7 @@ impl ExecutionPlan for PathMatchExec {
     ) -> Result<SendableRecordBatchStream> {
         let (input, input_time) =
             crate::exec_metrics::time_input(self.inputs[0].execute(partition, context.clone())?);
-        let (cell, plans, spec, outputs, schema, predicates, hop_filters) = (
+        let (cell, plans, spec, outputs, schema, predicates, hop_filters, step_order) = (
             self.ready.clone(),
             self.inputs[1..].to_vec(),
             self.spec.clone(),
@@ -778,6 +954,7 @@ impl ExecutionPlan for PathMatchExec {
             self.schema.clone(),
             self.predicates.clone(),
             self.hop_filters.clone(),
+            self.step_order.clone(),
         );
         let sources = self.sources.clone();
         let reads_edges = spec.variable.is_some()
@@ -792,7 +969,17 @@ impl ExecutionPlan for PathMatchExec {
         let stream = futures::stream::try_unfold(
             (input, None::<Arc<Ready>>, None::<Pending>),
             move |(mut input, mut cached_graph, mut pending)| {
-                let (cell, plans, spec, outputs, schema, predicates, hop_filters, context) = (
+                let (
+                    cell,
+                    plans,
+                    spec,
+                    outputs,
+                    schema,
+                    predicates,
+                    hop_filters,
+                    step_order,
+                    context,
+                ) = (
                     cell.clone(),
                     plans.clone(),
                     spec.clone(),
@@ -800,6 +987,7 @@ impl ExecutionPlan for PathMatchExec {
                     schema.clone(),
                     predicates.clone(),
                     hop_filters.clone(),
+                    step_order.clone(),
                     context.clone(),
                 );
                 let sources = sources.clone();
@@ -822,6 +1010,7 @@ impl ExecutionPlan for PathMatchExec {
                                                     &plans,
                                                     &predicates,
                                                     &hop_filters,
+                                                    step_order.clone(),
                                                     context.clone(),
                                                     &sources,
                                                     reads_edges,
@@ -937,11 +1126,13 @@ impl ExecutionPlan for PathMatchExec {
 }
 
 impl Ready {
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         spec: &PathSpec,
         plans: &[Arc<dyn ExecutionPlan>],
         predicates: &[Option<Arc<dyn PhysicalExpr>>],
         hop_filters: &[Vec<HopFilter>],
+        step_order: Option<ResolvedStepOrder>,
         context: Arc<TaskContext>,
         sources: &SourceBatches,
         reads_edges: bool,
@@ -996,11 +1187,14 @@ impl Ready {
                 .column(1)
                 .as_primitive::<arrow::datatypes::Int64Type>()
                 .clone();
+            let order_states = (0..spec.edges.len()).map(|_| Arc::default()).collect();
             ReadyMode::Csr {
                 hops,
                 edge_type,
                 edge_fields,
                 node_keys,
+                step_order,
+                order_states,
             }
         } else {
             let edges_allowed = predicates[spec.bindings.len()..]
@@ -1091,6 +1285,8 @@ struct CsrEdge {
 struct CsrEdges {
     ids: HashMap<(usize, u64), u32, ahash::RandomState>,
     edges: Vec<CsrEdge>,
+    /// Optional monotonic ordering value per edge id (aligned with `edges`).
+    edge_order: Vec<Option<i64>>,
     candidates: HashMap<(usize, u32), Candidates, ahash::RandomState>,
     /// Relationship records built for returned paths, kept for the batch's later output.
     records: Vec<ArrayRef>,
@@ -1102,9 +1298,10 @@ struct CsrEdges {
 type Candidates = Arc<[(u32, u32)]>;
 
 impl CsrEdges {
-    fn id(&mut self, edge: CsrEdge) -> u32 {
+    fn id(&mut self, edge: CsrEdge, order_value: Option<i64>) -> u32 {
         *self.ids.entry((edge.kind, edge.row)).or_insert_with(|| {
             self.edges.push(edge);
+            self.edge_order.push(order_value);
             (self.edges.len() - 1) as u32
         })
     }
@@ -1125,7 +1322,11 @@ async fn csr_candidates(
     }
     let csr = spec.csr.as_ref().expect("csr route");
     let ReadyMode::Csr {
-        hops, node_keys, ..
+        hops,
+        node_keys,
+        step_order,
+        order_states,
+        ..
     } = &graph.mode
     else {
         unreachable!("csr route");
@@ -1133,6 +1334,7 @@ async fn csr_candidates(
     let key = node_keys.value(node as usize);
     let label = graph.inventory.node_labels[node as usize];
     let mut candidates = Vec::new();
+    let mut order_values: Vec<Option<i64>> = Vec::new();
     for (hop, (filter, state)) in csr.steps[stage].iter().zip(&hops[stage]) {
         if hop.from != label || matches!(filter, HopFilter::None) {
             continue;
@@ -1180,10 +1382,38 @@ async fn csr_candidates(
                 index <= first || keep.next().unwrap_or(false)
             });
         }
+        if let Some(order) = step_order {
+            let passing_rows: Vec<u64> = candidates[first..].iter().map(|(_, e)| e.row).collect();
+            if passing_rows.is_empty() {
+                continue;
+            }
+            let rows = spec.rows(hop.kind);
+            let vals = order_states[hop.kind]
+                .values(
+                    rows,
+                    order.col_indices[hop.kind],
+                    &passing_rows,
+                    mask_after(rows, &hop.neighbors),
+                    |arr| extract_order_values(arr, order.is_epoch_ms),
+                )
+                .await
+                .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+            if vals.len() != passing_rows.len() {
+                return datafusion::common::internal_err!(
+                    "step order column length mismatch: {} != {}",
+                    vals.len(),
+                    passing_rows.len()
+                );
+            }
+            order_values.extend(vals);
+        } else {
+            order_values.resize(candidates.len(), None);
+        }
     }
     let candidates: Candidates = candidates
         .into_iter()
-        .map(|(next, edge)| (next, edges.id(edge)))
+        .zip(order_values)
+        .map(|((next, edge), val)| (next, edges.id(edge, val)))
         .collect();
     edges.candidates.insert((stage, node), candidates.clone());
     Ok(candidates)
@@ -1548,6 +1778,27 @@ impl Walk {
                 if self.path.edges.contains(&edge) {
                     continue;
                 }
+                if let ReadyMode::Csr {
+                    step_order: Some(order),
+                    ..
+                } = &graph.mode
+                {
+                    let Some(val) = edges.edge_order[edge as usize] else {
+                        continue;
+                    };
+                    if let Some(&prev_edge) = self.path.edges.last() {
+                        let prev = edges.edge_order[prev_edge as usize].expect("kept edge order");
+                        if !order.allows_step(prev, val) {
+                            continue;
+                        }
+                    }
+                    if let Some(&first_edge) = self.path.edges.first() {
+                        let first = edges.edge_order[first_edge as usize].expect("kept edge order");
+                        if !order.allows_span(first, val) {
+                            continue;
+                        }
+                    }
+                }
                 (edge, node)
             } else {
                 let ReadyMode::Inventory { edges_allowed } = &graph.mode else {
@@ -1717,6 +1968,7 @@ mod tests {
             &plans,
             &[None, None, None],
             &[],
+            None,
             ctx.task_ctx(),
             &Default::default(),
             true,
