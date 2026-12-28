@@ -187,6 +187,7 @@ impl DataFusionPlanner {
             relationship_variable,
             properties,
             target_properties,
+            edge_occurrence,
         } = optional
         else {
             return Ok(None);
@@ -225,6 +226,7 @@ impl DataFusionPlanner {
             relationship_variable.as_deref(),
             properties,
             target_properties,
+            edge_occurrence.as_deref(),
         )?;
         let hop = match predicate {
             None => hop,
@@ -758,6 +760,7 @@ mod tests {
             relationship_variable: Some("r1".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         // Right: (b:Person)-[r2:KNOWS]->(c:Person) - shares node 'b'
@@ -776,6 +779,7 @@ mod tests {
             relationship_variable: Some("r2".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         // Analyze both patterns to build the context
@@ -851,6 +855,7 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         // Right: (c:Person)-[r:KNOWS]->(d:Person) - same relationship variable 'r'
@@ -869,6 +874,7 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         let left_vars = planner.extract_variables(&expand_left);
@@ -911,6 +917,7 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let join = LogicalOperator::Join {
             left: Box::new(expand("a", "b")),

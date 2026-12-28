@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use snafu::Location;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+type EdgeOccurrences = HashMap<(usize, usize), String>;
+
 /// A logical plan operator - describes what operation to perform
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogicalOperator {
@@ -82,6 +84,10 @@ pub enum LogicalOperator {
         properties: HashMap<String, PropertyValue>,
         /// Property filters to apply on the target node
         target_properties: HashMap<String, PropertyValue>,
+        /// Internal column name carrying this hop's physical edge occurrence ID,
+        /// emitted to enforce openCypher relationship uniqueness across parallel edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_occurrence: Option<String>,
     },
 
     /// Variable-length path expansion (*1..2 syntax)
@@ -280,6 +286,8 @@ pub struct LogicalPlanner<'a> {
     node_lists: HashMap<String, String>,
     /// List comprehensions planned so far (output columns `__list_<n>`).
     comprehensions: usize,
+    /// Edge occurrence columns created for relationship uniqueness so far.
+    edge_occurrences: usize,
     /// The node label of each path variable's nodes, for `nodes(path)`.
     path_labels: HashMap<String, String>,
     /// The types each relationship variable was first written with.
@@ -333,6 +341,7 @@ impl<'a> LogicalPlanner<'a> {
             exists_marks: 0,
             node_lists: HashMap::new(),
             comprehensions: 0,
+            edge_occurrences: 0,
             path_labels: HashMap::new(),
             relationship_types: HashMap::new(),
             rich_paths: false,
@@ -1353,10 +1362,13 @@ impl<'a> LogicalPlanner<'a> {
             })
             .collect();
         let distinct = self.distinct_relationships(patterns, &handled_by_path_op);
-        let patterns = distinct.as_ref().map_or(patterns, |(named, _)| named);
+        let (patterns, edge_occurrences, distinct_predicate) = match &distinct {
+            Some((named, occs, pred)) => (named.as_slice(), Some(occs), Some(pred)),
+            None => (patterns, None, None),
+        };
 
         let mut plan = base;
-        for (pattern, route) in patterns.iter().zip(routes) {
+        for (pattern_idx, (pattern, route)) in patterns.iter().zip(routes).enumerate() {
             match (pattern, route) {
                 (GraphPattern::Node(node), _) => {
                     let already_bound = node
@@ -1399,7 +1411,9 @@ impl<'a> LogicalPlanner<'a> {
                 (GraphPattern::Path(path), PathRoute::SharedTrail) => {
                     plan = Some(self.plan_inventory_path(plan, path, None, None, filter, false)?);
                 }
-                (GraphPattern::Path(path), _) => plan = Some(self.plan_path(plan, path)?),
+                (GraphPattern::Path(path), _) => {
+                    plan = Some(self.plan_path(plan, path, edge_occurrences, pattern_idx)?)
+                }
             }
         }
 
@@ -1407,8 +1421,8 @@ impl<'a> LogicalPlanner<'a> {
             message: "Failed to plan MATCH clause".to_string(),
             location: snafu::Location::new(file!(), line!(), column!()),
         })?;
-        match distinct {
-            Some((_, predicate)) => self.filter(plan, &predicate),
+        match distinct_predicate {
+            Some(predicate) => self.filter(plan, predicate),
             None => Ok(plan),
         }
     }
@@ -1494,16 +1508,15 @@ impl<'a> LogicalPlanner<'a> {
         Ok(patterns)
     }
 
-    /// openCypher binds each relationship at most once per MATCH. For single-hop relationships
-    /// that could bind the same edge, returns the patterns with their anonymous nodes named
-    /// and a predicate that the edges differ, compared by their endpoint node ids.
-    // shortcut: variable-length and untyped hops are left out, and two distinct edges joining
-    // the same nodes count as one; upgrade by carrying edge row ids through the hops.
+    /// openCypher binds each relationship at most once per MATCH. For colliding
+    /// single-hop expansions, assigns internal physical edge occurrence columns and
+    /// compares them directly so parallel edges between the same nodes remain distinct.
+    /// Pairs involving a path operator still compare endpoint node ids.
     fn distinct_relationships(
-        &self,
+        &mut self,
         patterns: &[GraphPattern],
         handled_by_path_op: &[bool],
-    ) -> Option<(Vec<GraphPattern>, BooleanExpression)> {
+    ) -> Option<(Vec<GraphPattern>, EdgeOccurrences, BooleanExpression)> {
         let mut named = patterns.to_vec();
         let mut labels: HashMap<String, String> = self.variables.clone();
         let mut hops = Vec::new();
@@ -1531,7 +1544,7 @@ impl<'a> LogicalPlanner<'a> {
                 var
             };
             let mut start = name(&mut path.start_node);
-            for segment in &mut path.segments {
+            for (seg_idx, segment) in path.segments.iter_mut().enumerate() {
                 let end = name(&mut segment.end_node);
                 let rel = &segment.relationship;
                 if rel.length.is_none() && !rel.types.is_empty() {
@@ -1542,6 +1555,8 @@ impl<'a> LogicalPlanner<'a> {
                     let undirected = rel.direction == RelationshipDirection::Undirected;
                     let exact = path_operator.then_some(index);
                     hops.push((
+                        index,
+                        seg_idx,
                         src,
                         dst,
                         undirected,
@@ -1567,9 +1582,33 @@ impl<'a> LogicalPlanner<'a> {
         let both = |a: Option<BooleanExpression>, b: Option<BooleanExpression>| {
             Some(BooleanExpression::And(Box::new(a?), Box::new(b?)))
         };
+        let mut occurrences: HashMap<(usize, usize), String> = HashMap::new();
+        let mut var_to_occ: HashMap<String, String> = HashMap::new();
+        let mut occ_for =
+            |planner: &mut Self, pattern_idx: usize, seg_idx: usize, var: &Option<String>| {
+                if let Some(existing) = occurrences.get(&(pattern_idx, seg_idx)) {
+                    return existing.clone();
+                }
+                if let Some(name) = var.as_ref().and_then(|v| var_to_occ.get(&v.to_lowercase())) {
+                    let name = name.clone();
+                    occurrences.insert((pattern_idx, seg_idx), name.clone());
+                    return name;
+                }
+                let name = format!(
+                    "{}{}",
+                    crate::path_value::EDGE_OCCURRENCE_PREFIX,
+                    planner.edge_occurrences
+                );
+                planner.edge_occurrences += 1;
+                if let Some(v) = var {
+                    var_to_occ.insert(v.to_lowercase(), name.clone());
+                }
+                occurrences.insert((pattern_idx, seg_idx), name.clone());
+                name
+            };
         let mut predicate: Option<BooleanExpression> = None;
-        for (i, (s1, d1, u1, t1, v1, x1)) in hops.iter().enumerate() {
-            for (s2, d2, u2, t2, v2, x2) in &hops[i + 1..] {
+        for (i, (p1, g1, s1, d1, u1, t1, v1, x1)) in hops.iter().enumerate() {
+            for (p2, g2, s2, d2, u2, t2, v2, x2) in &hops[i + 1..] {
                 let overlap = t1
                     .iter()
                     .any(|a| t2.iter().any(|b| a.eq_ignore_ascii_case(b)));
@@ -1577,13 +1616,23 @@ impl<'a> LogicalPlanner<'a> {
                 if !overlap || shared || (x1.is_some() && x1 == x2) {
                     continue;
                 }
-                let forward = both(eq(s1, s2), eq(d1, d2));
-                // An undirected hop may have walked its edge either way round.
-                let backward = (*u1 || *u2).then(|| both(eq(s1, d2), eq(d1, s2))).flatten();
-                let same = match (forward, backward) {
-                    (Some(f), Some(b)) => BooleanExpression::Or(Box::new(f), Box::new(b)),
-                    (Some(e), None) | (None, Some(e)) => e,
-                    (None, None) => continue,
+                let same = if x1.is_none() && x2.is_none() {
+                    let o1 = occ_for(self, *p1, *g1, v1);
+                    let o2 = occ_for(self, *p2, *g2, v2);
+                    BooleanExpression::Comparison {
+                        left: ValueExpression::Variable(o1),
+                        operator: ComparisonOperator::Equal,
+                        right: ValueExpression::Variable(o2),
+                    }
+                } else {
+                    let forward = both(eq(s1, s2), eq(d1, d2));
+                    // An undirected hop may have walked its edge either way round.
+                    let backward = (*u1 || *u2).then(|| both(eq(s1, d2), eq(d1, s2))).flatten();
+                    match (forward, backward) {
+                        (Some(f), Some(b)) => BooleanExpression::Or(Box::new(f), Box::new(b)),
+                        (Some(e), None) | (None, Some(e)) => e,
+                        (None, None) => continue,
+                    }
                 };
                 let differ = BooleanExpression::Not(Box::new(same));
                 predicate = Some(match predicate {
@@ -1592,7 +1641,7 @@ impl<'a> LogicalPlanner<'a> {
                 });
             }
         }
-        predicate.map(|p| (named, p))
+        predicate.map(|p| (named, occurrences, p))
     }
 
     /// `input` filtered by `predicate`, after turning any EXISTS in it into mark columns.
@@ -2666,6 +2715,8 @@ impl<'a> LogicalPlanner<'a> {
         &mut self,
         base: Option<LogicalOperator>,
         path: &PathPattern,
+        edge_occurrences: Option<&EdgeOccurrences>,
+        pattern_idx: usize,
     ) -> Result<LogicalOperator> {
         // Establish a base plan. A path that continues earlier rows from a node they don't
         // bind starts with a scan of that node, crossed with those rows.
@@ -2716,7 +2767,7 @@ impl<'a> LogicalPlanner<'a> {
         };
 
         // For each segment, add an expand
-        for segment in &path.segments {
+        for (seg_idx, segment) in path.segments.iter().enumerate() {
             // Determine / register target variable
             let target_variable = segment
                 .end_node
@@ -2767,6 +2818,8 @@ impl<'a> LogicalPlanner<'a> {
                     relationship_variable: segment.relationship.variable.clone(),
                     properties: segment.relationship.properties.clone(),
                     target_properties: segment.end_node.properties.clone(),
+                    edge_occurrence: edge_occurrences
+                        .and_then(|map| map.get(&(pattern_idx, seg_idx)).cloned()),
                 },
             };
 
@@ -5155,23 +5208,21 @@ mod tests {
                 _ => None,
             }
         };
-        let id = |v: &str| {
-            ValueExpression::Property(PropertyRef {
-                variable: v.into(),
-                property: "id".into(),
-            })
-        };
-        let eq = |a: &str, b: &str| BooleanExpression::Comparison {
-            left: id(a),
-            operator: ComparisonOperator::Equal,
-            right: id(b),
-        };
         assert_eq!(
             filtered("MATCH (a:P)-[:R]->(b:P)<-[:R]-(c:P) RETURN a"),
-            Some(BooleanExpression::Not(Box::new(BooleanExpression::And(
-                Box::new(eq("a", "c")),
-                Box::new(eq("b", "b")),
-            ))))
+            Some(BooleanExpression::Not(Box::new(
+                BooleanExpression::Comparison {
+                    left: ValueExpression::Variable(format!(
+                        "{}0",
+                        crate::path_value::EDGE_OCCURRENCE_PREFIX
+                    )),
+                    operator: ComparisonOperator::Equal,
+                    right: ValueExpression::Variable(format!(
+                        "{}1",
+                        crate::path_value::EDGE_OCCURRENCE_PREFIX
+                    )),
+                }
+            )))
         );
         // Anonymous endpoints are named so they can be compared.
         assert!(filtered("MATCH (a:P)-[:R]->(:P)<-[:R]-(c:P) RETURN a").is_some());

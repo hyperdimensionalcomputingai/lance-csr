@@ -564,6 +564,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         let cfg = crate::config::GraphConfig::builder()
@@ -604,6 +605,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let expand2 = LogicalOperator::Expand {
             input: Box::new(expand1),
@@ -615,6 +617,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         let cfg = crate::config::GraphConfig::builder()
@@ -649,6 +652,7 @@ mod tests {
             relationship_variable: Some(variable.to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let union = || LogicalOperator::Union {
             inputs: ["X", "Y"]
