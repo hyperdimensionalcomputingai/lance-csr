@@ -273,17 +273,11 @@ impl DataFusionPlanner {
                 };
                 let identity = edge_occurrence.map(|output| {
                     let filter_fields = if stored.is_none() {
-                        let (src, dst) = Self::endpoint_columns(&scan_source.schema(), rel_map)
-                            .unwrap_or_default();
-                        let mut names: Vec<String> = scan_source
-                            .schema()
-                            .fields()
-                            .iter()
-                            .map(|f| f.name().clone())
-                            .filter(|n| n != &src && n != &dst)
-                            .collect();
-                        names.sort_unstable();
-                        names
+                        ctx.analysis
+                            .rel_filter_fields
+                            .get(&rel_instance.rel_type.to_lowercase())
+                            .map(|keys| keys.iter().cloned().collect())
+                            .unwrap_or_default()
                     } else {
                         Vec::new()
                     };

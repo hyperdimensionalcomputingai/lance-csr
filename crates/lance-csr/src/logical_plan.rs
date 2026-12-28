@@ -1363,7 +1363,11 @@ impl<'a> LogicalPlanner<'a> {
             .collect();
         let distinct = self.distinct_relationships(patterns, &handled_by_path_op);
         let (patterns, edge_occurrences, distinct_predicate) = match &distinct {
-            Some((named, occs, pred)) => (named.as_slice(), Some(occs), Some(pred)),
+            Some((renamed, occs, pred)) => (
+                renamed.as_deref().unwrap_or(patterns),
+                Some(occs),
+                Some(pred),
+            ),
             None => (patterns, None, None),
         };
 
@@ -1516,74 +1520,48 @@ impl<'a> LogicalPlanner<'a> {
         &mut self,
         patterns: &[GraphPattern],
         handled_by_path_op: &[bool],
-    ) -> Option<(Vec<GraphPattern>, EdgeOccurrences, BooleanExpression)> {
-        let mut named = patterns.to_vec();
-        let mut labels: HashMap<String, String> = self.variables.clone();
+    ) -> Option<(
+        Option<Vec<GraphPattern>>,
+        EdgeOccurrences,
+        BooleanExpression,
+    )> {
+        struct HopRef<'a> {
+            pattern_idx: usize,
+            seg_idx: usize,
+            start_is_source: bool,
+            undirected: bool,
+            types: &'a [String],
+            variable: &'a Option<String>,
+            path_op: Option<usize>,
+        }
         let mut hops = Vec::new();
-        let mut anonymous = 0;
-        for (index, pattern) in named.iter_mut().enumerate() {
+        for (pattern_idx, pattern) in patterns.iter().enumerate() {
             let GraphPattern::Path(path) = pattern else {
                 continue;
             };
             if path.shortest.is_some() {
                 continue;
             }
-            // The path operator already keeps the edges of one path apart, by edge row.
-            let path_operator = handled_by_path_op[index];
-            let mut name = |node: &mut NodePattern| {
-                let var = node
-                    .variable
-                    .get_or_insert_with(|| {
-                        anonymous += 1;
-                        format!("_rel_end_{}_{anonymous}", self.variables.len())
-                    })
-                    .clone();
-                if let Some(label) = node.labels.first() {
-                    labels.entry(var.clone()).or_insert_with(|| label.clone());
-                }
-                var
-            };
-            let mut start = name(&mut path.start_node);
-            for (seg_idx, segment) in path.segments.iter_mut().enumerate() {
-                let end = name(&mut segment.end_node);
+            let path_op = handled_by_path_op[pattern_idx].then_some(pattern_idx);
+            for (seg_idx, segment) in path.segments.iter().enumerate() {
                 let rel = &segment.relationship;
                 if rel.length.is_none() && !rel.types.is_empty() {
-                    let (src, dst) = match rel.direction {
-                        RelationshipDirection::Incoming => (end.clone(), start.clone()),
-                        _ => (start.clone(), end.clone()),
-                    };
-                    let undirected = rel.direction == RelationshipDirection::Undirected;
-                    let exact = path_operator.then_some(index);
-                    hops.push((
-                        index,
+                    hops.push(HopRef {
+                        pattern_idx,
                         seg_idx,
-                        src,
-                        dst,
-                        undirected,
-                        rel.types.clone(),
-                        rel.variable.clone(),
-                        exact,
-                    ));
+                        start_is_source: rel.direction != RelationshipDirection::Incoming,
+                        undirected: rel.direction == RelationshipDirection::Undirected,
+                        types: &rel.types,
+                        variable: &rel.variable,
+                        path_op,
+                    });
                 }
-                start = end;
             }
         }
 
-        // Endpoints of different labels are never the same node.
-        let eq = |a: &String, b: &String| {
-            let (la, lb) = (labels.get(a)?, labels.get(b)?);
-            la.eq_ignore_case(lb)
-                .then(|| BooleanExpression::Comparison {
-                    left: ValueExpression::Variable(a.clone()),
-                    operator: ComparisonOperator::Equal,
-                    right: ValueExpression::Variable(b.clone()),
-                })
-        };
-        let both = |a: Option<BooleanExpression>, b: Option<BooleanExpression>| {
-            Some(BooleanExpression::And(Box::new(a?), Box::new(b?)))
-        };
-        let mut occurrences: HashMap<(usize, usize), String> = HashMap::new();
+        let mut occurrences: EdgeOccurrences = HashMap::new();
         let mut var_to_occ: HashMap<String, String> = HashMap::new();
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
         let mut occ_for =
             |planner: &mut Self, pattern_idx: usize, seg_idx: usize, var: &Option<String>| {
                 if let Some(existing) = occurrences.get(&(pattern_idx, seg_idx)) {
@@ -1606,33 +1584,126 @@ impl<'a> LogicalPlanner<'a> {
                 occurrences.insert((pattern_idx, seg_idx), name.clone());
                 name
             };
+
+        let mut renamed: Option<(Vec<GraphPattern>, HashMap<String, String>)> = None;
+        let var_count = self.variables.len();
+        let endpoint_eq = |renamed: &mut Option<(Vec<GraphPattern>, HashMap<String, String>)>,
+                           base_labels: &HashMap<String, String>,
+                           h1: &HopRef,
+                           h2: &HopRef| {
+            let (named, labels) = renamed.get_or_insert_with(|| {
+                let mut copy = patterns.to_vec();
+                let mut labels = base_labels.clone();
+                let mut anonymous = 0;
+                for pattern in &mut copy {
+                    let GraphPattern::Path(path) = pattern else {
+                        continue;
+                    };
+                    let mut name = |node: &mut NodePattern| {
+                        let var = node
+                            .variable
+                            .get_or_insert_with(|| {
+                                anonymous += 1;
+                                format!("_rel_end_{var_count}_{anonymous}")
+                            })
+                            .clone();
+                        if let Some(label) = node.labels.first() {
+                            labels.entry(var.clone()).or_insert_with(|| label.clone());
+                        }
+                        var
+                    };
+                    name(&mut path.start_node);
+                    for segment in &mut path.segments {
+                        name(&mut segment.end_node);
+                    }
+                }
+                (copy, labels)
+            });
+            let pair = |h: &HopRef| {
+                let GraphPattern::Path(path) = &named[h.pattern_idx] else {
+                    unreachable!("hop came from a Path pattern");
+                };
+                let start = if h.seg_idx == 0 {
+                    &path.start_node
+                } else {
+                    &path.segments[h.seg_idx - 1].end_node
+                };
+                let end = &path.segments[h.seg_idx].end_node;
+                let (s, e) = (
+                    start.variable.as_ref().expect("named"),
+                    end.variable.as_ref().expect("named"),
+                );
+                if h.start_is_source {
+                    (s.clone(), e.clone())
+                } else {
+                    (e.clone(), s.clone())
+                }
+            };
+            let (s1, d1) = pair(h1);
+            let (s2, d2) = pair(h2);
+            let eq = |a: &String, b: &String| {
+                let (la, lb) = (labels.get(a)?, labels.get(b)?);
+                la.eq_ignore_case(lb)
+                    .then(|| BooleanExpression::Comparison {
+                        left: ValueExpression::Variable(a.clone()),
+                        operator: ComparisonOperator::Equal,
+                        right: ValueExpression::Variable(b.clone()),
+                    })
+            };
+            let both = |a: Option<BooleanExpression>, b: Option<BooleanExpression>| {
+                Some(BooleanExpression::And(Box::new(a?), Box::new(b?)))
+            };
+            let forward = both(eq(&s1, &s2), eq(&d1, &d2));
+            // An undirected hop may have walked its edge either way round.
+            let backward = (h1.undirected || h2.undirected)
+                .then(|| both(eq(&s1, &d2), eq(&d1, &s2)))
+                .flatten();
+            match (forward, backward) {
+                (Some(f), Some(b)) => Some(BooleanExpression::Or(Box::new(f), Box::new(b))),
+                (Some(e), None) | (None, Some(e)) => Some(e),
+                (None, None) => None,
+            }
+        };
+
         let mut predicate: Option<BooleanExpression> = None;
-        for (i, (p1, g1, s1, d1, u1, t1, v1, x1)) in hops.iter().enumerate() {
-            for (p2, g2, s2, d2, u2, t2, v2, x2) in &hops[i + 1..] {
-                let overlap = t1
+        for (i, h1) in hops.iter().enumerate() {
+            for h2 in &hops[i + 1..] {
+                let overlap = h1
+                    .types
                     .iter()
-                    .any(|a| t2.iter().any(|b| a.eq_ignore_ascii_case(b)));
-                let shared = v1.is_some() && v1 == v2;
-                if !overlap || shared || (x1.is_some() && x1 == x2) {
+                    .any(|a| h2.types.iter().any(|b| a.eq_ignore_ascii_case(b)));
+                let shared = h1
+                    .variable
+                    .as_deref()
+                    .zip(h2.variable.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                if !overlap || shared || (h1.path_op.is_some() && h1.path_op == h2.path_op) {
                     continue;
                 }
-                let same = if x1.is_none() && x2.is_none() {
-                    let o1 = occ_for(self, *p1, *g1, v1);
-                    let o2 = occ_for(self, *p2, *g2, v2);
+                let same = if h1.path_op.is_none() && h2.path_op.is_none() {
+                    let o1 = occ_for(self, h1.pattern_idx, h1.seg_idx, h1.variable);
+                    let o2 = occ_for(self, h2.pattern_idx, h2.seg_idx, h2.variable);
+                    if o1 == o2 {
+                        continue;
+                    }
+                    let pair = if o1 < o2 {
+                        (o1.clone(), o2.clone())
+                    } else {
+                        (o2.clone(), o1.clone())
+                    };
+                    if !seen_pairs.insert(pair) {
+                        continue;
+                    }
                     BooleanExpression::Comparison {
                         left: ValueExpression::Variable(o1),
                         operator: ComparisonOperator::Equal,
                         right: ValueExpression::Variable(o2),
                     }
                 } else {
-                    let forward = both(eq(s1, s2), eq(d1, d2));
-                    // An undirected hop may have walked its edge either way round.
-                    let backward = (*u1 || *u2).then(|| both(eq(s1, d2), eq(d1, s2))).flatten();
-                    match (forward, backward) {
-                        (Some(f), Some(b)) => BooleanExpression::Or(Box::new(f), Box::new(b)),
-                        (Some(e), None) | (None, Some(e)) => e,
-                        (None, None) => continue,
-                    }
+                    let Some(same) = endpoint_eq(&mut renamed, &self.variables, h1, h2) else {
+                        continue;
+                    };
+                    same
                 };
                 let differ = BooleanExpression::Not(Box::new(same));
                 predicate = Some(match predicate {
@@ -1641,7 +1712,7 @@ impl<'a> LogicalPlanner<'a> {
                 });
             }
         }
-        predicate.map(|p| (named, occurrences, p))
+        predicate.map(|p| (renamed.map(|(named, _)| named), occurrences, p))
     }
 
     /// `input` filtered by `predicate`, after turning any EXISTS in it into mark columns.
@@ -5235,6 +5306,16 @@ mod tests {
             filtered("MATCH (a:P)-[r:R]->(b:P), (c:P)-[r:R]->(d:P) RETURN a"),
             None
         );
+        // Case-insensitive reuse never emits NOT (occ = occ).
+        assert_eq!(
+            filtered("MATCH (a:P)-[r:R]->(b:P), (c:P)-[R:R]->(d:P) RETURN a"),
+            None
+        );
+        // Reused variable colliding with a third hop emits a single NOT (occ0 = occ1).
+        assert!(matches!(
+            filtered("MATCH (a:P)-[r:R]->(b:P), (b)-[r:R]->(c:P), (c)-[:R]->(d:P) RETURN a"),
+            Some(BooleanExpression::Not(_))
+        ));
         assert_eq!(
             filtered("MATCH (a:P)-[:R]->(b:P) MATCH (c:P)-[:R]->(b) RETURN a"),
             None

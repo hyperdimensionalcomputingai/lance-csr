@@ -234,52 +234,9 @@ impl DataFusionPlanner {
         hops: [&Hop; 2],
         filters: [&[BooleanExpression]; 2],
     ) -> bool {
-        fn reads_non_endpoint(expr: &BooleanExpression, rel: &str, endpoints: &[&str; 2]) -> bool {
-            fn value(v: &ValueExpression, rel: &str, endpoints: &[&str; 2]) -> bool {
-                match v {
-                    ValueExpression::Property(p) => {
-                        p.variable == rel
-                            && !endpoints
-                                .iter()
-                                .any(|ep| ep.eq_ignore_ascii_case(&p.property))
-                    }
-                    ValueExpression::Variable(name) => name == rel,
-                    ValueExpression::Literal(_) | ValueExpression::Parameter(_) => false,
-                    ValueExpression::Arithmetic { left, right, .. } => {
-                        value(left, rel, endpoints) || value(right, rel, endpoints)
-                    }
-                    ValueExpression::ScalarFunction { args, .. }
-                    | ValueExpression::AggregateFunction { args, .. } => {
-                        args.iter().any(|a| value(a, rel, endpoints))
-                    }
-                    ValueExpression::Boolean(b) => reads_non_endpoint(b, rel, endpoints),
-                    _ => true,
-                }
-            }
-            match expr {
-                BooleanExpression::Comparison { left, right, .. } => {
-                    value(left, rel, endpoints) || value(right, rel, endpoints)
-                }
-                BooleanExpression::And(a, b) | BooleanExpression::Or(a, b) => {
-                    reads_non_endpoint(a, rel, endpoints) || reads_non_endpoint(b, rel, endpoints)
-                }
-                BooleanExpression::Not(inner) => reads_non_endpoint(inner, rel, endpoints),
-                BooleanExpression::In { expression, list } => {
-                    value(expression, rel, endpoints)
-                        || list.iter().any(|v| value(v, rel, endpoints))
-                }
-                BooleanExpression::Exists(p) => {
-                    p.variable == rel
-                        && !endpoints
-                            .iter()
-                            .any(|ep| ep.eq_ignore_ascii_case(&p.property))
-                }
-                BooleanExpression::IsNull(v) | BooleanExpression::IsNotNull(v) => {
-                    value(v, rel, endpoints)
-                }
-                _ => true,
-            }
-        }
+        let is_endpoint = |prop: &str, endpoints: &[&str; 2]| {
+            endpoints.iter().any(|ep| ep.eq_ignore_ascii_case(prop))
+        };
         for (hop, hop_filters) in hops.into_iter().zip(filters) {
             let Some(rel) = hop.relationship else {
                 continue;
@@ -295,11 +252,33 @@ impl DataFusionPlanner {
                     mapping.target_id_field.as_str(),
                 ]
             };
-            if hop_filters
-                .iter()
-                .any(|f| reads_non_endpoint(f, rel, &endpoints))
-            {
-                return false;
+            for expr in hop_filters {
+                let mut disallowed = false;
+                crate::ast::visit_booleans(expr, &mut |b| match b {
+                    BooleanExpression::Exists(p)
+                        if p.variable.eq_ignore_ascii_case(rel)
+                            && !is_endpoint(&p.property, &endpoints) =>
+                    {
+                        disallowed = true;
+                    }
+                    BooleanExpression::PatternExists { .. } => disallowed = true,
+                    _ => {}
+                });
+                crate::ast::visit_boolean_values(expr, &mut |v| match v {
+                    ValueExpression::Property(p)
+                        if p.variable.eq_ignore_ascii_case(rel)
+                            && !is_endpoint(&p.property, &endpoints) =>
+                    {
+                        disallowed = true;
+                    }
+                    ValueExpression::Variable(name) if name.eq_ignore_ascii_case(rel) => {
+                        disallowed = true;
+                    }
+                    _ => {}
+                });
+                if disallowed {
+                    return false;
+                }
             }
         }
         true
