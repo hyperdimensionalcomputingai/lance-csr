@@ -6162,11 +6162,11 @@ mod tests {
         let GraphPattern::Path(dpath) = &dm.patterns[0] else {
             panic!("expected Path");
         };
-        let dorder =
+        let desc_order =
             path_step_order(dpath, &desc_ast.where_clause.as_ref().unwrap().expression).unwrap();
-        assert!(!dorder.ascending);
-        assert!(!dorder.strict);
-        assert_eq!(dorder.max_span, None);
+        assert!(!desc_order.ascending);
+        assert!(!desc_order.strict);
+        assert_eq!(desc_order.max_span, None);
 
         // Non-monotonic predicate falls back to None.
         let non_mono = parse_cypher_query(
