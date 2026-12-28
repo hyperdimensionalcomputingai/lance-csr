@@ -952,9 +952,14 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                 .chain(fields)
                 .collect::<Vec<_>>(),
             ));
-            // Six candidates, at most four survivors. At five, only age should
-            // switch to a scan. At four, name should switch as well.
-            for (threshold, scan_after) in [(2, 7), (2, 5), (2, 4), (99, 5)] {
+            // Six candidates and four survivors. Count per-row takes on Lance.
+            for (threshold, scan_after, scattered_after, age_takes, name_takes) in [
+                (2, 7, 4, 6, 4),  // No scan yet, even with four survivors.
+                (2, 5, 7, 0, 4),  // Only the filter scans.
+                (2, 5, 4, 0, 0),  // Scattered survivors also trigger an output scan.
+                (2, 4, 7, 0, 0),  // Both meet the regular threshold.
+                (99, 5, 4, 0, 0), // No survivors.
+            ] {
                 source.fetched_cells.store(0, Ordering::Relaxed);
                 let predicate = col("b__age")
                     .gt_eq(lit(threshold))
@@ -977,7 +982,7 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                     Some(&target),
                     (&TargetScans::default(), scan_after),
                     None,
-                    (&EdgeScanState::default(), u64::MAX),
+                    (&EdgeScanState::default(), scattered_after),
                     Some(&filter),
                     None,
                     &schema,
@@ -1000,22 +1005,14 @@ async fn materialization_reuses_filter_columns_for_memory_and_lance() {
                     .unwrap();
                     assert_eq!(out.column(3 + i).to_data(), expected.to_data());
                 }
-                // The counter records per-row takes, excluding full scans.
-                let takes = |rows: usize| {
-                    if source.in_memory() || (rows as u64) < scan_after {
-                        rows
-                    } else {
-                        0
-                    }
-                };
-                let names = if selected.contains(&2) {
-                    takes(expected_rows.len())
+                let (age, name) = if source.in_memory() {
+                    (6, expected_rows.len())
                 } else {
-                    0
+                    (age_takes, name_takes)
                 };
                 assert_eq!(
                     source.fetched_cells.load(Ordering::Relaxed),
-                    takes(6) + names
+                    age + if selected.contains(&2) { name } else { 0 }
                 );
             }
         }

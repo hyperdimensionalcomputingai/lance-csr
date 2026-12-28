@@ -1205,7 +1205,7 @@ pub(super) async fn materialize(
     target: Option<&TargetLookup>,
     (scans, scan_after): (&TargetScans, u64),
     edge: Option<&EdgeLookup>,
-    (edge_state, edge_scan_after): (&EdgeScanState, u64),
+    (edge_state, scattered_after): (&EdgeScanState, u64),
     target_filter: Option<&CompiledFilter>,
     edge_filter: Option<&CompiledFilter>,
     schema: &SchemaRef,
@@ -1282,9 +1282,16 @@ pub(super) async fn materialize(
             .copied()
             .filter(|&c| c != id_index && !reused.iter().any(|(column, _)| *column == c))
             .collect();
+        // Once the filter scans, survivors can span many scattered batches even
+        // below 1/8 of the table. Use the same two-batch limit as edge output.
+        let output_after = if scans.filter.0.get().is_some_and(Option::is_some) {
+            scan_after.min(scattered_after)
+        } else {
+            scan_after
+        };
         let fetched = take_target(
             target,
-            (&scans.output, scan_after),
+            (&scans.output, output_after),
             Some(&scans.filter),
             &target_positions,
             &fetch,
@@ -1304,7 +1311,7 @@ pub(super) async fn materialize(
     }
     if let Some(edge) = edge {
         // Counted here, after the filters, so only edges that are fetched count.
-        let read = edge_state.read_once(edge, edge_rows.len() as u64, edge_scan_after);
+        let read = edge_state.read_once(edge, edge_rows.len() as u64, scattered_after);
         match read.await {
             Ok(Some(scanned)) => {
                 let fetched = scanned
@@ -1655,7 +1662,7 @@ impl ExecutionPlan for CsrExpandExec {
         // decodes a whole chunk to return one value, so a chunk of scattered rows costs
         // 0.3 to 0.6 of reading the column (measured on tables of 180K to 20M edges).
         // shortcut: no table-size term; on a 2M-edge table of random rows a read cost about three takes, so a hop just over two chunks there gains nothing. Add one if such hops matter.
-        let edge_scan_after = 2 * batch_size as u64 + 1;
+        let scattered_after = 2 * batch_size as u64 + 1;
         // With nothing to drop edges after expansion, an input batch's degrees say how
         // many it fetches, so a large hop reads the columns before its first take.
         let edges_known = self.edge.as_ref().is_some_and(|e| !e.columns.is_empty())
@@ -1726,7 +1733,7 @@ impl ExecutionPlan for CsrExpandExec {
                                 Box::pin(edge_columns_state.read_once(
                                     edge,
                                     0,
-                                    edge_scan_after.saturating_sub(expected),
+                                    scattered_after.saturating_sub(expected),
                                 ))
                                 .await
                                 .map_err(|e| {
@@ -1815,7 +1822,7 @@ impl ExecutionPlan for CsrExpandExec {
                             target.as_deref(),
                             (&target_scans, scan_after),
                             edge.as_deref(),
-                            (&edge_columns_state, edge_scan_after),
+                            (&edge_columns_state, scattered_after),
                             target_filter.as_deref(),
                             filter,
                             &schema,

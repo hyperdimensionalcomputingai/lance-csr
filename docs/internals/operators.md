@@ -118,7 +118,9 @@ ProjectionExec: expr=[b__name@1 as b.name]
   the filter's columns once, in order, builds a bitset per fragment, and checks edges against it from then on.
   Target filters count candidate rows, and other target columns count only rows that pass the filters. The operator
   reuses filter columns in the output. Each group switches to one sequential read when its count reaches 1/8 of the
-  node table and exceeds one batch. The two scans share a 256 MiB budget for column chunks and row-id maps.
+  node table and exceeds one batch. Once the filter columns are in memory from a sequential read, more than
+  two batches of survivors also trigger a scan of the other columns, even below 1/8 of the table. The two scans
+  share a 256 MiB budget for column chunks and row-id maps.
   Wider scans stay on takes. A named relationship's output columns switch
   once a hop fetches more than two chunks of them: one take of a chunk of scattered rows costs 0.3 to 0.6 of reading
   the column (measured on tables of 180K to 20M edges). Edges are counted where they are fetched, after the filters.

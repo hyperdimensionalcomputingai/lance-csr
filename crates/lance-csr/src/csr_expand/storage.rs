@@ -700,8 +700,8 @@ impl TargetScanState {
         if self.0.should_build(fetched, scan_after) {
             self.0
                 .get_or_try_init(|| async {
-                    // Every survivor has already passed the filter. With the same
-                    // threshold, its scan (if any) finishes before the output scan.
+                    // The output threshold can drop below the filter threshold
+                    // only once the filter scan has finished.
                     let reserved = filter
                         .and_then(|s| s.0.get()?.as_ref())
                         .map_or(0, |cols| cols.bytes);
