@@ -4008,6 +4008,69 @@ mod tests {
         assert_eq!(int_column(&batch, "t2"), vec![100, 200]);
     }
 
+    #[tokio::test]
+    async fn temporal_step_order_pushdown_matches_post_filter_semantics() {
+        use arrow_array::TimestampMicrosecondArray;
+        let config = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("Transfer", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let accounts = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        // Microsecond timestamps: 1000s, 2000s, 3000s (within 86400s), 90000s (outside),
+        // and one NULL timestamp.
+        let s = 1_000_000i64;
+        let transfers = RecordBatch::try_from_iter([
+            (
+                "src",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 2, 2, 1])) as arrow_array::ArrayRef,
+            ),
+            (
+                "dst",
+                Arc::new(Int64Array::from(vec![2, 3, 4, 3, 4, 4])) as arrow_array::ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(1_000 * s),
+                    Some(2_000 * s),
+                    Some(3_000 * s),
+                    Some(500 * s),    // non-monotonic (500 <= 1000)
+                    Some(90_000 * s), // outside 86400s window from 1000s
+                    None,             // NULL timestamp
+                ])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut sources = HashMap::new();
+        sources.insert(
+            "Account".to_string(),
+            EngineSource::from_batches(accounts.schema(), vec![accounts]),
+        );
+        sources.insert(
+            "Transfer".to_string(),
+            EngineSource::from_batches(transfers.schema(), vec![transfers]),
+        );
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        // Valid paths of length 2..3 with strictly increasing ts and span < 86400s:
+        //   1->2 (1000) -> 3 (2000)
+        //   1->2 (1000) -> 3 (2000) -> 4 (3000)
+        //   2->3 (2000) -> 4 (3000)
+        //   2->3 (500)  -> 4 (3000)
+        // Rejected: 1->2 (1000) -> 3 (500) [non-monotonic], 1->2 (1000) -> 4 (90000) [span > 86400s],
+        //           and anything using 1->4 (NULL).
+        let query = "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+                     WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                       AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) < 86400000 \
+                     RETURN count(*) AS paths";
+        let batch = engine.execute(query, HashMap::new()).await.unwrap();
+        assert_eq!(int_column(&batch, "paths"), vec![4]);
+    }
+
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves
     /// schema on empty results, and enforces the same read-only checks as `execute`.
     #[tokio::test]

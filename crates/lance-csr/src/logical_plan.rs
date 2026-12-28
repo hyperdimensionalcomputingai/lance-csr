@@ -168,6 +168,9 @@ pub enum LogicalOperator {
         /// A condition each relationship of the path must meet, over its properties
         /// named as variables (`r.day > 5` is `day > 5`); see `all_relationships_condition`.
         relationship_condition: Option<BooleanExpression>,
+        /// Optional monotonic/span ordering across consecutive relationships (CSR route).
+        #[serde(default)]
+        step_order: Option<crate::path_match::StepOrder>,
         /// `path` is the written pattern read from its end; the path value is emitted in
         /// the written order.
         reversed: bool,
@@ -1217,7 +1220,7 @@ impl<'a> LogicalPlanner<'a> {
                     .then(|| Self::reversed_path(path));
                 let oriented = reversed.as_ref().unwrap_or(path);
                 if self.can_plan_shared_trail(oriented) {
-                    return self.plan_inventory_path(base, oriented, None, filter, false);
+                    return self.plan_inventory_path(base, oriented, None, None, filter, false);
                 }
             }
         }
@@ -1376,7 +1379,14 @@ impl<'a> LogicalPlanner<'a> {
                 (GraphPattern::Path(path), PathRoute::InventoryNamed) => {
                     let condition = filter.and_then(|f| all_relationships_condition(path, f));
                     let reversed = from_end.is_some();
-                    plan = Some(self.plan_inventory_path(plan, path, condition, filter, reversed)?)
+                    let step_order = (!reversed)
+                        .then_some(filter)
+                        .flatten()
+                        .and_then(|f| path_step_order(path, f));
+                    plan =
+                        Some(self.plan_inventory_path(
+                            plan, path, condition, step_order, filter, reversed,
+                        )?)
                 }
                 (GraphPattern::Path(path), PathRoute::Shortest) => {
                     plan = Some(self.plan_shortest_path(plan, path)?)
@@ -1384,10 +1394,10 @@ impl<'a> LogicalPlanner<'a> {
                 (GraphPattern::Path(path), PathRoute::InventorySynthetic) => {
                     let mut path = path.clone();
                     path.variable = Some(format!("_path_value_{}", self.variables.len()));
-                    plan = Some(self.plan_inventory_path(plan, &path, None, filter, false)?);
+                    plan = Some(self.plan_inventory_path(plan, &path, None, None, filter, false)?);
                 }
                 (GraphPattern::Path(path), PathRoute::SharedTrail) => {
-                    plan = Some(self.plan_inventory_path(plan, path, None, filter, false)?);
+                    plan = Some(self.plan_inventory_path(plan, path, None, None, filter, false)?);
                 }
                 (GraphPattern::Path(path), _) => plan = Some(self.plan_path(plan, path)?),
             }
@@ -2191,6 +2201,7 @@ impl<'a> LogicalPlanner<'a> {
                 path: path.clone(),
                 node_values: self.wildcard_relationships,
                 relationship_condition: None,
+                step_order: None,
                 reversed: false,
             });
         }
@@ -2771,6 +2782,7 @@ impl<'a> LogicalPlanner<'a> {
         base: Option<LogicalOperator>,
         path: &PathPattern,
         relationship_condition: Option<BooleanExpression>,
+        step_order: Option<crate::path_match::StepOrder>,
         filter: Option<&BooleanExpression>,
         reversed: bool,
     ) -> Result<LogicalOperator> {
@@ -2826,6 +2838,7 @@ impl<'a> LogicalPlanner<'a> {
             path,
             node_values: self.wildcard_relationships,
             relationship_condition,
+            step_order,
             reversed,
         })
     }
@@ -4011,6 +4024,228 @@ fn all_relationships_condition(
         });
     }
     condition
+}
+
+/// Extract monotonic adjacent-step ordering (`all(i IN range(0, length(p) - 2) WHERE
+/// relationships(p)[i + 1].col <op> relationships(p)[i].col)`) and an optional matching
+/// path-span bound (`[to_epoch_ms(]relationships(p)[length(p) - 1].col[)] -
+/// [to_epoch_ms(]relationships(p)[0].col[)] < bound`) so `PathMatchExec` can prune
+/// failing transitions during traversal.
+fn path_step_order(
+    path: &PathPattern,
+    filter: &BooleanExpression,
+) -> Option<crate::path_match::StepOrder> {
+    let path_var = path
+        .variable
+        .as_deref()
+        .filter(|_| path.shortest.is_none())?;
+    let is_len_of = |expr: &ValueExpression| {
+        matches!(
+            expr,
+            ValueExpression::ScalarFunction { name, args }
+                if name.eq_ignore_ascii_case("length")
+                    && matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(path_var))
+        )
+    };
+    let is_int = |expr: &ValueExpression, expected: i64| matches!(expr, ValueExpression::Literal(PropertyValue::Integer(v)) if *v == expected);
+    let is_var = |expr: &ValueExpression, expected: &str| {
+        matches!(
+            expr,
+            ValueExpression::LocalVariable(v) | ValueExpression::Variable(v)
+                if v.eq_ignore_ascii_case(expected)
+        )
+    };
+    // Match `relationships(p)[idx].col` and return `(idx, col)`.
+    fn rel_prop<'a>(
+        expr: &'a ValueExpression,
+        path_var: &str,
+    ) -> Option<(&'a ValueExpression, &'a str)> {
+        let ValueExpression::Field { base, field } = expr else {
+            return None;
+        };
+        let ValueExpression::ScalarFunction { name, args } = base.as_ref() else {
+            return None;
+        };
+        let is_rels = matches!(
+            &args[0],
+            ValueExpression::ScalarFunction { name, args }
+                if name.eq_ignore_ascii_case("relationships")
+                    && matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(path_var))
+        );
+        if name != "__index" || args.len() != 2 || !is_rels {
+            return None;
+        }
+        Some((&args[1], field.as_str()))
+    }
+    fn unwrap_epoch_ms(expr: &ValueExpression) -> (&ValueExpression, bool) {
+        if let ValueExpression::ScalarFunction { name, args } = expr {
+            if name.eq_ignore_ascii_case("to_epoch_ms") && args.len() == 1 {
+                return (&args[0], true);
+            }
+        }
+        (expr, false)
+    }
+    let is_idx_plus_one = |expr: &ValueExpression, iter_var: &str| {
+        matches!(
+            expr,
+            ValueExpression::Arithmetic {
+                left,
+                operator: ArithmeticOperator::Add,
+                right,
+            } if (is_var(left, iter_var) && is_int(right, 1))
+                || (is_int(left, 1) && is_var(right, iter_var))
+        )
+    };
+    let is_len_minus = |expr: &ValueExpression, k: i64| {
+        matches!(
+            expr,
+            ValueExpression::Arithmetic {
+                left,
+                operator: ArithmeticOperator::Subtract,
+                right,
+            } if is_len_of(left) && is_int(right, k)
+        )
+    };
+
+    let conjuncts = crate::pattern_order::conjuncts(filter);
+    let mut order: Option<crate::path_match::StepOrder> = None;
+    for conjunct in &conjuncts {
+        let BooleanExpression::Comparison {
+            left,
+            operator: ComparisonOperator::Equal,
+            right,
+        } = conjunct
+        else {
+            continue;
+        };
+        let all = match (left, right) {
+            (all, ValueExpression::Literal(PropertyValue::Boolean(true)))
+            | (ValueExpression::Literal(PropertyValue::Boolean(true)), all) => all,
+            _ => continue,
+        };
+        let ValueExpression::ListPredicate {
+            kind,
+            variable: iter_var,
+            list,
+            predicate,
+        } = all
+        else {
+            continue;
+        };
+        if kind != "all" {
+            continue;
+        }
+        let ValueExpression::ScalarFunction { name, args } = list.as_ref() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("range")
+            || args.len() != 2
+            || !is_int(&args[0], 0)
+            || !is_len_minus(&args[1], 2)
+        {
+            continue;
+        }
+        let ValueExpression::Boolean(body) = predicate.as_ref() else {
+            continue;
+        };
+        let BooleanExpression::Comparison {
+            left: lhs,
+            operator: op,
+            right: rhs,
+        } = body.as_ref()
+        else {
+            continue;
+        };
+        let (Some((li, lc)), Some((ri, rc))) = (rel_prop(lhs, path_var), rel_prop(rhs, path_var))
+        else {
+            continue;
+        };
+        if !lc.eq_ignore_ascii_case(rc) {
+            continue;
+        }
+        let (ascending, strict) = if is_idx_plus_one(li, iter_var) && is_var(ri, iter_var) {
+            match op {
+                ComparisonOperator::GreaterThan => (true, true),
+                ComparisonOperator::GreaterThanOrEqual => (true, false),
+                ComparisonOperator::LessThan => (false, true),
+                ComparisonOperator::LessThanOrEqual => (false, false),
+                _ => continue,
+            }
+        } else if is_var(li, iter_var) && is_idx_plus_one(ri, iter_var) {
+            match op {
+                ComparisonOperator::LessThan => (true, true),
+                ComparisonOperator::LessThanOrEqual => (true, false),
+                ComparisonOperator::GreaterThan => (false, true),
+                ComparisonOperator::GreaterThanOrEqual => (false, false),
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        order = Some(crate::path_match::StepOrder {
+            column: lc.to_string(),
+            ascending,
+            strict,
+            max_span: None,
+        });
+        break;
+    }
+
+    let mut order = order?;
+    // Attach a matching monotonic span bound if present.
+    for conjunct in &conjuncts {
+        let BooleanExpression::Comparison {
+            left,
+            operator: op,
+            right,
+        } = conjunct
+        else {
+            continue;
+        };
+        let (diff, bound_expr, strict) = match op {
+            ComparisonOperator::LessThan => (left, right, true),
+            ComparisonOperator::LessThanOrEqual => (left, right, false),
+            _ => continue,
+        };
+        let ValueExpression::Literal(PropertyValue::Integer(bound)) = bound_expr else {
+            continue;
+        };
+        if *bound < 0 {
+            continue;
+        }
+        let ValueExpression::Arithmetic {
+            left: end_expr,
+            operator: ArithmeticOperator::Subtract,
+            right: start_expr,
+        } = diff
+        else {
+            continue;
+        };
+        let (end_inner, end_ms) = unwrap_epoch_ms(end_expr);
+        let (start_inner, start_ms) = unwrap_epoch_ms(start_expr);
+        if end_ms != start_ms {
+            continue;
+        }
+        let (Some((ei, ec)), Some((si, sc))) = (
+            rel_prop(end_inner, path_var),
+            rel_prop(start_inner, path_var),
+        ) else {
+            continue;
+        };
+        if !ec.eq_ignore_ascii_case(&order.column) || !sc.eq_ignore_ascii_case(&order.column) {
+            continue;
+        }
+        let matches_dir = if order.ascending {
+            is_len_minus(ei, 1) && is_int(si, 0)
+        } else {
+            is_int(ei, 0) && is_len_minus(si, 1)
+        };
+        if matches_dir {
+            order.max_span = Some((*bound, strict, end_ms));
+            break;
+        }
+    }
+    Some(order)
 }
 
 /// Merge a per-branch label map (`node_lists` or `path_labels`), keeping only entries
@@ -5886,5 +6121,65 @@ mod tests {
             panic!("expected Union over Post and Comment branches: {plan:?}");
         };
         assert_eq!(inputs.len(), 2, "{plan:?}");
+    }
+
+    #[test]
+    fn path_step_order_extracts_monotonic_and_span_predicates() {
+        let ast = parse_cypher_query(
+            "MATCH p = (a:Account)-[:Transfer*2..4]->(b:Account) \
+             WHERE all(e IN relationships(p) WHERE e.amount >= 15000.0) \
+               AND all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+               AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) < 86400000 \
+             RETURN count(*) AS n",
+        )
+        .unwrap();
+        let ReadingClause::Match(m) = &ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let GraphPattern::Path(path) = &m.patterns[0] else {
+            panic!("expected Path");
+        };
+        let filter = &ast.where_clause.as_ref().unwrap().expression;
+        let order = path_step_order(path, filter).expect("expected StepOrder");
+        assert_eq!(order.column, "ts");
+        assert!(order.ascending);
+        assert!(order.strict);
+        assert_eq!(order.max_span, Some((86_400_000, true, true)));
+
+        // Descending inclusive without span bound.
+        let desc_ast = parse_cypher_query(
+            "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+             WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts <= relationships(p)[i].ts) \
+             RETURN count(*) AS n",
+        )
+        .unwrap();
+        let ReadingClause::Match(dm) = &desc_ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let GraphPattern::Path(dpath) = &dm.patterns[0] else {
+            panic!("expected Path");
+        };
+        let dorder =
+            path_step_order(dpath, &desc_ast.where_clause.as_ref().unwrap().expression).unwrap();
+        assert!(!dorder.ascending);
+        assert!(!dorder.strict);
+        assert_eq!(dorder.max_span, None);
+
+        // Non-monotonic predicate falls back to None.
+        let non_mono = parse_cypher_query(
+            "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+             WHERE to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) < 86400000 \
+             RETURN count(*) AS n",
+        )
+        .unwrap();
+        let ReadingClause::Match(nm) = &non_mono.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let GraphPattern::Path(npath) = &nm.patterns[0] else {
+            panic!("expected Path");
+        };
+        assert!(
+            path_step_order(npath, &non_mono.where_clause.as_ref().unwrap().expression).is_none()
+        );
     }
 }
