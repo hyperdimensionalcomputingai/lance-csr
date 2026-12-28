@@ -481,8 +481,15 @@ impl PatternGraph {
             edges: Vec::new(),
         };
         for pattern in patterns {
-            let GraphPattern::Path(path) = pattern else {
-                return None;
+            let path = match pattern {
+                GraphPattern::Node(node) => {
+                    if node.variable.is_none() || node.labels.len() > 1 {
+                        return None;
+                    }
+                    graph.add_node(node)?;
+                    continue;
+                }
+                GraphPattern::Path(path) => path,
             };
             let mut from = graph.add_node(&path.start_node)?;
             for segment in &path.segments {

@@ -851,8 +851,38 @@ impl<'a> LogicalPlanner<'a> {
             plan = Some(LogicalOperator::SingleRow);
         }
 
-        for clause in reading_clauses {
-            plan = Some(self.plan_reading_clause_with_base(plan, clause, filter)?);
+        let mut i = 0;
+        while i < reading_clauses.len() {
+            if let ReadingClause::Match(first) = &reading_clauses[i] {
+                if !first.optional && first.where_clause.is_none() {
+                    let mut j = i + 1;
+                    while j < reading_clauses.len() {
+                        match &reading_clauses[j] {
+                            ReadingClause::Match(next)
+                                if !next.optional && next.where_clause.is_none() =>
+                            {
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if j > i + 1 {
+                        let reordered =
+                            reorder_match_clauses(&reading_clauses[i..j], filter, self.config);
+                        for clause in reordered {
+                            plan = Some(self.plan_reading_clause_with_base(
+                                plan,
+                                &ReadingClause::Match(clause),
+                                filter,
+                            )?);
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            plan = Some(self.plan_reading_clause_with_base(plan, &reading_clauses[i], filter)?);
+            i += 1;
         }
 
         plan.ok_or_else(|| GraphError::PlanError {
@@ -3253,6 +3283,259 @@ impl<'a> LogicalPlanner<'a> {
 
         Ok(plan)
     }
+}
+
+/// Reorder a maximal run of consecutive non-optional `MATCH` clauses (without inline `WHERE`)
+/// while keeping every clause separate, preserving openCypher's per-clause edge uniqueness.
+///
+/// Redundant bare node clauses `(x:L)` whose variable already appears in a path clause have
+/// their label and inline properties folded into that variable's mentions in the run.
+fn reorder_match_clauses(
+    run: &[ReadingClause],
+    filter: Option<&BooleanExpression>,
+    config: &GraphConfig,
+) -> Vec<MatchClause> {
+    let mut clauses: Vec<MatchClause> = run
+        .iter()
+        .map(|c| match c {
+            ReadingClause::Match(m) => m.clone(),
+            _ => unreachable!("run contains only Match clauses"),
+        })
+        .collect();
+    // Bail out if any clause uses shortestPath, named paths, or variable-length hops.
+    let eligible = clauses.iter().all(|c| {
+        c.patterns.iter().all(|p| match p {
+            GraphPattern::Node(n) => n.variable.is_some() && n.labels.len() <= 1,
+            GraphPattern::Path(path) => {
+                path.variable.is_none()
+                    && path.shortest.is_none()
+                    && path
+                        .segments
+                        .iter()
+                        .all(|s| s.relationship.length.is_none())
+            }
+        })
+    });
+    if !eligible {
+        return clauses;
+    }
+
+    // Collect node variables appearing inside any path clause.
+    let mut path_vars: HashSet<String> = HashSet::new();
+    for c in &clauses {
+        for p in &c.patterns {
+            if let GraphPattern::Path(path) = p {
+                for n in std::iter::once(&path.start_node)
+                    .chain(path.segments.iter().map(|s| &s.end_node))
+                {
+                    if let Some(v) = &n.variable {
+                        path_vars.insert(v.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fold redundant bare node clauses `(x:L {k: v})` into path mentions of `x`.
+    let mut folded_labels: HashMap<String, Vec<String>> = HashMap::new();
+    let mut folded_props: HashMap<String, HashMap<String, PropertyValue>> = HashMap::new();
+    let mut kept_clauses = Vec::with_capacity(clauses.len());
+    for mut c in clauses.drain(..) {
+        let mut new_patterns = Vec::with_capacity(c.patterns.len());
+        let mut conflict = false;
+        for p in c.patterns.drain(..) {
+            if let GraphPattern::Node(ref n) = p {
+                if let Some(v) = &n.variable {
+                    let key = v.to_lowercase();
+                    if path_vars.contains(&key) {
+                        if !n.labels.is_empty() {
+                            if let Some(prev) = folded_labels.get(&key) {
+                                if prev != &n.labels {
+                                    conflict = true;
+                                }
+                            } else {
+                                folded_labels.insert(key.clone(), n.labels.clone());
+                            }
+                        }
+                        let entry = folded_props.entry(key).or_default();
+                        for (k, val) in &n.properties {
+                            if entry.contains_key(k) {
+                                conflict = true;
+                            } else {
+                                entry.insert(k.clone(), val.clone());
+                            }
+                        }
+                        if conflict {
+                            return run
+                                .iter()
+                                .map(|rc| match rc {
+                                    ReadingClause::Match(m) => m.clone(),
+                                    _ => unreachable!(),
+                                })
+                                .collect();
+                        }
+                        continue;
+                    }
+                }
+            }
+            new_patterns.push(p);
+        }
+        if !new_patterns.is_empty() {
+            c.patterns = new_patterns;
+            kept_clauses.push(c);
+        }
+    }
+    if !folded_labels.is_empty() || !folded_props.is_empty() {
+        let mut applied_props: HashSet<String> = HashSet::new();
+        for c in &mut kept_clauses {
+            for p in &mut c.patterns {
+                let nodes: Vec<&mut NodePattern> = match p {
+                    GraphPattern::Node(n) => vec![n],
+                    GraphPattern::Path(path) => std::iter::once(&mut path.start_node)
+                        .chain(path.segments.iter_mut().map(|s| &mut s.end_node))
+                        .collect(),
+                };
+                for n in nodes {
+                    let Some(v) = n.variable.as_ref() else {
+                        continue;
+                    };
+                    let key = v.to_lowercase();
+                    if n.labels.is_empty() {
+                        if let Some(ls) = folded_labels.get(&key) {
+                            n.labels = ls.clone();
+                        }
+                    }
+                    if !applied_props.contains(&key) {
+                        if let Some(props) = folded_props.get(&key) {
+                            for (k, val) in props {
+                                n.properties.entry(k.clone()).or_insert_with(|| val.clone());
+                            }
+                            applied_props.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also propagate explicit single labels across clauses so the chosen start clause
+    // has concrete labels for its variables (e.g. `person1:Person` on the KNOWS triangle).
+    let mut known_labels: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &kept_clauses {
+        for p in &c.patterns {
+            let nodes: Vec<&NodePattern> = match p {
+                GraphPattern::Node(n) => vec![n],
+                GraphPattern::Path(path) => std::iter::once(&path.start_node)
+                    .chain(path.segments.iter().map(|s| &s.end_node))
+                    .collect(),
+            };
+            for n in nodes {
+                if let Some(v) = &n.variable {
+                    if n.labels.len() == 1 {
+                        known_labels
+                            .entry(v.to_lowercase())
+                            .or_insert_with(|| n.labels.clone());
+                    }
+                }
+            }
+        }
+    }
+    for c in &mut kept_clauses {
+        for p in &mut c.patterns {
+            let nodes: Vec<&mut NodePattern> = match p {
+                GraphPattern::Node(n) => vec![n],
+                GraphPattern::Path(path) => std::iter::once(&mut path.start_node)
+                    .chain(path.segments.iter_mut().map(|s| &mut s.end_node))
+                    .collect(),
+            };
+            for n in nodes {
+                if n.labels.is_empty() {
+                    if let Some(v) = &n.variable {
+                        if let Some(ls) = known_labels.get(&v.to_lowercase()) {
+                            n.labels = ls.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if kept_clauses.len() <= 1 {
+        return kept_clauses;
+    }
+
+    // Score each clause: (vars, has_cycle, has_filter_or_inline_prop).
+    let stats: Vec<(HashSet<String>, bool, bool)> = kept_clauses
+        .iter()
+        .map(|c| {
+            let mut vars = HashSet::new();
+            let mut anon_nodes = 0usize;
+            let mut edges = 0usize;
+            let mut selective = false;
+            for p in &c.patterns {
+                let nodes: Vec<&NodePattern> = match p {
+                    GraphPattern::Node(n) => vec![n],
+                    GraphPattern::Path(path) => {
+                        edges += path.segments.len();
+                        std::iter::once(&path.start_node)
+                            .chain(path.segments.iter().map(|s| &s.end_node))
+                            .collect()
+                    }
+                };
+                for n in nodes {
+                    if !n.properties.is_empty() {
+                        selective = true;
+                    }
+                    if let Some(v) = &n.variable {
+                        vars.insert(v.to_lowercase());
+                        if let Some(f) = filter {
+                            if crate::pattern_order::conjuncts_on(f, v).is_some() {
+                                selective = true;
+                            }
+                        }
+                    } else {
+                        anon_nodes += 1;
+                    }
+                }
+            }
+            let _ = config;
+            // For a connected component, edges >= total distinct nodes guarantees at least one cycle.
+            let has_cycle = edges >= vars.len() + anon_nodes && edges > 0;
+            (vars, has_cycle, selective)
+        })
+        .collect();
+
+    // Start with the most selective clause; break ties by preferring cyclic clauses.
+    let first_idx = (0..kept_clauses.len())
+        .max_by_key(|&i| (stats[i].2, stats[i].1, std::cmp::Reverse(i)))
+        .unwrap_or(0);
+    let mut order = Vec::with_capacity(kept_clauses.len());
+    let mut used = vec![false; kept_clauses.len()];
+    used[first_idx] = true;
+    order.push(first_idx);
+    let mut bound = stats[first_idx].0.clone();
+
+    while order.len() < kept_clauses.len() {
+        let next = (0..kept_clauses.len())
+            .filter(|&i| !used[i])
+            .max_by_key(|&i| {
+                let shared = stats[i].0.intersection(&bound).count();
+                (
+                    shared >= 2,
+                    shared > 0,
+                    stats[i].1,
+                    stats[i].2,
+                    std::cmp::Reverse(i),
+                )
+            })
+            .expect("remaining clause exists");
+        used[next] = true;
+        order.push(next);
+        bound.extend(stats[next].0.iter().cloned());
+    }
+    let mut slots: Vec<Option<MatchClause>> = kept_clauses.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| slots[i].take().unwrap())
+        .collect()
 }
 
 /// Whether `query` reads a node or relationship variable whole (`RETURN a`, `collect(r)`)
