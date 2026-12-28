@@ -4069,6 +4069,58 @@ mod tests {
                      RETURN count(*) AS paths";
         let batch = engine.execute(query, HashMap::new()).await.unwrap();
         assert_eq!(int_column(&batch, "paths"), vec![4]);
+
+        // Sub-millisecond boundary with `<=`: to_epoch_ms(86_400_000_999 us) - to_epoch_ms(0 us)
+        // is 86_400_000 <= 86_400_000, so the pruning slack must NOT drop the path.
+        let subms_accounts = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let subms_transfers = RecordBatch::try_from_iter([
+            (
+                "src",
+                Arc::new(Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "dst",
+                Arc::new(Int64Array::from(vec![2, 3])) as arrow_array::ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(0),
+                    Some(86_400_000_999),
+                ])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut subms_sources = HashMap::new();
+        subms_sources.insert(
+            "Account".to_string(),
+            EngineSource::from_batches(subms_accounts.schema(), vec![subms_accounts]),
+        );
+        subms_sources.insert(
+            "Transfer".to_string(),
+            EngineSource::from_batches(subms_transfers.schema(), vec![subms_transfers]),
+        );
+        let subms_cfg = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("Transfer", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let subms_engine = CypherEngine::new(subms_cfg, subms_sources, true)
+            .await
+            .unwrap();
+        let le_query = "MATCH p = (a:Account)-[:Transfer*2..2]->(b:Account) \
+                        WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                          AND to_epoch_ms(relationships(p)[length(p) - 1].ts) - to_epoch_ms(relationships(p)[0].ts) <= 86400000 \
+                        RETURN count(*) AS paths";
+        let subms_batch = subms_engine
+            .execute(le_query, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(int_column(&subms_batch, "paths"), vec![1]);
     }
 
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves

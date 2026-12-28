@@ -201,14 +201,19 @@ fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStep
         None => None,
         Some((bound, strict, false)) => Some((bound, strict)),
         Some((bound, strict, true)) => {
-            let scaled = match unit?? {
-                TimeUnit::Second if bound % 1_000 == 0 => bound / 1_000,
+            // `to_epoch_ms` truncates toward zero, so two timestamps can differ by up to
+            // almost 2 ms more than their truncated difference (e.g. across 0 or sub-ms
+            // `<=` boundaries). Keep exact units for monotonicity and add safe slack to
+            // the pruning bound; the enclosing WHERE still enforces the exact cutoff.
+            let slack = if strict { 1 } else { 2 };
+            let (scaled, kept_strict) = match unit?? {
+                TimeUnit::Second if bound % 1_000 == 0 => (bound / 1_000, strict),
                 TimeUnit::Second => return None,
-                TimeUnit::Millisecond => bound,
-                TimeUnit::Microsecond => bound.checked_mul(1_000)?,
-                TimeUnit::Nanosecond => bound.checked_mul(1_000_000)?,
+                TimeUnit::Millisecond => (bound, strict),
+                TimeUnit::Microsecond => (bound.checked_add(slack)?.checked_mul(1_000)?, true),
+                TimeUnit::Nanosecond => (bound.checked_add(slack)?.checked_mul(1_000_000)?, true),
             };
-            Some((scaled, strict))
+            Some((scaled, kept_strict))
         }
     };
     Some(ResolvedStepOrder {
@@ -675,6 +680,8 @@ enum ReadyMode {
         node_keys: Int64Array,
         /// Optional monotonic/span ordering checked during DFS walk.
         step_order: Option<ResolvedStepOrder>,
+        /// Per relationship kind, adaptive cache for the step-order column.
+        order_states: Vec<Arc<crate::csr_expand::EdgeOrderState>>,
     },
     Inventory {
         edges_allowed: Vec<Option<BooleanArray>>,
@@ -1180,12 +1187,14 @@ impl Ready {
                 .column(1)
                 .as_primitive::<arrow::datatypes::Int64Type>()
                 .clone();
+            let order_states = (0..spec.edges.len()).map(|_| Arc::default()).collect();
             ReadyMode::Csr {
                 hops,
                 edge_type,
                 edge_fields,
                 node_keys,
                 step_order,
+                order_states,
             }
         } else {
             let edges_allowed = predicates[spec.bindings.len()..]
@@ -1316,6 +1325,7 @@ async fn csr_candidates(
         hops,
         node_keys,
         step_order,
+        order_states,
         ..
     } = &graph.mode
     else {
@@ -1378,14 +1388,23 @@ async fn csr_candidates(
                 continue;
             }
             let rows = spec.rows(hop.kind);
-            let cols = rows
-                .take(&passing_rows, &[order.col_indices[hop.kind]])
+            let vals = order_states[hop.kind]
+                .values(
+                    rows,
+                    order.col_indices[hop.kind],
+                    &passing_rows,
+                    mask_after(rows, &hop.neighbors),
+                    |arr| extract_order_values(arr, order.is_epoch_ms),
+                )
                 .await
                 .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-            let vals = cols
-                .first()
-                .and_then(|arr| extract_order_values(arr, order.is_epoch_ms))
-                .unwrap_or_else(|| vec![None; passing_rows.len()]);
+            if vals.len() != passing_rows.len() {
+                return datafusion::common::internal_err!(
+                    "step order column length mismatch: {} != {}",
+                    vals.len(),
+                    passing_rows.len()
+                );
+            }
             order_values.extend(vals);
         } else {
             order_values.resize(candidates.len(), None);

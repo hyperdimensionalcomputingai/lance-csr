@@ -4066,13 +4066,16 @@ fn path_step_order(
         let ValueExpression::ScalarFunction { name, args } = base.as_ref() else {
             return None;
         };
+        if name != "__index" || args.len() != 2 {
+            return None;
+        }
         let is_rels = matches!(
             &args[0],
             ValueExpression::ScalarFunction { name, args }
                 if name.eq_ignore_ascii_case("relationships")
                     && matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(path_var))
         );
-        if name != "__index" || args.len() != 2 || !is_rels {
+        if !is_rels {
             return None;
         }
         Some((&args[1], field.as_str()))
@@ -6180,6 +6183,27 @@ mod tests {
         };
         assert!(
             path_step_order(npath, &non_mono.where_clause.as_ref().unwrap().expression).is_none()
+        );
+
+        // Zero-arg scalar function followed by field access must not panic in rel_prop.
+        let zero_arg = parse_cypher_query(
+            "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+             WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+               AND date().year < 3000 \
+             RETURN count(*) AS n",
+        )
+        .unwrap();
+        let ReadingClause::Match(zm) = &zero_arg.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let GraphPattern::Path(zpath) = &zm.patterns[0] else {
+            panic!("expected Path");
+        };
+        assert_eq!(
+            path_step_order(zpath, &zero_arg.where_clause.as_ref().unwrap().expression)
+                .unwrap()
+                .max_span,
+            None
         );
     }
 }
