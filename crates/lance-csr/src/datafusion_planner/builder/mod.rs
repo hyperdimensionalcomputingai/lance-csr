@@ -87,7 +87,6 @@ impl DataFusionPlanner {
                 relationship_variable,
                 properties,
                 target_properties,
-                edge_occurrence,
             } => self.build_expand(
                 ctx,
                 input,
@@ -99,7 +98,6 @@ impl DataFusionPlanner {
                 relationship_variable.as_deref(),
                 properties,
                 target_properties,
-                edge_occurrence.as_deref(),
             ),
             LogicalOperator::VariableLengthExpand {
                 input,

@@ -204,7 +204,6 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
         let pred = BooleanExpression::Exists(PropertyRef {
             variable: "r".into(),
@@ -240,7 +239,6 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
         let filter = LogicalOperator::Filter {
             input: Box::new(expand),

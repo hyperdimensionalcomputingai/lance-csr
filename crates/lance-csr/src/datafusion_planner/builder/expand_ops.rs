@@ -38,7 +38,6 @@ impl DataFusionPlanner {
         relationship_variable: Option<&str>,
         relationship_properties: &HashMap<String, crate::ast::PropertyValue>,
         target_properties: &HashMap<String, crate::ast::PropertyValue>,
-        edge_occurrence: Option<&str>,
     ) -> Result<LogicalPlan> {
         let left_plan = self.build_operator(ctx, input)?;
         let plan = self.expand_plan(
@@ -53,7 +52,6 @@ impl DataFusionPlanner {
             relationship_variable,
             relationship_properties,
             target_properties,
-            edge_occurrence,
         )?;
         self.with_relationship_type(ctx, plan, relationship_variable, relationship_types)
     }
@@ -133,7 +131,6 @@ impl DataFusionPlanner {
         relationship_variable: Option<&str>,
         relationship_properties: &HashMap<String, crate::ast::PropertyValue>,
         target_properties: &HashMap<String, crate::ast::PropertyValue>,
-        edge_occurrence: Option<&str>,
     ) -> Result<LogicalPlan> {
         // Get the unique relationship instance for this expand operation
         let Some(cat) = &self.catalog else {
@@ -239,13 +236,7 @@ impl DataFusionPlanner {
                 .schema()
                 .field_with_unqualified_name(&bound_target)
                 .is_ok_and(|f| crate::csr_expand::is_supported_id_type(f.data_type()));
-        let occurrence_source = if edge_occurrence.is_some() {
-            cat.relationship_occurrence_source(rel_map.table_name())?
-        } else {
-            None
-        };
-        let csr_plan = if csr_eligible && (edge_occurrence.is_none() || occurrence_source.is_some())
-        {
+        let csr_plan = if csr_eligible {
             self.try_build_csr_expand(
                 &left_plan,
                 &rel_instance.alias,
@@ -255,7 +246,7 @@ impl DataFusionPlanner {
                 direction,
                 target_lookup,
                 relationship_variable.is_some(),
-                edge_occurrence,
+                None,
             )?
         } else {
             None
@@ -267,36 +258,14 @@ impl DataFusionPlanner {
             Some(plan) if closing => return Self::with_closing_column(plan, bound_target),
             Some(plan) => LogicalPlanBuilder::from(plan),
             None => {
-                let (scan_source, stored) = match occurrence_source {
-                    Some((source, id)) => (source, Some(id)),
-                    None => (rel_source, None),
-                };
-                let identity = edge_occurrence.map(|output| {
-                    let filter_fields = if stored.is_none() {
-                        ctx.analysis
-                            .rel_filter_fields
-                            .get(&rel_instance.rel_type.to_lowercase())
-                            .map(|keys| keys.iter().cloned().collect())
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    (output, stored, filter_fields)
-                });
                 // Build relationship scan with qualified columns and property filters
                 let rel_scan = self.build_relationship_scan(
                     &rel_instance,
-                    scan_source,
+                    rel_source,
                     relationship_properties,
                     rel_map,
                     direction,
-                    identity.as_ref().map(|(output, stored, filter_fields)| {
-                        crate::datafusion_planner::scan_ops::TrailIdentity {
-                            output,
-                            stored: stored.as_deref(),
-                            filter_fields: filter_fields.clone(),
-                        }
-                    }),
+                    None,
                 )?;
 
                 // Join source node with relationship
@@ -1074,7 +1043,6 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
         let project = LogicalOperator::Project {
             input: Box::new(expand),

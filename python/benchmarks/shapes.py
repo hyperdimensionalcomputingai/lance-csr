@@ -975,13 +975,13 @@ def groups(meta: dict) -> list[dict]:
                 q(
                     "tri_cheap_first",
                     "MATCH (a:Account)-[:S]->(c:Account), (c)-[:T]->(b:Account), "
-                    "(a)-[:T]->(b) RETURN count(*) AS n",
+                    "(a)-[:T]->(b) WHERE a.id <> c.id RETURN count(*) AS n",
                     check="unfiltered_tri",
                 ),
                 q(
                     "tri_hub_first",
                     "MATCH (a:Account)-[:T]->(b:Account), (b)<-[:T]-(c:Account), "
-                    "(c)<-[:S]-(a) RETURN count(*) AS n",
+                    "(c)<-[:S]-(a) WHERE a.id <> c.id RETURN count(*) AS n",
                     check="unfiltered_tri",
                 ),
                 q(

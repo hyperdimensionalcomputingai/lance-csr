@@ -163,7 +163,6 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
 
         let vars = planner.extract_variables(&expand);
@@ -204,7 +203,6 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
 
         // Right pattern: (b)-[r2]->(c)
@@ -223,7 +221,6 @@ mod tests {
             relationship_variable: Some("r2".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
 
         let join_plan = LogicalOperator::Join {

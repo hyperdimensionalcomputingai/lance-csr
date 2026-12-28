@@ -22,10 +22,6 @@ pub struct QueryAnalysis {
 
     /// All datasets required for this query
     pub required_datasets: HashSet<String>,
-
-    /// Sorted inline property keys read by colliding `Expand` hops of each relationship
-    /// type, used to order `row_number()` deterministically when a catalog has no row IDs.
-    pub rel_filter_fields: HashMap<String, std::collections::BTreeSet<String>>,
 }
 
 /// Represents a single relationship expansion with a unique instance ID
@@ -378,8 +374,6 @@ fn analyze_operator(
             relationship_types,
             direction,
             relationship_variable,
-            properties,
-            edge_occurrence,
             ..
         } => {
             // Recursively analyze input first
@@ -392,13 +386,6 @@ fn analyze_operator(
 
             // Assign unique instance ID for this relationship
             if let Some(rel_type) = relationship_types.first() {
-                if edge_occurrence.is_some() && !properties.is_empty() {
-                    let fields = analysis
-                        .rel_filter_fields
-                        .entry(rel_type.to_lowercase())
-                        .or_default();
-                    fields.extend(properties.keys().map(|k| k.to_ascii_lowercase()));
-                }
                 let instance_id = rel_counter
                     .entry(rel_type.clone())
                     .and_modify(|c| *c += 1)
@@ -577,7 +564,6 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
 
         let cfg = crate::config::GraphConfig::builder()
@@ -618,7 +604,6 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
         let expand2 = LogicalOperator::Expand {
             input: Box::new(expand1),
@@ -630,7 +615,6 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
 
         let cfg = crate::config::GraphConfig::builder()
@@ -665,7 +649,6 @@ mod tests {
             relationship_variable: Some(variable.to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
         let union = || LogicalOperator::Union {
             inputs: ["X", "Y"]
@@ -771,7 +754,6 @@ mod tests {
             var_to_label: HashMap::new(),
             relationship_instances: instances,
             required_datasets: HashSet::new(),
-            rel_filter_fields: HashMap::new(),
         };
 
         let mut ctx = PlanningContext::new(&analysis);

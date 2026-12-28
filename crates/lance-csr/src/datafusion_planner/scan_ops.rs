@@ -402,7 +402,7 @@ impl DataFusionPlanner {
     }
 
     /// The physical names of a relationship's source and target id columns.
-    pub(super) fn endpoint_columns(
+    fn endpoint_columns(
         rel_schema: &arrow_schema::SchemaRef,
         rel_map: &RelationshipMapping,
     ) -> Result<(String, String)> {
@@ -743,7 +743,6 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
-            edge_occurrence: None,
         };
 
         // An unknown type is an error that names it, not a hop that is dropped.
