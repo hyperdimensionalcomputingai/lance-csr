@@ -1740,15 +1740,17 @@ impl CypherEngine {
         }
         let parsed = self.parse(query, parameters.clone(), &state, true)?;
         if let Some(parameter_types) = key {
-            if let Ok(Some((physical, entity_columns))) = parsed
+            if let Ok(Some((physical, entity_columns, cacheable))) = parsed
                 .compile_cacheable_physical_plan(state.catalog.clone(), state.context.clone())
                 .await
             {
-                state.physical_plans.insert(
-                    query,
-                    parameter_types,
-                    (physical.clone(), entity_columns.clone()),
-                );
+                if cacheable {
+                    state.physical_plans.insert(
+                        query,
+                        parameter_types,
+                        (physical.clone(), entity_columns.clone()),
+                    );
+                }
                 let task_ctx =
                     crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
                 return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
@@ -1895,6 +1897,7 @@ impl CypherEngine {
             .filter_map(|(name, value)| Some((name.clone(), crate::query::scalar_value(value)?)))
             .collect();
         let plan = crate::query::bind_plan_parameters(plan, values, refresh_sources)?;
+        let ctx = crate::query::session_context_with_params(ctx, &params);
         Ok(crate::query::planned_dataframe(ctx, plan))
     }
 
@@ -2886,6 +2889,16 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(batch.num_rows(), 1);
+            assert!(
+                engine
+                    .snapshot()
+                    .physical_plans
+                    .0
+                    .lock()
+                    .unwrap()
+                    .is_empty(),
+                "nested-loop join plans must not be cached"
+            );
         }
     }
 
@@ -3823,6 +3836,40 @@ mod tests {
             .is_err());
         sql_engine.checkout_latest().await.unwrap();
         assert_eq!(cached(), 0);
+    }
+
+    /// `GRAPH_TABLE` `{id: $start}` uses `ParamRowExec` + `NodeLookupExec`, so `execute`,
+    /// `execute_stream`, and `explain_analyze` must all attach `QueryParams` to the SQL context.
+    #[tokio::test]
+    async fn sql_graph_table_pk_lookup_binds_params_across_sql_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(lance_graph_engine(dir.path(), true).await);
+        let sql_engine = SqlEngine::from_engine(engine);
+        let sql = "SELECT g.b FROM GRAPH_TABLE (
+                       MATCH (a:Person {id: $start})-[:KNOWS]->(b:Person)
+                       COLUMNS (b.id AS b)
+                   ) g ORDER BY g.b";
+        for (start, expected) in [(1, vec![2, 4]), (2, vec![3, 5]), (999, vec![])] {
+            let values = params(&[("start", start.into())]);
+            let batch = sql_engine.execute(sql, values.clone()).await.unwrap();
+            assert_eq!(int_column(&batch, "b"), expected);
+
+            let batches: Vec<RecordBatch> = sql_engine
+                .execute_stream(sql, values.clone())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let streamed: Vec<i64> = batches.iter().flat_map(|b| int_column(b, "b")).collect();
+            assert_eq!(streamed, expected);
+
+            let analyzed = sql_engine.explain_analyze(sql, values).await.unwrap();
+            assert!(
+                analyzed.contains("ParamRowExec") && analyzed.contains("NodeLookupExec"),
+                "{analyzed}"
+            );
+        }
     }
 
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves

@@ -999,6 +999,9 @@ impl DataFusionPlanner {
             } else {
                 (hop.target, hop.source)
             };
+            if x == m {
+                continue;
+            }
             if !at_root && self.start_is_anchored(ctx, x, target_properties, &predicates) {
                 continue;
             }
@@ -1110,7 +1113,7 @@ impl DataFusionPlanner {
                 let hop_plan = self.build_operator(ctx, &wrap_filter(hop, far))?;
                 let Some(plan) = CsrExpandNode::degrees_on_rows(&hop_plan, "__n0", "__s0") else {
                     ctx.relationship_instance_idx = saved;
-                    return Ok(None);
+                    continue;
                 };
                 plan
             };

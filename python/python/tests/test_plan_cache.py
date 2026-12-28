@@ -185,4 +185,8 @@ def test_id_lookup_out_of_range_for_key_type_matches_nothing():
         literal = f"MATCH (p:Person) WHERE p.id = {value} RETURN p.age AS age"
         assert engine.execute(literal).to_pylist() == expected
     assert "NodeLookupExec" in engine.explain(query, {"id": 2})
-    engine.explain(query, {"id": 2**40})
+    # explain() substitutes the literal parameter, so out-of-range Int64 values
+    # skip NodeLookupExec.
+    assert "NodeLookupExec" not in engine.explain(query, {"id": 2**40})
+    literal_oob = f"MATCH (p:Person) WHERE p.id = {2**40} RETURN p.age AS age"
+    assert "NodeLookupExec" not in engine.explain(literal_oob)

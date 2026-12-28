@@ -286,7 +286,7 @@ fn physical_plan_is_cacheable(
     cacheable
 }
 
-fn session_context_with_params(
+pub(crate) fn session_context_with_params(
     ctx: datafusion::execution::context::SessionContext,
     parameters: &HashMap<String, serde_json::Value>,
 ) -> datafusion::execution::context::SessionContext {
@@ -1017,9 +1017,14 @@ impl CypherQuery {
     ///     .with_config(config);
     /// let result = query.execute_with_catalog_and_context(Arc::new(catalog), ctx).await?;
     /// ```
-    /// Compile a cached physical plan when this query's logical template has no
-    /// remaining `Expr::Placeholder`s (all parameters absorbed into `ParamRowNode` or none)
-    /// and no mutable `PathMatch` caches.
+    /// Compile a physical plan from this query's logical template when it has no remaining
+    /// `Expr::Placeholder`s (all parameters absorbed into `ParamRowNode` or none) and no
+    /// mutable `PathMatch` caches. The returned `bool` indicates whether the plan may be
+    /// stored in the snapshot's `physical_plans` cache; when `false`, the caller should
+    /// still execute the compiled plan directly to avoid planning it twice.
+    ///
+    /// Returns `None` when a caller execution deadline is active and the plan contains
+    /// nested-loop or cross joins (which must be wrapped with `deadline::context`).
     #[doc(hidden)]
     pub async fn compile_cacheable_physical_plan(
         &self,
@@ -1029,6 +1034,7 @@ impl CypherQuery {
         Option<(
             Arc<dyn datafusion::physical_plan::ExecutionPlan>,
             EntityColumns,
+            bool,
         )>,
     > {
         let Some(template) = &self.cached_plan else {
@@ -1048,10 +1054,11 @@ impl CypherQuery {
                 message: format!("Failed to plan query results: {e}"),
                 location: snafu::Location::new(file!(), line!(), column!()),
             })?;
-        if !physical_plan_is_cacheable(&physical) {
+        let cacheable = physical_plan_is_cacheable(&physical);
+        if !cacheable && deadline::has_deadline() {
             return Ok(None);
         }
-        Ok(Some((physical, template.entity_columns.clone())))
+        Ok(Some((physical, template.entity_columns.clone(), cacheable)))
     }
 
     pub async fn execute_with_catalog_and_context(
