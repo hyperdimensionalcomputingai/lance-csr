@@ -1282,8 +1282,10 @@ pub(super) async fn materialize(
             .copied()
             .filter(|&c| c != id_index && !reused.iter().any(|(column, _)| *column == c))
             .collect();
-        // Once the filter scans, survivors can span many scattered batches even
-        // below 1/8 of the table. Use the same two-batch limit as edge output.
+        // Once the filter scans, use the edge output threshold to bound scattered reads.
+        // shortcut: this counts survivors, not takes. Just below two batches, many
+        // small takes made one query 4.5x slower on 200K accounts. Revisit across table sizes
+        // and column widths if this range matters.
         let output_after = if scans.filter.0.get().is_some_and(Option::is_some) {
             scan_after.min(scattered_after)
         } else {

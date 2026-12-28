@@ -588,6 +588,8 @@ impl NodeRows {
 
 /// Byte budget shared by a hop's target scans, matching [`EDGE_SCAN_BYTES`].
 /// Past it, chunks fall back to per-batch `take_rows` instead of caching whole columns.
+// Each scan maps row IDs to its own batch boundaries. On large tables the
+// second map can push a broad projection over budget even if one scan would fit.
 pub(super) const TARGET_SCAN_BYTES: usize = EDGE_SCAN_BYTES as usize;
 
 /// A target table's columns read once, sequentially, for a hop that fetches a large

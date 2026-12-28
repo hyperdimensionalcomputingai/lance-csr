@@ -1203,10 +1203,13 @@ async fn target_columns_read_once_match_fetches_by_row_id() {
             .unwrap()
             .unwrap();
         let scanned = rows.scan_columns(&[1, 2], 0).await.unwrap().unwrap();
-        // A prior filter scan leaves one byte too little for the output scan.
-        let reserved = storage::TARGET_SCAN_BYTES - scanned.bytes + 1;
-        assert!(rows
-            .scan_columns(&[1, 2], reserved)
+        // Simulate a filter that used the budget without allocating 256 MiB.
+        let mut names = rows.scan_columns(&[1], 0).await.unwrap().unwrap();
+        names.bytes = storage::TARGET_SCAN_BYTES;
+        let filter = TargetScanState::default();
+        assert!(filter.0.value.set(Some(Arc::new(names))).is_ok());
+        assert!(TargetScanState::default()
+            .read_once(&rows, &[2], 1, 1, Some(&filter))
             .await
             .unwrap()
             .is_none());

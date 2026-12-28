@@ -619,7 +619,8 @@ def test_target_filter_runs_before_the_take(datasets):
 
 
 def test_lazy_target_filter_across_scan_thresholds(tmp_path):
-    # One hub spans several batches. A broad filter also scans the names.
+    # One hub spans several batches. A broad filter crosses the regular
+    # scan threshold for names. The Rust test covers the two-batch limit.
     n = 10_000
     people = pa.table(
         {"id": range(n), "age": range(n), "name": [str(i) for i in range(n)]}
