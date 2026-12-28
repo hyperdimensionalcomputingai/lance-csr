@@ -281,7 +281,9 @@ def extra_groups():
     def group(name, timed, cases, graph="multigraph"):
         queries = []
         for key, query, rows in cases:
-            queries.append({**q(key, query, graph), "expected": rows, "timed": timed})
+            params = {"target": 9} if key == "optional_rebind" else None
+            spec = q(key, query, graph, params=params)
+            queries.append({**spec, "expected": rows, "timed": timed})
         groups.append({"group": name, "headlines": [], "queries": queries})
 
     group(
@@ -973,13 +975,13 @@ def groups(meta: dict) -> list[dict]:
                 q(
                     "tri_cheap_first",
                     "MATCH (a:Account)-[:S]->(c:Account), (c)-[:T]->(b:Account), "
-                    "(a)-[:T]->(b) RETURN count(*) AS n",
+                    "(a)-[:T]->(b) WHERE a.id <> c.id RETURN count(*) AS n",
                     check="unfiltered_tri",
                 ),
                 q(
                     "tri_hub_first",
                     "MATCH (a:Account)-[:T]->(b:Account), (b)<-[:T]-(c:Account), "
-                    "(c)<-[:S]-(a) RETURN count(*) AS n",
+                    "(c)<-[:S]-(a) WHERE a.id <> c.id RETURN count(*) AS n",
                     check="unfiltered_tri",
                 ),
                 q(
@@ -1216,9 +1218,7 @@ def child(data: Path, mode: str, name: str, timed: bool = True) -> dict:
     meta = json.loads((data / "meta.json").read_text())
     spec = next(s for g in groups(meta) for s in g["queries"] if s["name"] == name)
     engine = engine_for(data, spec["graph"], mode, spec["csr"])
-    params = spec.get("params") or (
-        {"target": 9} if name == "optional_rebind" else None
-    )
+    params = spec.get("params")
     plan = (
         engine.explain(spec["cypher"], params)
         if params

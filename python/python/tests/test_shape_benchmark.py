@@ -41,8 +41,6 @@ def test_every_query_runs_and_phrasings_agree(graph, mode):
     assert results["tri_cheap_first"]["answer"] > 0
     assert results["chain_cheap_first"]["answer"] > 0
     assert results["extend_literal"]["rows"] > 0
-    assert results["sparse_node_10pct"]["rows"] == 1
-    assert results["hist_factorizable"]["rows"] == 1
     assert results["deg_match"]["rows"] > 0
     assert results["deg_optional"]["rows"] > 0
     assert results["deg_chained_opt"]["rows"] > 0
@@ -58,6 +56,19 @@ def test_every_query_runs_and_phrasings_agree(graph, mode):
         == 2 * per_pair
     )
 
+    engine = shapes.engine_for(graph, "account", mode, False)
+    specs_by_name = {
+        spec["name"]: spec for group in shapes.groups(meta) for spec in group["queries"]
+    }
+    for name in (
+        "sparse_node_01pct",
+        "sparse_rel_01pct",
+        "hist_factorizable",
+        "hist_rel_lt",
+    ):
+        table = shapes.execute_checked(engine, specs_by_name[name])
+        assert table.column(0)[0].as_py() > 0
+
     # Both type(r) phrasings can agree on the same wrong label. Get the labels from
     # the individual edge tables and compare the full rows, including duplicates.
     reference = " UNION ALL ".join(
@@ -65,7 +76,7 @@ def test_every_query_runs_and_phrasings_agree(graph, mode):
         f"RETURN a.id, b.id, '{kind}' AS kind"
         for kind in ("T", "S")
     )
-    expected = shapes.engine_for(graph, "account", mode, False).execute(reference)
+    expected = engine.execute(reference)
     assert set(expected.column("kind").to_pylist()) == {"T", "S"}
     assert results["hop_type_untyped"]["answer"] == shapes.answer(
         expected, {"count": False}

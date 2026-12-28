@@ -130,7 +130,7 @@ def translate(spec):
     if name in {"tri_cheap_first", "tri_hub_first"}:
         # Avoid Ladybug's triangle intersection collapsing parallel edges.
         return (
-            "MATCH (a:Account)-[:S]->(c)-[r:T]->(b) "
+            "MATCH (a:Account)-[:S]->(c)-[r:T]->(b) WHERE a.id<>c.id "
             "WITH a.id AS src,b.id AS dst,id(r) AS used "
             "MATCH (x:Account)-[s:T]->(y:Account) "
             "WHERE x.id=src AND y.id=dst AND id(s)<>used RETURN count(*)"
@@ -273,9 +273,7 @@ def cross_check(data, meta, record):
                     continue
                 name = spec["name"]
                 query = mappings[name]
-                params = spec.get("params") or (
-                    {"target": 9} if name == "optional_rebind" else {}
-                )
+                params = spec.get("params") or {}
                 context = dict(
                     name=name,
                     graph=spec["graph"],
