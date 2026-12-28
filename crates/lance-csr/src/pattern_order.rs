@@ -118,9 +118,9 @@ pub(crate) fn reorder_patterns(
     }
     let start_unfiltered = scores[start] == Selectivity::None;
     let (chosen_start, paths, order, orientation_changed) = if start_unfiltered {
-        if let (Some(fo), Some(cov), Some(nr)) = (fan_out, coverage, node_rows) {
-            if let Some((best_start, best_order)) = graph.cost_based_order(filter, fo, cov, nr) {
-                let (paths, orientation_changed) = graph.emit_order(best_start, &best_order, fo);
+        if let (Some(fan), Some(cov), Some(nr)) = (fan_out, coverage, node_rows) {
+            if let Some((best_start, best_order)) = graph.cost_based_order(filter, fan, cov, nr) {
+                let (paths, orientation_changed) = graph.emit_order(best_start, &best_order, fan);
                 (best_start, paths, best_order, orientation_changed)
             } else {
                 let (paths, order, orientation_changed) =
@@ -729,14 +729,14 @@ impl PatternGraph {
                     let e = &self.graph.edges[i];
                     let from_bound = bound.contains(e.from.as_str());
                     let to_bound = bound.contains(e.to.as_str());
-                    let (fo_t, fo_f, eff_t, eff_f) = self.edge_stats[i];
+                    let (fan_t, fan_f, eff_t, eff_f) = self.edge_stats[i];
                     used[i] = true;
                     order.push(i);
                     if from_bound && to_bound {
-                        let (list_len, dst) = if fo_t <= fo_f {
-                            (fo_t, e.to.as_str())
+                        let (list_len, dst) = if fan_t <= fan_f {
+                            (fan_t, e.to.as_str())
                         } else {
-                            (fo_f, e.from.as_str())
+                            (fan_f, e.from.as_str())
                         };
                         let dst_rows = self.rows_by_var[dst];
                         let sel = (list_len / dst_rows).clamp(1e-4, 1.0);
@@ -753,9 +753,12 @@ impl PatternGraph {
                         );
                     } else {
                         let (dst, mult) = if from_bound {
-                            (e.to.as_str(), if order.len() == 1 { eff_t } else { fo_t })
+                            (e.to.as_str(), if order.len() == 1 { eff_t } else { fan_t })
                         } else {
-                            (e.from.as_str(), if order.len() == 1 { eff_f } else { fo_f })
+                            (
+                                e.from.as_str(),
+                                if order.len() == 1 { eff_f } else { fan_f },
+                            )
                         };
                         let mut new_rows = rows * mult;
                         bound.insert(dst);
@@ -1676,7 +1679,7 @@ mod tests {
         // With node_rows, cost order keeps p1->m->p2 and closes with p2-knows-p1.
         let t3 = "MATCH (p1:Person)-[:likes]->(m:Post)-[:hasCreator]->(p2:Person)-[:knows]-(p1) \
                   RETURN count(*)";
-        let t3_fo: FanOut = [
+        let t3_fan_out: FanOut = [
             (("likes".to_string(), true), 40.96),
             (("likes".to_string(), false), 5.58),
             (("hascreator".to_string(), true), 1.0),
@@ -1697,17 +1700,17 @@ mod tests {
         let t3_rows: HashMap<String, usize> =
             [("person".to_string(), 1639), ("post".to_string(), 161074)].into();
         assert_eq!(
-            run(t3, &t3_fo, &t3_cov, None).as_deref(),
+            run(t3, &t3_fan_out, &t3_cov, None).as_deref(),
             Some("p1-p2,p1>m>p2")
         );
-        assert_eq!(run(t3, &t3_fo, &t3_cov, Some(&t3_rows)), None);
+        assert_eq!(run(t3, &t3_fan_out, &t3_cov, Some(&t3_rows)), None);
 
         // lsqb/q2 shape: with node_rows, starts at Post (0.62 -> 107k) with 1.0 fan-out hops
         // instead of Person -knows- Person -> Post (3.67M).
         let q2 = "MATCH (person1:Person)-[:knows]-(person2:Person), \
                   (person1)<-[:cCreator]-(comment:Comment)-[:replyOf]->(post:Post)-[:pCreator]->(person2) \
                   RETURN count(*)";
-        let q2_fo: FanOut = [
+        let q2_fan_out: FanOut = [
             (("knows".to_string(), true), 13.57),
             (("knows".to_string(), false), 12.91),
             (("ccreator".to_string(), true), 1.0),
@@ -1736,13 +1739,13 @@ mod tests {
         ]
         .into();
         assert_eq!(
-            run(q2, &q2_fo, &q2_cov, Some(&q2_rows)).as_deref(),
+            run(q2, &q2_fan_out, &q2_cov, Some(&q2_rows)).as_deref(),
             Some("post<comment>person1,post>person2-person1")
         );
 
         // Single-hop unfiltered patterns keep their written direction (avoid trading a
         // sequential scan for a random gather on the larger table).
         let one_hop = "MATCH (comment:Comment)-[:ccreator]->(p:Person) RETURN count(*)";
-        assert_eq!(run(one_hop, &q2_fo, &q2_cov, Some(&q2_rows)), None);
+        assert_eq!(run(one_hop, &q2_fan_out, &q2_cov, Some(&q2_rows)), None);
     }
 }
