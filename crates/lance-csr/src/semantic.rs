@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod types;
-use types::{arithmetic_operator, comparison_operator, ExpressionType};
+use types::{comparison_operator, ExpressionType};
 
 /// Semantic analyzer - validates and enriches the AST
 pub struct SemanticAnalyzer {
@@ -537,9 +537,9 @@ impl SemanticAnalyzer {
                 // Validate arity and known functions
                 match function_name.as_str() {
                     "tolower" | "lower" | "toupper" | "upper" | "abs" | "round" | "floor"
-                    | "ceil" | "sqrt" | "trim" | "ltrim" | "rtrim" | "reverse" | "last"
-                    | "tail" | "keys" | "labels" | "type" | "relationships" | "startnode"
-                    | "endnode" => {
+                    | "ceil" | "sqrt" | "ln" | "log10" | "exp" | "sin" | "cos" | "trim"
+                    | "ltrim" | "rtrim" | "reverse" | "last" | "tail" | "keys" | "labels"
+                    | "type" | "relationships" | "startnode" | "endnode" => {
                         if args.len() != 1 {
                             return Err(GraphError::PlanError {
                                 message: format!(
@@ -560,19 +560,27 @@ impl SemanticAnalyzer {
                     | "right"
                     | "split"
                     | "replace"
+                    | "atan2"
+                    | "pow"
+                    | "power"
                     | "__index"
                     | "__string_contains"
                     | "__string_starts_with"
-                    | "__string_ends_with" => {
+                    | "__string_ends_with"
+                    | "__string_regex" => {
                         let want = match function_name.as_str() {
                             "date_part"
                             | "__index"
                             | "left"
                             | "right"
                             | "split"
+                            | "atan2"
+                            | "pow"
+                            | "power"
                             | "__string_contains"
                             | "__string_starts_with"
-                            | "__string_ends_with" => 2,
+                            | "__string_ends_with"
+                            | "__string_regex" => 2,
                             "replace" => 3,
                             _ => 1,
                         };
@@ -802,7 +810,7 @@ impl SemanticAnalyzer {
                 // Validate arithmetic operands recursively
                 self.analyze_value_expression(left)?;
                 self.analyze_value_expression(right)?;
-                self.validate_binary(left, arithmetic_operator(operator), right)?;
+                self.validate_arithmetic(left, operator, right)?;
             }
             ValueExpression::VectorDistance { left, right, .. } => {
                 // Validate vector distance function arguments

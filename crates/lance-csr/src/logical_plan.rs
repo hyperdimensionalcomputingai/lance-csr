@@ -269,6 +269,7 @@ pub struct LogicalPlanner<'a> {
     config: &'a GraphConfig,
     fan_out: Option<&'a FanOut>,
     coverage: Option<&'a FanOut>,
+    node_rows: Option<&'a HashMap<String, usize>>,
     adjacency: Option<&'a crate::csr_expand::AdjacencyCatalog>,
     /// Mark columns created for EXISTS subqueries so far (names `__exists_<n>`).
     exists_marks: usize,
@@ -324,6 +325,7 @@ impl<'a> LogicalPlanner<'a> {
             config,
             fan_out: None,
             coverage: None,
+            node_rows: None,
             adjacency: None,
             exists_marks: 0,
             node_lists: HashMap::new(),
@@ -350,6 +352,13 @@ impl<'a> LogicalPlanner<'a> {
     /// `fan_out * coverage`.
     pub fn with_coverage(mut self, coverage: Option<&'a FanOut>) -> Self {
         self.coverage = coverage;
+        self
+    }
+
+    /// Use `node_rows` (lowercased label -> row count) for cost-based ordering of
+    /// unfiltered patterns.
+    pub(crate) fn with_node_rows(mut self, node_rows: Option<&'a HashMap<String, usize>>) -> Self {
+        self.node_rows = node_rows;
         self
     }
 
@@ -752,13 +761,25 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     fn plan_query(&mut self, query: &CypherQuery) -> Result<LogicalOperator> {
-        // Plan main MATCH clauses; the WHERE clause guides where traversal starts.
-        let where_expr = query.where_clause.as_ref().map(|w| &w.expression);
-        let mut plan = self.plan_reading_clauses(None, &query.reading_clauses, where_expr)?;
+        // Plan main MATCH clauses; promote top-level `var.id = lit|$param` conjuncts into
+        // the node's inline properties so `{id: x}` and `WHERE v.id = x` share one plan.
+        let promoted = promote_pk_equalities(
+            &query.reading_clauses,
+            query.where_clause.as_ref().map(|w| &w.expression),
+            self.config,
+        );
+        let (reading_clauses, where_expr) = match &promoted {
+            Some((clauses, expr)) => (clauses.as_slice(), expr.as_ref()),
+            None => (
+                query.reading_clauses.as_slice(),
+                query.where_clause.as_ref().map(|w| &w.expression),
+            ),
+        };
+        let mut plan = self.plan_reading_clauses(None, reading_clauses, where_expr)?;
 
         // Apply WHERE clause if present (before WITH)
-        if let Some(where_clause) = &query.where_clause {
-            plan = self.filter(plan, &where_clause.expression)?;
+        if let Some(where_expr) = where_expr {
+            plan = self.filter(plan, where_expr)?;
         }
 
         // Apply WITH clause if present (intermediate projection/aggregation)
@@ -825,6 +846,7 @@ impl<'a> LogicalPlanner<'a> {
             let mut planner = LogicalPlanner::new(self.config)
                 .with_fan_out(self.fan_out)
                 .with_coverage(self.coverage)
+                .with_node_rows(self.node_rows)
                 .with_adjacency(self.adjacency);
             planner.rich_paths = self.rich_paths;
             planner.wildcard_relationships = self.wildcard_relationships;
@@ -851,8 +873,37 @@ impl<'a> LogicalPlanner<'a> {
             plan = Some(LogicalOperator::SingleRow);
         }
 
-        for clause in reading_clauses {
-            plan = Some(self.plan_reading_clause_with_base(plan, clause, filter)?);
+        let mut i = 0;
+        while i < reading_clauses.len() {
+            if let ReadingClause::Match(first) = &reading_clauses[i] {
+                if !first.optional && first.where_clause.is_none() {
+                    let mut j = i + 1;
+                    while j < reading_clauses.len() {
+                        match &reading_clauses[j] {
+                            ReadingClause::Match(next)
+                                if !next.optional && next.where_clause.is_none() =>
+                            {
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if j > i + 1 {
+                        let reordered = reorder_match_clauses(&reading_clauses[i..j], filter);
+                        for clause in reordered {
+                            plan = Some(self.plan_reading_clause_with_base(
+                                plan,
+                                &ReadingClause::Match(clause),
+                                filter,
+                            )?);
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            plan = Some(self.plan_reading_clause_with_base(plan, &reading_clauses[i], filter)?);
+            i += 1;
         }
 
         plan.ok_or_else(|| GraphError::PlanError {
@@ -1178,6 +1229,7 @@ impl<'a> LogicalPlanner<'a> {
                     self.config,
                     self.fan_out,
                     self.coverage,
+                    self.node_rows,
                 )
             })
             .flatten();
@@ -2189,10 +2241,27 @@ impl<'a> LogicalPlanner<'a> {
         }
         let mut keys = Vec::with_capacity(shared.len());
         for var in &shared {
-            let label = &self.variables[var];
-            let mapping = self.config.get_node_mapping(label).ok_or_else(|| {
-                unsupported(&format!("from '{var}', whose label '{label}' is ambiguous"))
-            })?;
+            let label = self.variables[var].clone();
+            if self.config.get_node_mapping(&label).is_none() {
+                // When `base` is a UNION of alternation branches (e.g., `:Post:Comment`),
+                // distribute OPTIONAL MATCH into each branch where `var` has a concrete label.
+                if self.combined_labels.contains_key(&label) {
+                    if let LogicalOperator::Union { inputs } = base {
+                        if let Some(distributed) = self.plan_optional_match_on_branches(
+                            inputs,
+                            clause,
+                            mapped_value,
+                            &shared,
+                        )? {
+                            return Ok(distributed);
+                        }
+                    }
+                }
+                return Err(unsupported(&format!(
+                    "from '{var}', whose label '{label}' is ambiguous"
+                )));
+            }
+            let mapping = self.config.get_node_mapping(&label).expect("checked above");
             keys.push(qualify_column(var, &mapping.id_field));
         }
         let mut carried = shared.clone();
@@ -2887,7 +2956,268 @@ impl<'a> LogicalPlanner<'a> {
     }
 
     /// Plan WITH clause - intermediate projection/aggregation with optional ORDER BY and LIMIT
+    /// Distribute `OPTIONAL MATCH` across UNION branches when a shared variable has a
+    /// combined label (such as `Post|Comment`) and every branch binds the shared variables
+    /// to concrete node labels.
+    fn plan_optional_match_on_branches(
+        &mut self,
+        inputs: Vec<LogicalOperator>,
+        clause: &MatchClause,
+        mapped_value: Option<&ValueExpression>,
+        shared: &[String],
+    ) -> Result<Option<LogicalOperator>> {
+        let mut branch_labels = Vec::with_capacity(inputs.len());
+        for branch in &inputs {
+            let Ok(analysis) = crate::datafusion_planner::analysis::analyze(branch) else {
+                return Ok(None);
+            };
+            let ok = shared.iter().all(|v| {
+                analysis
+                    .var_to_label
+                    .get(&v.to_lowercase())
+                    .is_some_and(|l| self.config.get_node_mapping(l).is_some())
+            });
+            if !ok {
+                return Ok(None);
+            }
+            branch_labels.push(analysis.var_to_label);
+        }
+        let before_vars = self.variables.clone();
+        let before_rels = self.relationship_types.clone();
+        let before_mixed = self.mixed_labels.clone();
+        let before_lists = self.node_lists.clone();
+        let before_paths = self.path_labels.clone();
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut merged_vars: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_rels: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_lists: Option<HashMap<String, String>> = None;
+        let mut merged_paths: Option<HashMap<String, String>> = None;
+        let res: Result<()> = (|| {
+            for (branch, local_vars) in inputs.into_iter().zip(branch_labels) {
+                self.variables = before_vars
+                    .iter()
+                    .map(|(k, v)| {
+                        let resolved = if self.combined_labels.contains_key(v) {
+                            local_vars
+                                .get(&k.to_lowercase())
+                                .cloned()
+                                .unwrap_or_else(|| v.clone())
+                        } else {
+                            v.clone()
+                        };
+                        (k.clone(), resolved)
+                    })
+                    .collect();
+                self.relationship_types = before_rels.clone();
+                self.node_lists = before_lists.clone();
+                self.path_labels = before_paths.clone();
+                let planned = self.plan_optional_match(Some(branch), clause, None, mapped_value)?;
+                for (k, v) in &self.variables {
+                    let seen = merged_vars.entry(k.clone()).or_default();
+                    if !seen.contains(v) {
+                        seen.push(v.clone());
+                    }
+                }
+                for (k, vs) in &self.relationship_types {
+                    let seen = merged_rels.entry(k.clone()).or_default();
+                    for v in vs {
+                        if !seen.contains(v) {
+                            seen.push(v.clone());
+                        }
+                    }
+                }
+                merge_consistent(&mut merged_lists, &self.node_lists);
+                merge_consistent(&mut merged_paths, &self.path_labels);
+                out.push(planned);
+            }
+            Ok(())
+        })();
+        self.mixed_labels = before_mixed;
+        if let Err(e) = res {
+            self.variables = before_vars;
+            self.relationship_types = before_rels;
+            self.node_lists = before_lists;
+            self.path_labels = before_paths;
+            return Err(e);
+        }
+        self.variables = merged_vars
+            .into_iter()
+            .map(|(k, ls)| (k, self.combined_label(ls, false)))
+            .collect();
+        self.relationship_types = merged_rels;
+        self.node_lists = merged_lists.unwrap_or(before_lists);
+        self.path_labels = merged_paths.unwrap_or(before_paths);
+        Ok(Some(match <[_; 1]>::try_from(out) {
+            Ok([only]) => only,
+            Err(inputs) => LogicalOperator::Union { inputs },
+        }))
+    }
+
+    /// Distribute a grouping `WITH` across UNION branches when a grouping key variable
+    /// has mutually disjoint concrete labels across branches (e.g., `Post` vs `Comment`),
+    /// preserving the UNION so a subsequent `OPTIONAL MATCH` can stay per-branch.
+    fn try_distribute_with_on_union(
+        &mut self,
+        with_clause: &WithClause,
+        inputs: &[LogicalOperator],
+    ) -> Result<Option<LogicalOperator>> {
+        if with_clause.distinct || with_clause.order_by.is_some() || with_clause.limit.is_some() {
+            return Ok(None);
+        }
+        let has_agg = with_clause.items.iter().any(|item| {
+            crate::datafusion_planner::expression::contains_aggregate(&item.expression)
+        });
+        if !has_agg {
+            return Ok(None);
+        }
+        // Check if any grouping variable has a combined label with distinct concrete labels per branch.
+        let group_vars: Vec<&str> = with_clause
+            .items
+            .iter()
+            .filter_map(|item| match &item.expression {
+                ValueExpression::Variable(v) => Some(v.as_str()),
+                _ => None,
+            })
+            .collect();
+        let combined_keys: Vec<&str> = group_vars
+            .into_iter()
+            .filter(|v| {
+                self.variables
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(v))
+                    .is_some_and(|(_, l)| self.combined_labels.contains_key(l))
+            })
+            .collect();
+        if combined_keys.is_empty() {
+            return Ok(None);
+        }
+        // Renaming a combined-label variable (`WITH x AS y`) must stay above the union so
+        // the alias keeps its mixed-label identity (distinguishing equal ids across tables).
+        if with_clause.items.iter().any(|item| {
+            item.alias.is_some()
+                && matches!(
+                    &item.expression,
+                    ValueExpression::Variable(v)
+                        if combined_keys.iter().any(|k| k.eq_ignore_ascii_case(v))
+                )
+        }) {
+            return Ok(None);
+        }
+        let mut branch_analyses = Vec::with_capacity(inputs.len());
+        for branch in inputs {
+            let Ok(analysis) = crate::datafusion_planner::analysis::analyze(branch) else {
+                return Ok(None);
+            };
+            branch_analyses.push(analysis.var_to_label);
+        }
+        let disjoint = combined_keys.iter().any(|k| {
+            let key = k.to_lowercase();
+            // A nullable grouping key (e.g. from an unmatched OPTIONAL MATCH) would emit a
+            // separate NULL group per branch instead of combining them above the UNION.
+            if inputs.iter().any(|branch| is_nullable_in(branch, &key)) {
+                return false;
+            }
+            let mut seen = HashSet::new();
+            branch_analyses.iter().all(|m| {
+                m.get(&key).is_some_and(|l| {
+                    self.config.get_node_mapping(l).is_some() && seen.insert(l.to_lowercase())
+                })
+            })
+        });
+        if !disjoint {
+            return Ok(None);
+        }
+        let before_vars = self.variables.clone();
+        let before_rels = self.relationship_types.clone();
+        let before_lists = self.node_lists.clone();
+        let before_paths = self.path_labels.clone();
+        let before_mixed = self.mixed_labels.clone();
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut merged_vars: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_rels: HashMap<String, Vec<String>> = HashMap::new();
+        let mut merged_lists: Option<HashMap<String, String>> = None;
+        let mut merged_paths: Option<HashMap<String, String>> = None;
+        let res: Result<()> = (|| {
+            for (branch, local_vars) in inputs.iter().zip(branch_analyses) {
+                self.variables = before_vars
+                    .iter()
+                    .map(|(k, v)| {
+                        let resolved = if self.combined_labels.contains_key(v) {
+                            local_vars
+                                .get(&k.to_lowercase())
+                                .cloned()
+                                .unwrap_or_else(|| v.clone())
+                        } else {
+                            v.clone()
+                        };
+                        (k.clone(), resolved)
+                    })
+                    .collect();
+                self.relationship_types = before_rels.clone();
+                self.node_lists = before_lists.clone();
+                self.path_labels = before_paths.clone();
+                let planned = self.plan_with_clause_inner(with_clause, branch.clone())?;
+                for (k, v) in &self.variables {
+                    let seen = merged_vars.entry(k.clone()).or_default();
+                    if !seen.contains(v) {
+                        seen.push(v.clone());
+                    }
+                }
+                for (k, vs) in &self.relationship_types {
+                    let seen = merged_rels.entry(k.clone()).or_default();
+                    for v in vs {
+                        if !seen.contains(v) {
+                            seen.push(v.clone());
+                        }
+                    }
+                }
+                merge_consistent(&mut merged_lists, &self.node_lists);
+                merge_consistent(&mut merged_paths, &self.path_labels);
+                out.push(planned);
+            }
+            Ok(())
+        })();
+        self.mixed_labels = before_mixed;
+        if let Err(e) = res {
+            self.variables = before_vars;
+            self.relationship_types = before_rels;
+            self.node_lists = before_lists;
+            self.path_labels = before_paths;
+            return Err(e);
+        }
+        self.variables = merged_vars
+            .into_iter()
+            .map(|(k, ls)| (k, self.combined_label(ls, false)))
+            .collect();
+        self.relationship_types = merged_rels;
+        self.node_lists = merged_lists.unwrap_or(before_lists);
+        self.path_labels = merged_paths.unwrap_or(before_paths);
+        Ok(Some(match <[_; 1]>::try_from(out) {
+            Ok([only]) => only,
+            Err(inputs) => LogicalOperator::Union { inputs },
+        }))
+    }
+
     fn plan_with_clause(
+        &mut self,
+        with_clause: &WithClause,
+        input: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        let input = match input {
+            LogicalOperator::Union { inputs } => {
+                if let Some(distributed) =
+                    self.try_distribute_with_on_union(with_clause, &inputs)?
+                {
+                    return Ok(distributed);
+                }
+                LogicalOperator::Union { inputs }
+            }
+            other => other,
+        };
+        self.plan_with_clause_inner(with_clause, input)
+    }
+
+    fn plan_with_clause_inner(
         &mut self,
         with_clause: &WithClause,
         input: LogicalOperator,
@@ -3008,6 +3338,312 @@ impl<'a> LogicalPlanner<'a> {
 
         Ok(plan)
     }
+}
+
+/// Reorder a maximal run of consecutive non-optional `MATCH` clauses (without inline `WHERE`)
+/// while keeping every clause separate, preserving openCypher's per-clause edge uniqueness.
+///
+/// Redundant bare node clauses `(x:L)` whose variable already appears in a path clause have
+/// their label and inline properties folded into that variable's mentions in the run.
+fn reorder_match_clauses(
+    run: &[ReadingClause],
+    filter: Option<&BooleanExpression>,
+) -> Vec<MatchClause> {
+    let unchanged = || -> Vec<MatchClause> {
+        run.iter()
+            .map(|c| match c {
+                ReadingClause::Match(m) => m.clone(),
+                _ => unreachable!("plan_reading_clauses passes runs of MATCH clauses only"),
+            })
+            .collect()
+    };
+    let mut clauses = unchanged();
+    // Bail out if any clause uses shortestPath, named paths, or variable-length hops.
+    let eligible = clauses.iter().all(|c| {
+        c.patterns.iter().all(|p| match p {
+            GraphPattern::Node(n) => n.variable.is_some() && n.labels.len() <= 1,
+            GraphPattern::Path(path) => {
+                path.variable.is_none()
+                    && path.shortest.is_none()
+                    && path
+                        .segments
+                        .iter()
+                        .all(|s| s.relationship.length.is_none())
+            }
+        })
+    });
+    if !eligible {
+        return clauses;
+    }
+
+    // Collect node variables appearing inside any path clause.
+    let mut path_vars: HashSet<String> = HashSet::new();
+    for c in &clauses {
+        for p in &c.patterns {
+            if let GraphPattern::Path(path) = p {
+                for n in std::iter::once(&path.start_node)
+                    .chain(path.segments.iter().map(|s| &s.end_node))
+                {
+                    if let Some(v) = &n.variable {
+                        path_vars.insert(v.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fold redundant bare node clauses `(x:L {k: v})` into path mentions of `x`.
+    let mut folded_labels: HashMap<String, Vec<String>> = HashMap::new();
+    let mut folded_props: HashMap<String, HashMap<String, PropertyValue>> = HashMap::new();
+    let mut kept_clauses = Vec::with_capacity(clauses.len());
+    for mut c in clauses.drain(..) {
+        let mut new_patterns = Vec::with_capacity(c.patterns.len());
+        let mut conflict = false;
+        for p in c.patterns.drain(..) {
+            if let GraphPattern::Node(ref n) = p {
+                if let Some(v) = &n.variable {
+                    let key = v.to_lowercase();
+                    if path_vars.contains(&key) {
+                        if !n.labels.is_empty() {
+                            if let Some(prev) = folded_labels.get(&key) {
+                                if prev != &n.labels {
+                                    conflict = true;
+                                }
+                            } else {
+                                folded_labels.insert(key.clone(), n.labels.clone());
+                            }
+                        }
+                        let entry = folded_props.entry(key).or_default();
+                        for (k, val) in &n.properties {
+                            if entry.contains_key(k) {
+                                conflict = true;
+                            } else {
+                                entry.insert(k.clone(), val.clone());
+                            }
+                        }
+                        if conflict {
+                            return unchanged();
+                        }
+                        continue;
+                    }
+                }
+            }
+            new_patterns.push(p);
+        }
+        if !new_patterns.is_empty() {
+            c.patterns = new_patterns;
+            kept_clauses.push(c);
+        }
+    }
+    // A path mention with another label, or with a folded key already set, would drop the
+    // bare clause's constraint when merged; keep the clauses as written instead.
+    let folding_conflicts = kept_clauses.iter().flat_map(|c| &c.patterns).any(|p| {
+        let GraphPattern::Path(path) = p else {
+            return false;
+        };
+        std::iter::once(&path.start_node)
+            .chain(path.segments.iter().map(|s| &s.end_node))
+            .any(|n| {
+                let Some(key) = n.variable.as_ref().map(|v| v.to_lowercase()) else {
+                    return false;
+                };
+                let label_differs = folded_labels.get(&key).is_some_and(|ls| {
+                    !n.labels.is_empty()
+                        && (n.labels.len() != ls.len()
+                            || n.labels
+                                .iter()
+                                .zip(ls)
+                                .any(|(a, b)| !a.eq_ignore_ascii_case(b)))
+                });
+                let key_repeated = folded_props.get(&key).is_some_and(|props| {
+                    n.properties
+                        .keys()
+                        .any(|k| props.keys().any(|pk| pk.eq_ignore_ascii_case(k)))
+                });
+                label_differs || key_repeated
+            })
+    });
+    if folding_conflicts {
+        return unchanged();
+    }
+    if !folded_labels.is_empty() {
+        for c in &mut kept_clauses {
+            for p in &mut c.patterns {
+                let nodes: Vec<&mut NodePattern> = match p {
+                    GraphPattern::Node(n) => vec![n],
+                    GraphPattern::Path(path) => std::iter::once(&mut path.start_node)
+                        .chain(path.segments.iter_mut().map(|s| &mut s.end_node))
+                        .collect(),
+                };
+                for n in nodes {
+                    let Some(v) = n.variable.as_ref() else {
+                        continue;
+                    };
+                    if n.labels.is_empty() {
+                        if let Some(ls) = folded_labels.get(&v.to_lowercase()) {
+                            n.labels = ls.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also propagate explicit single labels across clauses so the chosen start clause
+    // has concrete labels for its variables (e.g. `person1:Person` on the KNOWS triangle).
+    let mut known_labels: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &kept_clauses {
+        for p in &c.patterns {
+            let nodes: Vec<&NodePattern> = match p {
+                GraphPattern::Node(n) => vec![n],
+                GraphPattern::Path(path) => std::iter::once(&path.start_node)
+                    .chain(path.segments.iter().map(|s| &s.end_node))
+                    .collect(),
+            };
+            for n in nodes {
+                if let Some(v) = &n.variable {
+                    if n.labels.len() == 1 {
+                        known_labels
+                            .entry(v.to_lowercase())
+                            .or_insert_with(|| n.labels.clone());
+                    }
+                }
+            }
+        }
+    }
+    for c in &mut kept_clauses {
+        for p in &mut c.patterns {
+            let nodes: Vec<&mut NodePattern> = match p {
+                GraphPattern::Node(n) => vec![n],
+                GraphPattern::Path(path) => std::iter::once(&mut path.start_node)
+                    .chain(path.segments.iter_mut().map(|s| &mut s.end_node))
+                    .collect(),
+            };
+            for n in nodes {
+                if n.labels.is_empty() {
+                    if let Some(v) = &n.variable {
+                        if let Some(ls) = known_labels.get(&v.to_lowercase()) {
+                            n.labels = ls.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let apply_folded_props = |clauses: &mut [MatchClause]| {
+        if folded_props.is_empty() {
+            return;
+        }
+        let mut applied_props: HashSet<String> = HashSet::new();
+        for c in clauses {
+            for p in &mut c.patterns {
+                let nodes: Vec<&mut NodePattern> = match p {
+                    GraphPattern::Node(n) => vec![n],
+                    GraphPattern::Path(path) => std::iter::once(&mut path.start_node)
+                        .chain(path.segments.iter_mut().map(|s| &mut s.end_node))
+                        .collect(),
+                };
+                for n in nodes {
+                    let Some(v) = n.variable.as_ref() else {
+                        continue;
+                    };
+                    let key = v.to_lowercase();
+                    if !applied_props.contains(&key) {
+                        if let Some(props) = folded_props.get(&key) {
+                            for (k, val) in props {
+                                n.properties.entry(k.clone()).or_insert_with(|| val.clone());
+                            }
+                            applied_props.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if kept_clauses.len() <= 1 {
+        apply_folded_props(&mut kept_clauses);
+        return kept_clauses;
+    }
+
+    // Score each clause: (vars, has_cycle, has_filter_or_inline_prop).
+    let stats: Vec<(HashSet<String>, bool, bool)> = kept_clauses
+        .iter()
+        .map(|c| {
+            let mut vars = HashSet::new();
+            let mut anon_nodes = 0usize;
+            let mut edges = 0usize;
+            let mut selective = false;
+            for p in &c.patterns {
+                let nodes: Vec<&NodePattern> = match p {
+                    GraphPattern::Node(n) => vec![n],
+                    GraphPattern::Path(path) => {
+                        edges += path.segments.len();
+                        std::iter::once(&path.start_node)
+                            .chain(path.segments.iter().map(|s| &s.end_node))
+                            .collect()
+                    }
+                };
+                for n in nodes {
+                    if !n.properties.is_empty() {
+                        selective = true;
+                    }
+                    if let Some(v) = &n.variable {
+                        let key = v.to_lowercase();
+                        if folded_props.contains_key(&key) {
+                            selective = true;
+                        }
+                        vars.insert(key);
+                        if let Some(f) = filter {
+                            if crate::pattern_order::conjuncts_on(f, v).is_some() {
+                                selective = true;
+                            }
+                        }
+                    } else {
+                        anon_nodes += 1;
+                    }
+                }
+            }
+            // For a connected component, edges >= total distinct nodes guarantees at least one cycle.
+            let has_cycle = edges >= vars.len() + anon_nodes && edges > 0;
+            (vars, has_cycle, selective)
+        })
+        .collect();
+
+    // Start with the most selective clause; break ties by preferring cyclic clauses.
+    let first_idx = (0..kept_clauses.len())
+        .max_by_key(|&i| (stats[i].2, stats[i].1, std::cmp::Reverse(i)))
+        .unwrap_or(0);
+    let mut order = Vec::with_capacity(kept_clauses.len());
+    let mut used = vec![false; kept_clauses.len()];
+    used[first_idx] = true;
+    order.push(first_idx);
+    let mut bound = stats[first_idx].0.clone();
+
+    while order.len() < kept_clauses.len() {
+        let next = (0..kept_clauses.len())
+            .filter(|&i| !used[i])
+            .max_by_key(|&i| {
+                let shared = stats[i].0.intersection(&bound).count();
+                (
+                    shared >= 2,
+                    shared > 0,
+                    stats[i].1,
+                    stats[i].2,
+                    std::cmp::Reverse(i),
+                )
+            })
+            .expect("remaining clause exists");
+        used[next] = true;
+        order.push(next);
+        bound.extend(stats[next].0.iter().cloned());
+    }
+    let mut slots: Vec<Option<MatchClause>> = kept_clauses.into_iter().map(Some).collect();
+    let mut reordered: Vec<MatchClause> = order
+        .into_iter()
+        .map(|i| slots[i].take().expect("each clause index is taken once"))
+        .collect();
+    // Apply folded properties AFTER reordering so they land on the binding mention.
+    apply_folded_props(&mut reordered);
+    reordered
 }
 
 /// Whether `query` reads a node or relationship variable whole (`RETURN a`, `collect(r)`)
@@ -3342,10 +3978,300 @@ fn all_relationships_condition(
     condition
 }
 
+/// Merge a per-branch label map (`node_lists` or `path_labels`), keeping only entries
+/// present with identical values across every branch.
+fn merge_consistent(
+    merged: &mut Option<HashMap<String, String>>,
+    branch: &HashMap<String, String>,
+) {
+    match merged {
+        None => *merged = Some(branch.clone()),
+        Some(acc) => acc.retain(|k, v| branch.get(k) == Some(v)),
+    }
+}
+
+/// Whether `var` can be `NULL` in rows emitted by `plan` (e.g. bound on the optional side
+/// of a `LEFT JOIN` / `OPTIONAL MATCH`).
+fn is_nullable_in(plan: &LogicalOperator, var: &str) -> bool {
+    let binds = |op: &LogicalOperator| {
+        crate::datafusion_planner::analysis::analyze(op)
+            .is_ok_and(|a| a.var_to_label.contains_key(&var.to_lowercase()))
+    };
+    match plan {
+        LogicalOperator::Join {
+            left,
+            right,
+            join_type,
+        } => match join_type {
+            JoinType::Left => is_nullable_in(left, var) || (!binds(left) && binds(right)),
+            JoinType::Right => (!binds(right) && binds(left)) || is_nullable_in(right, var),
+            JoinType::Full => binds(left) || binds(right),
+            JoinType::Inner | JoinType::Cross => {
+                is_nullable_in(left, var) || is_nullable_in(right, var)
+            }
+        },
+        LogicalOperator::OptionalMatch {
+            input, optional, ..
+        } => is_nullable_in(input, var) || (!binds(input) && binds(optional)),
+        LogicalOperator::Union { inputs } => inputs.iter().any(|i| is_nullable_in(i, var)),
+        LogicalOperator::QueryUnion { left, right, .. } => {
+            is_nullable_in(left, var) || is_nullable_in(right, var)
+        }
+        LogicalOperator::Filter { input, .. }
+        | LogicalOperator::Project { input, .. }
+        | LogicalOperator::Distinct { input }
+        | LogicalOperator::OptionalEdgeSeed { input, .. }
+        | LogicalOperator::Sort { input, .. }
+        | LogicalOperator::Limit { input, .. }
+        | LogicalOperator::Offset { input, .. }
+        | LogicalOperator::Expand { input, .. }
+        | LogicalOperator::VariableLengthExpand { input, .. }
+        | LogicalOperator::PathMatch { input, .. }
+        | LogicalOperator::ShortestPath { input, .. }
+        | LogicalOperator::ListComprehension { input, .. }
+        | LogicalOperator::PathExists { input, .. }
+        | LogicalOperator::Empty { input, .. } => is_nullable_in(input, var),
+        LogicalOperator::Unwind { input, .. } => {
+            input.as_ref().is_some_and(|i| is_nullable_in(i, var))
+        }
+        LogicalOperator::ScanByLabel { .. }
+        | LogicalOperator::SingleRow
+        | LogicalOperator::ComprehensionElement => false,
+    }
+}
+
+/// Promote top-level `AND` conjuncts of the form `var.id = <int|str|$param>` from `WHERE`
+/// into the matching non-optional node pattern's inline properties, removing the promoted
+/// conjuncts from `WHERE`.
+///
+/// Variables shared across multiple non-optional `MATCH` clauses are left in `WHERE` so
+/// `reorder_match_clauses` cannot move another clause ahead of the promoted property and
+/// trigger a reused-variable target-property error.
+///
+/// This makes `{id: x}` and `WHERE v.id = x` produce identical logical and physical plans
+/// (including O(1) `NodeLookupExec` for primary-key lookups).
+fn promote_pk_equalities(
+    reading_clauses: &[ReadingClause],
+    where_expr: Option<&BooleanExpression>,
+    config: &GraphConfig,
+) -> Option<(Vec<ReadingClause>, Option<BooleanExpression>)> {
+    let expr = where_expr?;
+    if !matches!(
+        reading_clauses.first(),
+        Some(ReadingClause::Match(m)) if !m.optional && m.where_clause.is_none()
+    ) {
+        return None;
+    }
+
+    // Collect single-label nodes bound in non-optional MATCH clauses and check whether
+    // each variable already has an inline id property, conflicting/multiple labels, or
+    // appears across multiple non-optional MATCH clauses.
+    let mut node_labels: HashMap<String, Option<String>> = HashMap::new();
+    let mut conflicted: HashSet<String> = HashSet::new();
+    let mut inline_keys: HashMap<String, Vec<String>> = HashMap::new();
+    let mut var_clauses: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut record_node = |clause_idx: usize, node: &NodePattern| {
+        let Some(raw_var) = node.variable.as_deref() else {
+            return;
+        };
+        let var = raw_var.to_lowercase();
+        var_clauses
+            .entry(var.clone())
+            .or_default()
+            .insert(clause_idx);
+        if !node.properties.is_empty() {
+            inline_keys
+                .entry(var.clone())
+                .or_default()
+                .extend(node.properties.keys().cloned());
+        }
+        if conflicted.contains(&var) {
+            return;
+        }
+        if node.labels.len() > 1 {
+            conflicted.insert(var);
+            return;
+        }
+        let label = node.labels.first().cloned();
+        match node_labels.get(&var) {
+            None => {
+                node_labels.insert(var, label);
+            }
+            Some(Some(existing)) => {
+                if let Some(new_label) = label {
+                    if !existing.eq_ignore_ascii_case(&new_label) {
+                        conflicted.insert(var);
+                    }
+                }
+            }
+            Some(None) => {
+                if let Some(new_label) = label {
+                    node_labels.insert(var, Some(new_label));
+                }
+            }
+        }
+    };
+    for (clause_idx, clause) in reading_clauses.iter().enumerate() {
+        if let ReadingClause::Match(m) = clause {
+            if m.optional || m.where_clause.is_some() {
+                continue;
+            }
+            for pattern in &m.patterns {
+                match pattern {
+                    GraphPattern::Node(n) => record_node(clause_idx, n),
+                    GraphPattern::Path(p) => {
+                        record_node(clause_idx, &p.start_node);
+                        for seg in &p.segments {
+                            record_node(clause_idx, &seg.end_node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_inline_id: HashSet<String> = node_labels
+        .iter()
+        .filter(|(var, label)| {
+            if conflicted.contains(*var) || var_clauses.get(*var).is_some_and(|cs| cs.len() > 1) {
+                return true;
+            }
+            let Some(lbl) = label.as_deref() else {
+                return false;
+            };
+            let Some(mapping) = config.get_node_mapping(lbl) else {
+                return false;
+            };
+            inline_keys.get(*var).is_some_and(|keys| {
+                keys.iter()
+                    .any(|k| k.eq_ignore_ascii_case(&mapping.id_field))
+            })
+        })
+        .map(|(var, _)| var.clone())
+        .collect();
+
+    // Extract eligible `var.id = lit` conjuncts (at most one per variable).
+    let all = crate::pattern_order::conjuncts(expr);
+    let mut promoted: HashMap<String, (String, PropertyValue)> = HashMap::new();
+    let mut remaining: Vec<BooleanExpression> = Vec::new();
+    let mut any_promoted = false;
+
+    let pk_eq = |c: &BooleanExpression| -> Option<(String, String, PropertyValue)> {
+        let BooleanExpression::Comparison {
+            left,
+            operator: ComparisonOperator::Equal,
+            right,
+        } = c
+        else {
+            return None;
+        };
+        let (prop, val) = match (left, right) {
+            (ValueExpression::Property(p), ValueExpression::Literal(v))
+            | (ValueExpression::Literal(v), ValueExpression::Property(p)) => (p, v),
+            _ => return None,
+        };
+        if !matches!(
+            val,
+            PropertyValue::Integer(_) | PropertyValue::String(_) | PropertyValue::Parameter(_)
+        ) {
+            return None;
+        }
+        Some((
+            prop.variable.to_lowercase(),
+            prop.property.clone(),
+            val.clone(),
+        ))
+    };
+
+    for c in all {
+        if let Some((var, prop, val)) = pk_eq(c) {
+            if !has_inline_id.contains(&var) && !promoted.contains_key(&var) {
+                if let Some(Some(label)) = node_labels.get(&var) {
+                    if config
+                        .get_node_mapping(label)
+                        .is_some_and(|m| m.id_field.eq_ignore_ascii_case(&prop))
+                    {
+                        promoted.insert(var, (prop, val));
+                        any_promoted = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        remaining.push(c.clone());
+    }
+    if !any_promoted {
+        return None;
+    }
+
+    let mut clauses = reading_clauses.to_vec();
+    let mut applied: HashSet<String> = HashSet::new();
+    let mut apply_node = |node: &mut NodePattern| {
+        let Some(raw_var) = node.variable.as_deref() else {
+            return;
+        };
+        let var = raw_var.to_lowercase();
+        if applied.contains(&var) {
+            return;
+        }
+        if let Some((prop, val)) = promoted.get(&var) {
+            node.properties.insert(prop.clone(), val.clone());
+            applied.insert(var);
+        }
+    };
+    for clause in &mut clauses {
+        if let ReadingClause::Match(m) = clause {
+            if m.optional || m.where_clause.is_some() {
+                continue;
+            }
+            for pattern in &mut m.patterns {
+                match pattern {
+                    GraphPattern::Node(n) => apply_node(n),
+                    GraphPattern::Path(p) => {
+                        apply_node(&mut p.start_node);
+                        for seg in &mut p.segments {
+                            apply_node(&mut seg.end_node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let residual = remaining
+        .into_iter()
+        .reduce(|l, r| BooleanExpression::And(Box::new(l), Box::new(r)));
+    Some((clauses, residual))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{parser::parse_cypher_query, NodeMapping};
+
+    #[test]
+    fn bare_node_fold_keeps_clauses_when_a_path_mention_conflicts() {
+        let fold = |q: &str| {
+            let ast = parse_cypher_query(q).unwrap();
+            reorder_match_clauses(&ast.reading_clauses, None)
+        };
+        // A different label or an already-set key would lose the bare clause's constraint.
+        for q in [
+            "MATCH (x:Person) MATCH (x:Post)-[:R]->(y) RETURN y",
+            "MATCH (x {id: 1}) MATCH (x {id: 2})-[:R]->(y) RETURN y",
+            "MATCH (x {id: 1}) MATCH (x {ID: 2})-[:R]->(y) RETURN y",
+            "MATCH (x {id: 1}) MATCH (x)-[:R]->(y), (x {id: 2})-[:R]->(z) RETURN y",
+        ] {
+            assert_eq!(fold(q).len(), 2, "{q}");
+        }
+        // A compatible bare clause folds into the path mention.
+        let folded = fold("MATCH (x:Person {id: 1}) MATCH (x)-[:R]->(y) RETURN y");
+        assert_eq!(folded.len(), 1);
+        let GraphPattern::Path(path) = &folded[0].patterns[0] else {
+            panic!("expected a path");
+        };
+        assert_eq!(path.start_node.labels, vec!["Person".to_string()]);
+        assert!(path.start_node.properties.contains_key("id"));
+    }
 
     #[test]
     fn unwind_lowers_list_comprehension() {
@@ -4540,26 +5466,27 @@ mod tests {
              WHERE c.host_id = 7 AND c.host_id < d.host_id AND (c)-[:AUTH]->(:Computer) \
              RETURN count(p) AS n",
         );
-        fn scan_filter(plan: &LogicalOperator) -> &BooleanExpression {
+        fn scan_has_only_start_host_id(plan: &LogicalOperator) -> bool {
             match plan {
+                LogicalOperator::ScanByLabel { properties, .. } => {
+                    properties.get("host_id") == Some(&PropertyValue::Integer(7))
+                }
                 LogicalOperator::Filter { input, predicate }
                     if matches!(input.as_ref(), LogicalOperator::ScanByLabel { .. }) =>
                 {
-                    predicate
+                    let text = format!("{predicate:?}");
+                    text.contains("host_id")
+                        && !text.contains("\"d\"")
+                        && !text.contains("PatternExists")
                 }
                 LogicalOperator::Filter { input, .. }
                 | LogicalOperator::Project { input, .. }
                 | LogicalOperator::PathMatch { input, .. }
-                | LogicalOperator::PathExists { input, .. } => scan_filter(input),
+                | LogicalOperator::PathExists { input, .. } => scan_has_only_start_host_id(input),
                 other => panic!("unexpected operator {other:?}"),
             }
         }
-        let text = format!("{:?}", scan_filter(&plan));
-        assert!(
-            text.contains("host_id") && !text.contains("\"d\""),
-            "{text}"
-        );
-        assert!(!text.contains("PatternExists"), "{text}");
+        assert!(scan_has_only_start_host_id(&plan), "{plan:?}");
     }
 
     /// A MATCH after WITH uses the stage's WHERE to choose its start, as the first does.
@@ -4716,5 +5643,154 @@ mod tests {
             let plan = plan(config, query);
             assert_eq!(plan.contains("PathMatch"), records, "{query}: {plan}");
         }
+    }
+
+    #[test]
+    fn reorder_match_clauses_applies_folded_props_to_binding_mention() {
+        let ast = parse_cypher_query(
+            "MATCH (x:Person {id: 1}) MATCH (a:Person)-[:R]->(b:Person) MATCH (x)-[:R]->(c:Person) RETURN a, c",
+        )
+        .unwrap();
+        let reordered = reorder_match_clauses(&ast.reading_clauses, None);
+        assert_eq!(reordered.len(), 2);
+        let GraphPattern::Path(first) = &reordered[0].patterns[0] else {
+            panic!("expected path clause first");
+        };
+        assert_eq!(first.start_node.variable.as_deref(), Some("x"));
+        assert_eq!(first.start_node.labels, vec!["Person".to_string()]);
+        assert!(
+            first.start_node.properties.contains_key("id"),
+            "folded id must land on the binding mention after reordering"
+        );
+    }
+
+    #[test]
+    fn promote_pk_equalities_skips_variable_shared_across_match_clauses() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("R", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        let ast = parse_cypher_query(
+            "MATCH (x:Person) MATCH (y:Person)-[:R]->(X) WHERE x.id = 1 RETURN y",
+        )
+        .unwrap();
+        assert!(
+            promote_pk_equalities(
+                &ast.reading_clauses,
+                ast.where_clause.as_ref().map(|w| &w.expression),
+                &config,
+            )
+            .is_none(),
+            "shared variable across non-optional MATCH clauses must stay in WHERE"
+        );
+        // Full planning must succeed without a reused-variable target-property error.
+        LogicalPlanner::new(&config).plan(&ast).unwrap();
+
+        let single =
+            parse_cypher_query("MATCH (x:Person)-[:R]->(y:Person) WHERE x.id = 1 RETURN y")
+                .unwrap();
+        let (clauses, residual) = promote_pk_equalities(
+            &single.reading_clauses,
+            single.where_clause.as_ref().map(|w| &w.expression),
+            &config,
+        )
+        .expect("single-clause PK equality should be promoted");
+        assert!(residual.is_none());
+        let ReadingClause::Match(m) = &clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let GraphPattern::Path(p) = &m.patterns[0] else {
+            panic!("expected path");
+        };
+        assert!(p.start_node.properties.contains_key("id"));
+    }
+
+    #[test]
+    fn is_nullable_in_detects_optional_and_union_nullability() {
+        let scan = |label: &str, variable: &str| LogicalOperator::ScanByLabel {
+            variable: variable.to_string(),
+            label: label.to_string(),
+            properties: HashMap::new(),
+        };
+        let optional = LogicalOperator::OptionalMatch {
+            input: Box::new(scan("Person", "p")),
+            optional: Box::new(scan("Post", "x")),
+            keys: vec!["p".to_string()],
+        };
+        assert!(!is_nullable_in(&optional, "p"));
+        assert!(is_nullable_in(&optional, "x"));
+        let left_join = LogicalOperator::Join {
+            left: Box::new(scan("Person", "p")),
+            right: Box::new(scan("Post", "x")),
+            join_type: JoinType::Left,
+        };
+        assert!(!is_nullable_in(&left_join, "p"));
+        assert!(is_nullable_in(&left_join, "x"));
+
+        let right_join = LogicalOperator::Join {
+            left: Box::new(scan("Person", "p")),
+            right: Box::new(scan("Post", "x")),
+            join_type: JoinType::Right,
+        };
+        assert!(is_nullable_in(&right_join, "p"));
+        assert!(!is_nullable_in(&right_join, "x"));
+
+        let full_join = LogicalOperator::Join {
+            left: Box::new(scan("Person", "p")),
+            right: Box::new(scan("Post", "x")),
+            join_type: JoinType::Full,
+        };
+        assert!(is_nullable_in(&full_join, "p"));
+        assert!(is_nullable_in(&full_join, "x"));
+
+        let union = LogicalOperator::Union {
+            inputs: vec![left_join, scan("Comment", "x")],
+        };
+        assert!(is_nullable_in(&union, "X"));
+    }
+
+    #[test]
+    fn union_with_does_not_distribute_nullable_grouping_key() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .node_table("Post", "id")
+            .node_table("Comment", "id")
+            .rel_table("T1", "Person", "Post", "src", "dst")
+            .rel_table("T2", "Person", "Comment", "src", "dst")
+            .rel_table("HAS_POST", "Post", "Post", "src", "dst")
+            .rel_table("HAS_COMMENT", "Comment", "Comment", "src", "dst")
+            .build()
+            .unwrap();
+        let query = parse_cypher_query(
+            "MATCH (p:Person)-[:T1|T2]->(q) \
+             OPTIONAL MATCH (q)-[:HAS_POST|HAS_COMMENT]->(x) \
+             WITH x, count(*) AS n \
+             RETURN x.id, n",
+        )
+        .unwrap();
+        let plan = LogicalPlanner::new(&config).plan(&query).unwrap();
+        // Outer RETURN projection wraps the WITH aggregation, which must sit directly
+        // above the Union so NULL groups merge across branches.
+        let LogicalOperator::Project { input, .. } = &plan else {
+            panic!("expected outer Project: {plan:?}");
+        };
+        let LogicalOperator::Project {
+            input: with_input,
+            projections,
+        } = input.as_ref()
+        else {
+            panic!("expected WITH Project above Union: {plan:?}");
+        };
+        assert!(
+            matches!(with_input.as_ref(), LogicalOperator::Union { .. }),
+            "WITH must stay above Union for nullable grouping key: {plan:?}"
+        );
+        assert!(
+            projections
+                .iter()
+                .any(|p| matches!(p.expression, ValueExpression::AggregateFunction { .. })),
+            "expected aggregation in WITH projection: {projections:?}"
+        );
     }
 }

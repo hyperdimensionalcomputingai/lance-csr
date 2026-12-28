@@ -25,10 +25,13 @@ impl super::DataFusionPlanner {
         expr: Expr,
         schema: &datafusion::common::DFSchema,
     ) -> crate::error::Result<Expr> {
-        self.type_parameters(expr)
+        let resolved = self
+            .type_parameters(expr)
             .resolve_lambda_variables(schema)
             .map(|e| e.data)
-            .map_err(|e| self.plan_error("Failed to resolve expression scope", e))
+            .map_err(|e| self.plan_error("Failed to resolve expression scope", e))?;
+        rewrite_string_plus(resolved, schema)
+            .map_err(|e| self.plan_error("Failed to resolve string concatenation", e))
     }
 
     pub(crate) fn value_expr(
@@ -169,6 +172,51 @@ pub(crate) fn to_df_boolean_expr(expr: &BooleanExpression) -> Expr {
     }
 }
 
+fn is_string_data_type(data_type: &arrow_schema::DataType) -> bool {
+    matches!(
+        data_type,
+        arrow_schema::DataType::Utf8
+            | arrow_schema::DataType::LargeUtf8
+            | arrow_schema::DataType::Utf8View
+    )
+}
+
+/// Rewrite Cypher string `+` (`Operator::Plus` on string/null operands) into DataFusion's
+/// null-propagating `Operator::StringConcat` (`||`).
+pub(crate) fn rewrite_string_plus(
+    expr: Expr,
+    schema: &datafusion::common::DFSchema,
+) -> datafusion::common::Result<Expr> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::logical_expr::ExprSchemable;
+
+    Ok(expr
+        .transform_up(|e| {
+            let Expr::BinaryExpr(mut binary) = e else {
+                return Ok(Transformed::no(e));
+            };
+            if binary.op != Operator::Plus {
+                return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+            }
+            let Ok(left_type) = binary.left.get_type(schema) else {
+                return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+            };
+            let Ok(right_type) = binary.right.get_type(schema) else {
+                return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+            };
+            let is_str_concat = (is_string_data_type(&left_type)
+                && (is_string_data_type(&right_type) || right_type.is_null()))
+                || (left_type.is_null() && is_string_data_type(&right_type));
+            if is_str_concat {
+                binary.op = Operator::StringConcat;
+                Ok(Transformed::yes(Expr::BinaryExpr(binary)))
+            } else {
+                Ok(Transformed::no(Expr::BinaryExpr(binary)))
+            }
+        })?
+        .data)
+}
+
 /// Convert ValueExpression to DataFusion Expr
 pub(crate) fn to_df_value_expr(expr: &ValueExpression) -> Expr {
     use crate::ast::{PropertyValue as PV, ValueExpression as VE};
@@ -275,6 +323,34 @@ pub(crate) fn to_df_value_expr(expr: &ValueExpression) -> Expr {
                 "abs" | "round" | "floor" | "ceil" | "sqrt" => {
                     super::math_functions::call(name, args.iter().map(to_df_value_expr).collect())
                 }
+                "ln" => datafusion::functions::math::expr_fn::ln(cast_to(
+                    to_df_value_expr(&args[0]),
+                    arrow_schema::DataType::Float64,
+                )),
+                "log10" => datafusion::functions::math::expr_fn::log10(cast_to(
+                    to_df_value_expr(&args[0]),
+                    arrow_schema::DataType::Float64,
+                )),
+                "exp" => datafusion::functions::math::expr_fn::exp(cast_to(
+                    to_df_value_expr(&args[0]),
+                    arrow_schema::DataType::Float64,
+                )),
+                "sin" => datafusion::functions::math::expr_fn::sin(cast_to(
+                    to_df_value_expr(&args[0]),
+                    arrow_schema::DataType::Float64,
+                )),
+                "cos" => datafusion::functions::math::expr_fn::cos(cast_to(
+                    to_df_value_expr(&args[0]),
+                    arrow_schema::DataType::Float64,
+                )),
+                "atan2" => datafusion::functions::math::expr_fn::atan2(
+                    cast_to(to_df_value_expr(&args[0]), arrow_schema::DataType::Float64),
+                    cast_to(to_df_value_expr(&args[1]), arrow_schema::DataType::Float64),
+                ),
+                "pow" | "power" => datafusion::functions::math::expr_fn::power(
+                    cast_to(to_df_value_expr(&args[0]), arrow_schema::DataType::Float64),
+                    cast_to(to_df_value_expr(&args[1]), arrow_schema::DataType::Float64),
+                ),
                 "left"
                 | "right"
                 | "substring"
@@ -299,7 +375,8 @@ pub(crate) fn to_df_value_expr(expr: &ValueExpression) -> Expr {
                 | "__predicate_single"
                 | "__string_contains"
                 | "__string_starts_with"
-                | "__string_ends_with" => {
+                | "__string_ends_with"
+                | "__string_regex" => {
                     super::scalar_functions::call(name, args.iter().map(to_df_value_expr).collect())
                 }
                 "range" => {
@@ -458,12 +535,19 @@ pub(crate) fn to_df_value_expr(expr: &ValueExpression) -> Expr {
             use crate::ast::ArithmeticOperator as AO;
             let l = to_df_value_expr(left);
             let r = to_df_value_expr(right);
+            if matches!(operator, AO::Power) {
+                return datafusion::functions::math::expr_fn::power(
+                    cast_to(l, arrow_schema::DataType::Float64),
+                    cast_to(r, arrow_schema::DataType::Float64),
+                );
+            }
             let op = match operator {
                 AO::Add => Operator::Plus,
                 AO::Subtract => Operator::Minus,
                 AO::Multiply => Operator::Multiply,
                 AO::Divide => Operator::Divide,
                 AO::Modulo => Operator::Modulo,
+                AO::Power => unreachable!(),
             };
             Expr::BinaryExpr(BinaryExpr {
                 left: Box::new(l),
@@ -1726,5 +1810,54 @@ mod tests {
 
         let name = to_cypher_column_name(&expr);
         assert_eq!(name, "expr", "Arithmetic should use generic name");
+    }
+
+    #[tokio::test]
+    async fn test_string_concat_plus_and_null_propagation() {
+        use crate::{config::GraphConfig, query::CypherQuery};
+        use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            (
+                "first",
+                Arc::new(StringArray::from(vec!["Ada"])) as ArrayRef,
+            ),
+            (
+                "last",
+                Arc::new(StringArray::from(vec!["Lovelace"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let out = CypherQuery::new(
+            "MATCH (p:Person) RETURN p.last + ', ' + p.first AS full, p.first + null AS withNull, 1 + 2 AS num",
+        )
+        .unwrap()
+        .with_config(
+            GraphConfig::builder()
+                .node_table("Person", "id")
+                .build()
+                .unwrap(),
+        )
+        .execute(HashMap::from([("Person".to_string(), batch)]), None)
+        .await
+        .unwrap();
+        let full = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(full, "Lovelace, Ada");
+        assert!(out.column(1).is_null(0));
+        let num = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(num, 3);
     }
 }

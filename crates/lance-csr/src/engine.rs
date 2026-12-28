@@ -387,6 +387,11 @@ struct EngineState {
     sources: HashMap<String, EngineSource>,
     /// Unoptimized plan templates for this snapshot; `checkout_latest()` starts an empty cache.
     plans: PlanCache<CypherQuery>,
+    /// Compiled physical plans with no remaining placeholders (parameterless or ParamRow-backed).
+    physical_plans: PlanCache<(
+        Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        crate::path_value::EntityColumns,
+    )>,
     /// SQL plan templates for this snapshot, under the same rules.
     sql_plans: PlanCache<(datafusion::logical_expr::LogicalPlan, bool)>,
     catalog: Arc<dyn GraphSourceCatalog>,
@@ -470,6 +475,7 @@ fn configured_query(
         .with_config(config.clone())
         .with_fan_out(state.fan_out())
         .with_coverage(state.coverage())
+        .with_node_rows(state.node_rows())
         .with_checked_sources();
     Ok(if use_csr {
         query.with_adjacency(state.adjacency_catalog())
@@ -664,13 +670,17 @@ impl EngineState {
             .collect()
     }
 
-    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
-    fn coverage(&self) -> FanOut {
-        let node_rows: HashMap<String, usize> = self
-            .key_stats
+    /// Total row count per node label (lowercased), for cost-based ordering of unfiltered patterns.
+    fn node_rows(&self) -> HashMap<String, usize> {
+        self.key_stats
             .iter()
             .filter_map(|(name, entry)| entry.node_rows.map(|rows| (name.to_lowercase(), rows)))
-            .collect();
+            .collect()
+    }
+
+    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
+    fn coverage(&self) -> FanOut {
+        let node_rows = self.node_rows();
         compute_coverage(
             &node_rows,
             self.key_stats
@@ -1065,6 +1075,7 @@ async fn build_engine_state(
     Ok(EngineState {
         sources,
         plans: PlanCache::default(),
+        physical_plans: PlanCache::default(),
         sql_plans: PlanCache::default(),
         catalog: Arc::new(catalog),
         context: ctx,
@@ -1713,7 +1724,39 @@ impl CypherEngine {
         params: HashMap<String, JsonValue>,
     ) -> Result<RecordBatch> {
         let state = self.snapshot();
-        self.parse(query, params, &state, true)?
+        let parameters: HashMap<String, JsonValue> = params
+            .into_iter()
+            .map(|(name, value)| (name.to_lowercase(), value))
+            .collect();
+        let key = parameter_types(&parameters);
+        if let Some((physical, entity_columns)) = key
+            .as_ref()
+            .and_then(|k| state.physical_plans.get(query, k))
+        {
+            let physical = crate::query::reset_physical_plan(physical)?;
+            let task_ctx =
+                crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
+            return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
+        }
+        let parsed = self.parse(query, parameters.clone(), &state, true)?;
+        if let Some(parameter_types) = key {
+            if let Ok(Some((physical, entity_columns, cacheable))) = parsed
+                .compile_cacheable_physical_plan(state.catalog.clone(), state.context.clone())
+                .await
+            {
+                if cacheable {
+                    state.physical_plans.insert(
+                        query,
+                        parameter_types,
+                        (physical.clone(), entity_columns.clone()),
+                    );
+                }
+                let task_ctx =
+                    crate::query::task_context_with_params(state.context.task_ctx(), &parameters);
+                return crate::query::collect_physical(physical, task_ctx, &entity_columns).await;
+            }
+        }
+        parsed
             .execute_with_catalog_and_context(state.catalog.clone(), state.context.clone())
             .await
     }
@@ -1854,6 +1897,7 @@ impl CypherEngine {
             .filter_map(|(name, value)| Some((name.clone(), crate::query::scalar_value(value)?)))
             .collect();
         let plan = crate::query::bind_plan_parameters(plan, values, refresh_sources)?;
+        let ctx = crate::query::session_context_with_params(ctx, &params);
         Ok(crate::query::planned_dataframe(ctx, plan))
     }
 
@@ -2738,6 +2782,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn physical_plan_cache_reuses_pk_lookup_safely() {
+        let engine = Arc::new(
+            CypherEngine::with_target_partitions(
+                person_config(),
+                people_engine_sources(),
+                true,
+                Some(4),
+            )
+            .await
+            .unwrap(),
+        );
+        let pk_query = "MATCH (p:Person {id: $personId}) RETURN p.id";
+        let params = |id: i64| HashMap::from([("personId".to_string(), JsonValue::from(id))]);
+        let id_values = |batch: &RecordBatch| {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+        };
+
+        let explained = engine.explain(pk_query, params(1)).await.unwrap();
+        assert!(explained.contains("NodeLookupExec"), "{explained}");
+
+        let analyzed = engine.explain_analyze(pk_query, params(1)).await.unwrap();
+        assert!(analyzed.contains("NodeLookupExec"), "{analyzed}");
+        assert!(analyzed.contains("ParamRowExec"), "{analyzed}");
+
+        // First call compiles & caches; subsequent calls reset plan state and rebind QueryParams.
+        assert_eq!(
+            id_values(&engine.execute(pk_query, params(1)).await.unwrap()),
+            vec![1]
+        );
+        assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            id_values(&engine.execute(pk_query, params(2)).await.unwrap()),
+            vec![2]
+        );
+        assert_eq!(
+            engine
+                .execute(pk_query, params(999))
+                .await
+                .unwrap()
+                .num_rows(),
+            0
+        );
+
+        // Repeated and concurrent executions on the cached physical plan return each caller's row.
+        let (a, b, c) = tokio::join!(
+            engine.execute(pk_query, params(1)),
+            engine.execute(pk_query, params(2)),
+            engine.execute(pk_query, params(999)),
+        );
+        assert_eq!(id_values(&a.unwrap()), vec![1]);
+        assert_eq!(id_values(&b.unwrap()), vec![2]);
+        assert_eq!(c.unwrap().num_rows(), 0);
+
+        // Streaming also receives QueryParams.
+        let streamed: Vec<RecordBatch> = engine
+            .execute_stream(pk_query, params(2))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(streamed.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(id_values(&streamed[0]), vec![2]);
+
+        // Unabsorbed filter placeholders must not be cached as static physical plans.
+        let filter_query = "MATCH (p:Person) WHERE p.id > $value RETURN p.id";
+        let fparams = |v: i64| HashMap::from([("value".to_string(), JsonValue::from(v))]);
+        assert_eq!(
+            id_values(&engine.execute(filter_query, fparams(1)).await.unwrap()),
+            vec![2, 3]
+        );
+        assert_eq!(
+            id_values(&engine.execute(filter_query, fparams(2)).await.unwrap()),
+            vec![3]
+        );
+        assert_eq!(engine.snapshot().physical_plans.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn execution_deadline_stops_nested_loop_joins() {
         let engine = CypherEngine::new(person_config(), people_engine_sources(), false)
             .await
@@ -2761,6 +2889,16 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(batch.num_rows(), 1);
+            assert!(
+                engine
+                    .snapshot()
+                    .physical_plans
+                    .0
+                    .lock()
+                    .unwrap()
+                    .is_empty(),
+                "nested-loop join plans must not be cached"
+            );
         }
     }
 
@@ -3657,7 +3795,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            plan.contains("CsrExpandExec") && plan.contains("id = Int64(1)"),
+            plan.contains("CsrExpandExec")
+                && (plan.contains("id = Int64(1)")
+                    || (plan.contains("NodeLookupExec")
+                        && plan.contains("1 as __root_lookup_key"))),
             "{plan}"
         );
 
@@ -3695,6 +3836,40 @@ mod tests {
             .is_err());
         sql_engine.checkout_latest().await.unwrap();
         assert_eq!(cached(), 0);
+    }
+
+    /// `GRAPH_TABLE` `{id: $start}` uses `ParamRowExec` + `NodeLookupExec`, so `execute`,
+    /// `execute_stream`, and `explain_analyze` must all attach `QueryParams` to the SQL context.
+    #[tokio::test]
+    async fn sql_graph_table_pk_lookup_binds_params_across_sql_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(lance_graph_engine(dir.path(), true).await);
+        let sql_engine = SqlEngine::from_engine(engine);
+        let sql = "SELECT g.b FROM GRAPH_TABLE (
+                       MATCH (a:Person {id: $start})-[:KNOWS]->(b:Person)
+                       COLUMNS (b.id AS b)
+                   ) g ORDER BY g.b";
+        for (start, expected) in [(1, vec![2, 4]), (2, vec![3, 5]), (999, vec![])] {
+            let values = params(&[("start", start.into())]);
+            let batch = sql_engine.execute(sql, values.clone()).await.unwrap();
+            assert_eq!(int_column(&batch, "b"), expected);
+
+            let batches: Vec<RecordBatch> = sql_engine
+                .execute_stream(sql, values.clone())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let streamed: Vec<i64> = batches.iter().flat_map(|b| int_column(b, "b")).collect();
+            assert_eq!(streamed, expected);
+
+            let analyzed = sql_engine.explain_analyze(sql, values).await.unwrap();
+            assert!(
+                analyzed.contains("ParamRowExec") && analyzed.contains("NodeLookupExec"),
+                "{analyzed}"
+            );
+        }
     }
 
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves

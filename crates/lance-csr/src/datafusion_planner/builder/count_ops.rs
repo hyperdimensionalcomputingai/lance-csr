@@ -929,7 +929,12 @@ impl DataFusionPlanner {
     /// each, through the rest of the pattern and into the aggregate (eager aggregation,
     /// as in [`Self::try_build_two_hop_count`]). `None` (plan as usual) for any other query.
     ///
-    /// Applies when `x` is not pinned to one id, the hop's mean fan-out at `m` is at least
+    /// `x` may sit anywhere in the planned chain, since the start order may not begin
+    /// there: at the root, the rest is planned from `m` and joins the counts on `m`'s id;
+    /// at a hop's target, the rest is every other hop as planned, and `x` is counted on
+    /// each of its rows, so a selective start still bounds the work.
+    ///
+    /// Applies when neither `x` nor the plan's start is pinned to one id, the hop's mean fan-out at `m` is at least
     /// two, every aggregate is a plain count of rows, and the group keys are properties or
     /// variables other than `x` and `r`. `WHERE` conjuncts over `x` alone filter the counted neighbours; any
     /// other conjunct that reads `x` or `r` keeps the usual plan.
@@ -953,7 +958,7 @@ impl DataFusionPlanner {
             op = input;
             hops.push(op);
         }
-        let Some((first, root_op)) = Hop::of(op) else {
+        let Some((_, root_op)) = Hop::of(op) else {
             return Ok(None);
         };
         let LogicalOperator::ScanByLabel {
@@ -967,33 +972,168 @@ impl DataFusionPlanner {
         if self.start_is_anchored(ctx, root, root_properties, &predicates) {
             return Ok(None);
         }
-        let (x, m) = (root.as_str(), first.target);
-        let counted = |v: &str| v == x || v == "*";
-        let hidden: HashSet<&str> = [x].into_iter().chain(first.relationship).collect();
-        // `x` and `r` appear in no later hop.
-        for hop in &hops[..hops.len() - 1] {
-            let LogicalOperator::Expand {
-                source_variable,
-                target_variable,
-                relationship_variable,
-                ..
-            } = hop
-            else {
+        // The counted node `x` is the root, through the hop from it, or the target of any
+        // hop, through that hop: the start-order code may have put it at either end, or
+        // between. `hops` is last first, so `n - 1` is the hop from the root.
+        let n = hops.len();
+        let picks = std::iter::once((n - 1, true)).chain((0..n).map(|k| (k, false)));
+        for (k, at_root) in picks {
+            let Some((hop, _)) = Hop::of(hops[k]) else {
                 return Ok(None);
             };
-            let names = [
-                Some(source_variable),
-                Some(target_variable),
-                relationship_variable.as_ref(),
-            ];
-            if names
-                .into_iter()
-                .flatten()
-                .any(|n| hidden.contains(n.as_str()))
-            {
-                return Ok(None);
+            let LogicalOperator::Expand {
+                target_label,
+                relationship_types,
+                direction,
+                properties,
+                target_properties,
+                ..
+            } = hop.op
+            else {
+                return Err(crate::error::GraphError::internal(
+                    "Hop::of matched an Expand",
+                ));
+            };
+            let (x, m) = if at_root {
+                (root.as_str(), hop.target)
+            } else {
+                (hop.target, hop.source)
+            };
+            if x == m {
+                continue;
             }
+            if !at_root && self.start_is_anchored(ctx, x, target_properties, &predicates) {
+                continue;
+            }
+            let hidden: HashSet<&str> = [x].into_iter().chain(hop.relationship).collect();
+            // `x` and `r` appear in no other hop.
+            let mut shared = false;
+            for (i, other) in hops.iter().enumerate() {
+                let LogicalOperator::Expand {
+                    source_variable,
+                    target_variable,
+                    relationship_variable,
+                    ..
+                } = other
+                else {
+                    return Ok(None);
+                };
+                let names = [
+                    Some(source_variable),
+                    Some(target_variable),
+                    relationship_variable.as_ref(),
+                ];
+                shared |= i != k
+                    && names
+                        .into_iter()
+                        .flatten()
+                        .any(|n| hidden.contains(n.as_str()));
+            }
+            if shared {
+                continue;
+            }
+            let Some((far, rest)) = self.count_only(ctx, x, &hidden, projections, &predicates)
+            else {
+                continue;
+            };
+            let fan_out = self.fan_out.as_ref().and_then(|f| hop.fan_out(f, m));
+            if !fan_out.is_some_and(|d| d >= 2.0) {
+                continue;
+            }
+            let Some(middle_id) = self.id_column(ctx, m) else {
+                continue;
+            };
+            // The rest of the pattern is every other hop: from `m` when `x` was the root,
+            // and from the planned start otherwise.
+            let mut rest_op = if at_root {
+                LogicalOperator::ScanByLabel {
+                    variable: m.to_string(),
+                    label: target_label.clone(),
+                    properties: target_properties.clone(),
+                }
+            } else {
+                root_op.clone()
+            };
+            for (i, hop) in hops.iter().enumerate().rev() {
+                if i == k {
+                    continue;
+                }
+                let mut hop = (*hop).clone();
+                if let LogicalOperator::Expand { input, .. } = &mut hop {
+                    **input = rest_op;
+                }
+                rest_op = hop;
+            }
+            let toward_x = |input: LogicalOperator| LogicalOperator::Expand {
+                input: Box::new(input),
+                source_variable: m.to_string(),
+                target_variable: x.to_string(),
+                target_label: if at_root { root_label } else { target_label }.clone(),
+                relationship_types: relationship_types.clone(),
+                direction: if at_root {
+                    direction.reversed()
+                } else {
+                    direction.clone()
+                },
+                relationship_variable: None,
+                properties: properties.clone(),
+                target_properties: if at_root {
+                    root_properties
+                } else {
+                    target_properties
+                }
+                .clone(),
+            };
+            let counted = if at_root {
+                // The usual plan would start at `x`: count each `m`'s `x` once, plan the
+                // rest from `m`, and join the counts on `m`'s id. Built in the original
+                // order, so each hop takes the same relationship instance.
+                let scan = LogicalOperator::ScanByLabel {
+                    variable: m.to_string(),
+                    label: target_label.clone(),
+                    properties: target_properties.clone(),
+                };
+                let hop_plan = self.build_operator(ctx, &wrap_filter(toward_x(scan), far))?;
+                let rest_plan = self.build_operator(ctx, &wrap_filter(rest_op, rest))?;
+                let degrees = self.hop_counts(hop_plan, &middle_id, "", 0, false)?;
+                LogicalPlanBuilder::from(rest_plan)
+                    .join(
+                        degrees,
+                        JoinType::Inner,
+                        (vec![middle_id.as_str()], vec!["__m0"]),
+                        None,
+                    )?
+                    .build()
+                    .map_err(|e| self.plan_error("Failed to join a hop's counts", e))?
+            } else {
+                // The planned start comes first, often a selective one: count `x` on each
+                // row the rest reaches, so no `m` the walk misses is counted.
+                let saved = ctx.relationship_instance_idx.clone();
+                let hop = toward_x(wrap_filter(rest_op, rest));
+                let hop_plan = self.build_operator(ctx, &wrap_filter(hop, far))?;
+                let Some(plan) = CsrExpandNode::degrees_on_rows(&hop_plan, "__n0", "__s0") else {
+                    ctx.relationship_instance_idx = saved;
+                    continue;
+                };
+                plan
+            };
+            return self.sum_hop_counts(ctx, counted, projections).map(Some);
         }
+        Ok(None)
+    }
+
+    /// The `WHERE` conjuncts over `x` alone and the rest, when the projections are group
+    /// keys that don't read `hidden` (`x` and its relationship) and plain counts of `x` or
+    /// rows; `None` when anything else reads `x` or the relationship.
+    fn count_only(
+        &self,
+        ctx: &PlanningContext,
+        x: &str,
+        hidden: &HashSet<&str>,
+        projections: &[ProjectionItem],
+        predicates: &[&BooleanExpression],
+    ) -> Option<(Vec<BooleanExpression>, Vec<BooleanExpression>)> {
+        let counted = |v: &str| v == x || v == "*";
         let mut counts = false;
         for p in projections {
             match &p.expression {
@@ -1010,90 +1150,39 @@ impl DataFusionPlanner {
                     {
                         counts = true
                     }
-                    _ => return Ok(None),
+                    _ => return None,
                 },
                 ValueExpression::Property(p) if !hidden.contains(p.variable.as_str()) => {}
                 ValueExpression::Variable(v) if !hidden.contains(v.as_str()) => {}
-                _ => return Ok(None),
+                _ => return None,
             }
         }
         if !counts {
-            return Ok(None);
+            return None;
         }
-        let fan_out = self.fan_out.as_ref().and_then(|f| first.fan_out(f, m));
-        if !fan_out.is_some_and(|d| d >= 2.0) {
-            return Ok(None);
-        }
-        let Some(middle_id) = self.id_column(ctx, m) else {
-            return Ok(None);
-        };
         let (mut far, mut rest) = (vec![], vec![]);
-        for predicate in predicates {
+        for &predicate in predicates {
             let mut names = HashSet::new();
-            if referenced(predicate, &mut names).is_none() {
-                return Ok(None);
-            }
+            referenced(predicate, &mut names)?;
             if names.iter().all(|&n| n == x) {
                 far.push(predicate.clone());
             } else if names.iter().any(|&n| hidden.contains(n)) {
-                return Ok(None);
+                return None;
             } else {
                 rest.push(predicate.clone());
             }
         }
+        Some((far, rest))
+    }
 
-        let LogicalOperator::Expand {
-            target_label,
-            relationship_types,
-            direction,
-            properties,
-            target_properties,
-            ..
-        } = first.op
-        else {
-            return Err(crate::error::GraphError::internal(
-                "Hop::of matched an Expand",
-            ));
-        };
-        let scan = LogicalOperator::ScanByLabel {
-            variable: m.to_string(),
-            label: target_label.clone(),
-            properties: target_properties.clone(),
-        };
-        let hop = LogicalOperator::Expand {
-            input: Box::new(scan.clone()),
-            source_variable: m.to_string(),
-            target_variable: x.to_string(),
-            target_label: root_label.clone(),
-            relationship_types: relationship_types.clone(),
-            direction: direction.reversed(),
-            relationship_variable: None,
-            properties: properties.clone(),
-            target_properties: root_properties.clone(),
-        };
-        // The rest of the pattern, from `m` instead of the hop.
-        let mut rest_op = scan;
-        for hop in hops[..hops.len() - 1].iter().rev() {
-            let mut hop = (*hop).clone();
-            if let LogicalOperator::Expand { input, .. } = &mut hop {
-                **input = rest_op;
-            }
-            rest_op = hop;
-        }
-        // Built in the original order, so each hop takes the same relationship instance.
-        let hop_plan = self.build_operator(ctx, &wrap_filter(hop, far))?;
-        let rest_plan = self.build_operator(ctx, &wrap_filter(rest_op, rest))?;
-
-        let degrees = self.hop_counts(hop_plan, &middle_id, "", 0, false)?;
-        let joined = LogicalPlanBuilder::from(rest_plan)
-            .join(
-                degrees,
-                JoinType::Inner,
-                (vec![middle_id.as_str()], vec!["__m0"]),
-                None,
-            )?
-            .build()
-            .map_err(|e| self.plan_error("Failed to join a hop's counts", e))?;
+    /// `counted`, rows each carrying a count of neighbours `__n0`, aggregated with that
+    /// count's sum in place of each count of rows.
+    fn sum_hop_counts(
+        &self,
+        ctx: &mut PlanningContext,
+        counted: LogicalPlan,
+        projections: &[ProjectionItem],
+    ) -> Result<LogicalPlan> {
         // Each count of rows becomes the sum of the counted neighbours, 0 over no rows.
         let summed = ValueExpression::ScalarFunction {
             name: "coalesce".to_string(),
@@ -1118,8 +1207,7 @@ impl DataFusionPlanner {
                 _ => p.clone(),
             })
             .collect();
-        self.build_project_with_aggregates(ctx, joined, &projections, &[])
-            .map(Some)
+        self.build_project_with_aggregates(ctx, counted, &projections, &[])
     }
 }
 
@@ -1381,16 +1469,46 @@ mod tests {
         assert!(grouped(&follows, &query, true)
             .await
             .contains(&"1,30,3".to_string()));
+        // b, read by nothing but the count, is counted per a just as a is per b.
+        let query = format!("{one}RETURN a.age AS age, count(*) AS n");
+        let rows = grouped(&follows, &query, true).await;
+        assert!(rows.contains(&"30,2".to_string()) && rows.contains(&"60,1".to_string()));
+        // The start order may put a at the end or in the middle of the planned chain.
+        let back = "MATCH (c:Person)<-[:LIVES_IN]-(b:Person)<-[:FOLLOWS]-(a:Person) ";
+        for query in [
+            format!("{back}RETURN c.id AS c, b.age AS age, count(a) AS n"),
+            format!("{back}WHERE c.age < 20 RETURN c.id AS c, b.age AS age, count(*) AS n"),
+            format!("{two}WHERE c.age < 20 RETURN c.id AS c, b.age AS age, count(a) AS n"),
+            format!("{two}WHERE b.age = 30 RETURN c.id AS c, b.age AS age, count(a.id) AS n"),
+        ] {
+            let rows = grouped(&follows, &query, true).await;
+            assert!(rows.contains(&"1,30,3".to_string()), "{query}: {rows:?}");
+        }
+        // Planned from a filtered c, a is counted on the rows that reach b: no scan of
+        // every b, and no join.
+        let query = format!("{back}WHERE c.age < 20 RETURN b.age, count(a) AS n");
+        let plan = engine(&follows, &[], true)
+            .await
+            .explain(&query, HashMap::new())
+            .await
+            .unwrap();
+        assert!(
+            plan.contains("degrees=") && !plan.contains("HashJoinExec"),
+            "{plan}"
+        );
         // Anything else that reads a, or a different aggregate, keeps the usual plan.
         for query in [
-            format!("{one}RETURN a.age, count(*)"),
             format!("{one}RETURN b.id, count(a.age)"),
+            format!("{one}RETURN a.age, b.age, count(*)"),
             format!("{one}RETURN b.id, count(DISTINCT a)"),
             format!("{one}RETURN b.id, sum(b.age)"),
             format!("{one}WHERE a.age < b.age RETURN b.id, count(*)"),
             format!("{two}WHERE c.id <> a.id RETURN c.id, count(*)"),
             // An anchored a is cheaper to walk from than to count across the graph.
             format!("{one}WHERE a.id = 1 RETURN b.id, count(*)"),
+            format!("{back}WHERE c.id = 1 RETURN b.id, count(a)"),
+            format!("{back}WHERE a.id = 1 RETURN b.id, count(a)"),
+            format!("{back}RETURN b.id, a.age, count(*)"),
         ] {
             grouped(&follows, &query, false).await;
         }

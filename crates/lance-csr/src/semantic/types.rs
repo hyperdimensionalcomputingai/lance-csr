@@ -115,6 +115,29 @@ impl SemanticAnalyzer {
                 operator,
                 right,
             } => match (self.expression_type(left), self.expression_type(right)) {
+                (Scalar(left), Scalar(right)) if matches!(operator, ArithmeticOperator::Power) => {
+                    if (left.is_numeric() || left.is_null())
+                        && (right.is_numeric() || right.is_null())
+                    {
+                        Scalar(DataType::Float64)
+                    } else {
+                        Unknown
+                    }
+                }
+                (Scalar(left), Scalar(right))
+                    if matches!(operator, ArithmeticOperator::Add)
+                        && is_string_type(&left)
+                        && is_string_type(&right) =>
+                {
+                    Scalar(string_concat_type(&left, &right))
+                }
+                (Scalar(left), Scalar(right))
+                    if matches!(operator, ArithmeticOperator::Add)
+                        && ((is_string_type(&left) && right.is_null())
+                            || (left.is_null() && is_string_type(&right))) =>
+                {
+                    Scalar(DataType::Null)
+                }
                 (Scalar(left), Scalar(right)) => {
                     BinaryTypeCoercer::new(&left, &arithmetic_operator(operator), &right)
                         .get_result_type()
@@ -140,7 +163,8 @@ impl SemanticAnalyzer {
                         Scalar(DataType::Null) => Scalar(DataType::Null),
                         _ => Unknown,
                     },
-                    "tofloat" | "round" | "floor" | "ceil" | "sqrt" => Scalar(DataType::Float64),
+                    "tofloat" | "round" | "floor" | "ceil" | "sqrt" | "ln" | "log10" | "exp"
+                    | "sin" | "cos" | "atan2" | "pow" | "power" => Scalar(DataType::Float64),
                     "tolower" | "lower" | "toupper" | "upper" | "tostring" | "left" | "right"
                     | "substring" | "trim" | "ltrim" | "rtrim" | "replace" | "type" => {
                         Scalar(DataType::Utf8)
@@ -211,6 +235,41 @@ impl SemanticAnalyzer {
         }
     }
 
+    pub(super) fn validate_arithmetic(
+        &self,
+        left: &ValueExpression,
+        operator: &ArithmeticOperator,
+        right: &ValueExpression,
+    ) -> Result<()> {
+        if matches!(operator, ArithmeticOperator::Power) {
+            let left_type = self.expression_type(left);
+            let right_type = self.expression_type(right);
+            if !left_type.known() || !right_type.known() {
+                return Ok(());
+            }
+            let valid = matches!(
+                (&left_type, &right_type),
+                (ExpressionType::Scalar(l), ExpressionType::Scalar(r))
+                    if (l.is_numeric() || l.is_null()) && (r.is_numeric() || r.is_null())
+            );
+            return if valid {
+                Ok(())
+            } else {
+                Err(GraphError::PlanError {
+                    message: format!(
+                        "Type mismatch in '{} ^ {}': {} and {}",
+                        display_value(left),
+                        display_value(right),
+                        display_type(&left_type),
+                        display_type(&right_type)
+                    ),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                })
+            };
+        }
+        self.validate_binary(left, arithmetic_operator(operator), right)
+    }
+
     pub(super) fn validate_binary(
         &self,
         left: &ValueExpression,
@@ -233,6 +292,15 @@ impl SemanticAnalyzer {
                 | Operator::GtEq
         );
         let compatible = match (&left_type, &right_type) {
+            // Cypher overloads `+` for string concatenation (with null propagation).
+            (Scalar(left), Scalar(right))
+                if operator == Operator::Plus
+                    && ((is_string_type(left) && is_string_type(right))
+                        || (is_string_type(left) && right.is_null())
+                        || (left.is_null() && is_string_type(right))) =>
+            {
+                true
+            }
             // DataFusion decides scalar compatibility; it casts the string side of a
             // string-number comparison, as queries did before this check existed.
             (Scalar(left), Scalar(right)) => BinaryTypeCoercer::new(left, &operator, right)
@@ -258,6 +326,23 @@ impl SemanticAnalyzer {
                 location: snafu::Location::new(file!(), line!(), column!()),
             })
         }
+    }
+}
+
+fn is_string_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn string_concat_type(left: &DataType, right: &DataType) -> DataType {
+    if matches!(left, DataType::LargeUtf8) || matches!(right, DataType::LargeUtf8) {
+        DataType::LargeUtf8
+    } else if matches!(left, DataType::Utf8View) && matches!(right, DataType::Utf8View) {
+        DataType::Utf8View
+    } else {
+        DataType::Utf8
     }
 }
 
@@ -299,7 +384,10 @@ fn display_value(value: &ValueExpression) -> String {
         } => format!(
             "({} {} {})",
             display_value(left),
-            arithmetic_operator(operator),
+            match operator {
+                ArithmeticOperator::Power => "^".to_string(),
+                other => arithmetic_operator(other).to_string(),
+            },
             display_value(right)
         ),
         _ => format!("{value:?}"),
@@ -313,6 +401,7 @@ pub(super) fn arithmetic_operator(operator: &ArithmeticOperator) -> Operator {
         ArithmeticOperator::Multiply => Operator::Multiply,
         ArithmeticOperator::Divide => Operator::Divide,
         ArithmeticOperator::Modulo => Operator::Modulo,
+        ArithmeticOperator::Power => unreachable!("handled by validate_arithmetic"),
     }
 }
 

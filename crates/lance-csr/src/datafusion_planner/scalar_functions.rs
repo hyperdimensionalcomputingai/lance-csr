@@ -25,6 +25,28 @@ struct CypherScalar {
     signature: Signature,
 }
 
+fn anchor_regex(pattern: &str) -> String {
+    // Preserve leading inline flags such as `(?i)` or `(?is)` before `^(?:...)`.
+    let mut split = 0;
+    let mut rest = pattern;
+    while let Some(after) = rest.strip_prefix("(?") {
+        if let Some(end) = after.find(')') {
+            let flags = &after[..end];
+            if !flags.is_empty()
+                && flags
+                    .bytes()
+                    .all(|b| matches!(b, b'i' | b'm' | b's' | b'U' | b'u' | b'x' | b'R' | b'-'))
+            {
+                split += 2 + end + 1;
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        break;
+    }
+    format!("{}^(?:{})$", &pattern[..split], rest)
+}
+
 fn is_string(t: &DataType) -> bool {
     matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
 }
@@ -48,7 +70,10 @@ impl ScalarUDFImpl for CypherScalar {
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         for (i, t) in types.iter().enumerate() {
             let valid = match self.name.as_str() {
-                "__string_contains" | "__string_starts_with" | "__string_ends_with" => true,
+                "__string_contains"
+                | "__string_starts_with"
+                | "__string_ends_with"
+                | "__string_regex" => true,
                 "range" => t.is_integer(),
                 "__predicate_all" | "__predicate_any" | "__predicate_none"
                 | "__predicate_single" => list_field(t)
@@ -90,7 +115,8 @@ impl ScalarUDFImpl for CypherScalar {
             | "__predicate_single"
             | "__string_contains"
             | "__string_starts_with"
-            | "__string_ends_with" => DataType::Boolean,
+            | "__string_ends_with"
+            | "__string_regex" => DataType::Boolean,
             "size" => DataType::Int64,
             "range" => DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
             "split" | "keys" | "__entity_keys" | "labels" => {
@@ -112,7 +138,7 @@ impl ScalarUDFImpl for CypherScalar {
         let output_type = args.return_type().clone();
         if matches!(
             self.name.as_str(),
-            "__string_contains" | "__string_starts_with" | "__string_ends_with"
+            "__string_contains" | "__string_starts_with" | "__string_ends_with" | "__string_regex"
         ) && args
             .args
             .iter()
@@ -319,6 +345,35 @@ impl ScalarUDFImpl for CypherScalar {
             } else {
                 Ok(result)
             };
+        }
+        if self.name == "__string_regex" {
+            let text = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Utf8)?;
+            let anchored: ColumnarValue = match &args.args[1] {
+                ColumnarValue::Scalar(p) => {
+                    let s = p.cast_to(&DataType::Utf8)?;
+                    match s {
+                        ScalarValue::Utf8(Some(pat)) => {
+                            ColumnarValue::Scalar(ScalarValue::Utf8(Some(anchor_regex(&pat))))
+                        }
+                        _ => ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+                    }
+                }
+                ColumnarValue::Array(p) => {
+                    let arr = cast(p, &DataType::Utf8)?;
+                    let anchored: StringArray = arr
+                        .as_string::<i32>()
+                        .iter()
+                        .map(|opt| opt.map(anchor_regex))
+                        .collect();
+                    ColumnarValue::Array(Arc::new(anchored))
+                }
+            };
+            args.args = vec![ColumnarValue::Array(text), anchored];
+            args.arg_fields = vec![
+                Arc::new(Field::new("str", DataType::Utf8, true)),
+                Arc::new(Field::new("pattern", DataType::Utf8, true)),
+            ];
+            return datafusion::functions::regex::regexp_like().invoke_with_args(args);
         }
         if matches!(
             self.name.as_str(),
