@@ -3872,6 +3872,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn first_clause_optional_match_emits_null_when_unmatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = lance_graph_engine(dir.path(), true).await;
+
+        let node_query = "OPTIONAL MATCH (p:Person {id: $id}) RETURN p.id AS id";
+        let hit = engine
+            .execute(node_query, params(&[("id", 1.into())]))
+            .await
+            .unwrap();
+        assert_eq!(int_column(&hit, "id"), vec![1]);
+        let miss = engine
+            .execute(node_query, params(&[("id", 999.into())]))
+            .await
+            .unwrap();
+        assert_eq!(miss.num_rows(), 1);
+        assert!(miss.column(0).is_null(0));
+
+        // Matches finbench/tcr3 shape: leading OPTIONAL MATCH shortestPath + NULL fallback.
+        let path_query =
+            "OPTIONAL MATCH p = shortestPath((a:Person {id: $s})-[:KNOWS*]->(b:Person {id: $t})) \
+                          WHERE all(e IN relationships(p) WHERE $min_id < a.id) \
+                          RETURN CASE WHEN p IS NULL THEN -1 ELSE length(p) END AS len";
+        let connected = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 2.into()), ("min_id", 0.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&connected, "len"), vec![1]);
+        let filtered_out = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 2.into()), ("min_id", 10.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&filtered_out, "len"), vec![-1]);
+        let missing = engine
+            .execute(
+                path_query,
+                params(&[("s", 1.into()), ("t", 999.into()), ("min_id", 0.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&missing, "len"), vec![-1]);
+    }
+
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves
     /// schema on empty results, and enforces the same read-only checks as `execute`.
     #[tokio::test]

@@ -2224,7 +2224,8 @@ impl<'a> LogicalPlanner<'a> {
             feature: format!("OPTIONAL MATCH {what}"),
             location: Location::new(file!(), line!(), column!()),
         };
-        let base = base.ok_or_else(|| unsupported("as the first clause"))?;
+        let first_clause = base.is_none();
+        let base = base.unwrap_or(LogicalOperator::SingleRow);
         let mut shared = Vec::new();
         for pattern in &clause.patterns {
             let nodes: Vec<&NodePattern> = match pattern {
@@ -2302,41 +2303,43 @@ impl<'a> LogicalPlanner<'a> {
             }
         }
         // The seed also carries the earlier scalars its WHERE reads (`friend IN friends`).
-        if let Some(w) = &clause.where_clause {
-            let mut names = std::collections::HashSet::new();
-            crate::pattern_order::boolean_variables(&w.expression, &mut names);
-            // A pattern predicate can read earlier variables too (`(post)-->()<--(person)`).
-            let mut in_patterns = std::collections::HashSet::new();
-            crate::pattern_order::exists_variables(&w.expression, &mut in_patterns);
-            names.extend(
-                in_patterns
-                    .into_iter()
-                    .filter(|n| self.variables.contains_key(*n)),
-            );
-            let local = crate::pattern_order::pattern_variables(&clause.patterns);
-            let mut scalars: Vec<String> = names
-                .into_iter()
-                .filter(|n| !local.contains(*n) && !shared.iter().any(|v| v == *n))
-                .map(str::to_string)
-                .collect();
-            scalars.sort();
-            for variable in &scalars {
-                // Binding variables distinguish iterator contexts. Untracked aggregate
-                // captures can be re-evaluated in a different order by the seed plan.
-                if !self.variables.contains_key(variable) && !shared.is_empty() {
-                    continue;
-                }
-                keys.push(
-                    self.variables
-                        .get(variable)
-                        .and_then(|label| self.config.get_node_mapping(label))
-                        .map(|mapping| qualify_column(variable, &mapping.id_field))
-                        .unwrap_or_else(|| variable.to_lowercase()),
+        if !first_clause {
+            if let Some(w) = &clause.where_clause {
+                let mut names = std::collections::HashSet::new();
+                crate::pattern_order::boolean_variables(&w.expression, &mut names);
+                // A pattern predicate can read earlier variables too (`(post)-->()<--(person)`).
+                let mut in_patterns = std::collections::HashSet::new();
+                crate::pattern_order::exists_variables(&w.expression, &mut in_patterns);
+                names.extend(
+                    in_patterns
+                        .into_iter()
+                        .filter(|n| self.variables.contains_key(*n)),
                 );
+                let local = crate::pattern_order::pattern_variables(&clause.patterns);
+                let mut scalars: Vec<String> = names
+                    .into_iter()
+                    .filter(|n| !local.contains(*n) && !shared.iter().any(|v| v == *n))
+                    .map(str::to_string)
+                    .collect();
+                scalars.sort();
+                for variable in &scalars {
+                    // Binding variables distinguish iterator contexts. Untracked aggregate
+                    // captures can be re-evaluated in a different order by the seed plan.
+                    if !self.variables.contains_key(variable) && !shared.is_empty() {
+                        continue;
+                    }
+                    keys.push(
+                        self.variables
+                            .get(variable)
+                            .and_then(|label| self.config.get_node_mapping(label))
+                            .map(|mapping| qualify_column(variable, &mapping.id_field))
+                            .unwrap_or_else(|| variable.to_lowercase()),
+                    );
+                }
+                carried.extend(scalars);
             }
-            carried.extend(scalars);
         }
-        if carried.is_empty() && keys.is_empty() {
+        if !first_clause && carried.is_empty() && keys.is_empty() {
             return Err(unsupported("without a variable bound by an earlier clause"));
         }
         let mut projections: Vec<_> = carried
@@ -2387,7 +2390,8 @@ impl<'a> LogicalPlanner<'a> {
             optional: false,
             where_clause: None,
         };
-        let mut optional = self.plan_match_clause_with_base(Some(seed), &inner, None)?;
+        let optional_base = if first_clause { None } else { Some(seed) };
+        let mut optional = self.plan_match_clause_with_base(optional_base, &inner, None)?;
         if let Some(w) = &clause.where_clause {
             optional = self.filter(optional, &w.expression)?;
         }
