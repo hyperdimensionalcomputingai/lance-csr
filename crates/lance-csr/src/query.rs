@@ -414,6 +414,8 @@ pub struct CypherQuery {
     fan_out: Option<crate::logical_plan::FanOut>,
     /// Optional endpoint coverage per relationship type and direction; see [`FanOut`]
     coverage: Option<crate::logical_plan::FanOut>,
+    /// Optional total row count per lowercased node label, for unfiltered cost-based ordering.
+    node_rows: Option<HashMap<String, usize>>,
     /// An unoptimized template belonging to the caller's catalog snapshot.
     cached_plan: Option<Arc<CachedPlan>>,
     /// Whether an engine already checked the sources against `config` when it opened them.
@@ -449,6 +451,7 @@ impl CypherQuery {
             adjacency: None,
             fan_out: None,
             coverage: None,
+            node_rows: None,
             cached_plan: None,
             sources_checked: false,
         })
@@ -493,6 +496,14 @@ impl CypherQuery {
     pub fn with_coverage(mut self, coverage: crate::logical_plan::FanOut) -> Self {
         self.cached_plan = None;
         self.coverage = Some(coverage);
+        self
+    }
+
+    /// Total row count per lowercased node label, used to pick the start node and hop order
+    /// of unfiltered patterns by estimated intermediate row count.
+    pub(crate) fn with_node_rows(mut self, node_rows: HashMap<String, usize>) -> Self {
+        self.cached_plan = None;
+        self.node_rows = Some(node_rows);
         self
     }
 
@@ -1461,6 +1472,7 @@ impl CypherQuery {
         let mut logical_planner = LogicalPlanner::new(config)
             .with_fan_out(self.fan_out.as_ref())
             .with_coverage(self.coverage.as_ref())
+            .with_node_rows(self.node_rows.as_ref())
             .with_adjacency(self.adjacency.as_ref());
         let ast = if parameterized {
             written
@@ -1886,6 +1898,7 @@ impl CypherQueryBuilder {
             adjacency: None,
             fan_out: None,
             coverage: None,
+            node_rows: None,
             cached_plan: None,
             sources_checked: false,
         };

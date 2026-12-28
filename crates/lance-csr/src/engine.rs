@@ -475,6 +475,7 @@ fn configured_query(
         .with_config(config.clone())
         .with_fan_out(state.fan_out())
         .with_coverage(state.coverage())
+        .with_node_rows(state.node_rows())
         .with_checked_sources();
     Ok(if use_csr {
         query.with_adjacency(state.adjacency_catalog())
@@ -669,13 +670,17 @@ impl EngineState {
             .collect()
     }
 
-    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
-    fn coverage(&self) -> FanOut {
-        let node_rows: HashMap<String, usize> = self
-            .key_stats
+    /// Total row count per node label (lowercased), for cost-based ordering of unfiltered patterns.
+    fn node_rows(&self) -> HashMap<String, usize> {
+        self.key_stats
             .iter()
             .filter_map(|(name, entry)| entry.node_rows.map(|rows| (name.to_lowercase(), rows)))
-            .collect();
+            .collect()
+    }
+
+    /// Fraction of each endpoint label's nodes participating in a relationship type, both directions.
+    fn coverage(&self) -> FanOut {
+        let node_rows = self.node_rows();
         compute_coverage(
             &node_rows,
             self.key_stats

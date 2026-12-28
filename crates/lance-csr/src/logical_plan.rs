@@ -269,6 +269,7 @@ pub struct LogicalPlanner<'a> {
     config: &'a GraphConfig,
     fan_out: Option<&'a FanOut>,
     coverage: Option<&'a FanOut>,
+    node_rows: Option<&'a HashMap<String, usize>>,
     adjacency: Option<&'a crate::csr_expand::AdjacencyCatalog>,
     /// Mark columns created for EXISTS subqueries so far (names `__exists_<n>`).
     exists_marks: usize,
@@ -324,6 +325,7 @@ impl<'a> LogicalPlanner<'a> {
             config,
             fan_out: None,
             coverage: None,
+            node_rows: None,
             adjacency: None,
             exists_marks: 0,
             node_lists: HashMap::new(),
@@ -350,6 +352,13 @@ impl<'a> LogicalPlanner<'a> {
     /// `fan_out * coverage`.
     pub fn with_coverage(mut self, coverage: Option<&'a FanOut>) -> Self {
         self.coverage = coverage;
+        self
+    }
+
+    /// Use `node_rows` (lowercased label -> row count) for cost-based ordering of
+    /// unfiltered patterns.
+    pub(crate) fn with_node_rows(mut self, node_rows: Option<&'a HashMap<String, usize>>) -> Self {
+        self.node_rows = node_rows;
         self
     }
 
@@ -825,6 +834,7 @@ impl<'a> LogicalPlanner<'a> {
             let mut planner = LogicalPlanner::new(self.config)
                 .with_fan_out(self.fan_out)
                 .with_coverage(self.coverage)
+                .with_node_rows(self.node_rows)
                 .with_adjacency(self.adjacency);
             planner.rich_paths = self.rich_paths;
             planner.wildcard_relationships = self.wildcard_relationships;
@@ -1208,6 +1218,7 @@ impl<'a> LogicalPlanner<'a> {
                     self.config,
                     self.fan_out,
                     self.coverage,
+                    self.node_rows,
                 )
             })
             .flatten();
