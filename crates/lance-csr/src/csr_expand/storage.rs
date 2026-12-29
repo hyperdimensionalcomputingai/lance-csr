@@ -1695,6 +1695,14 @@ impl fmt::Debug for TargetLookup {
 }
 
 impl TargetLookup {
+    /// Qualified output name of the target node's id column, if still projected.
+    pub(super) fn id_column(&self) -> Option<&str> {
+        self.columns
+            .iter()
+            .position(|&c| c == self.rows.id_index)
+            .map(|i| self.fields[i].name().as_str())
+    }
+
     /// Qualified output name (`b__name`) -> the node table's own column name, for
     /// every column of the table, including ones pruned from the output.
     pub(super) fn raw_columns(&self) -> HashMap<String, String> {

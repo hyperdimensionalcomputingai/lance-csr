@@ -327,7 +327,8 @@ impl ExtensionPlanner for CsrExtensionPlanner {
                 node.outer,
                 Arc::new(node.schema.as_arrow().clone()),
             )
-            .with_exclude_edge_columns(node.exclude_edge_columns.clone()),
+            .with_exclude_edge_columns(node.exclude_edge_columns.clone())
+            .with_exclude_endpoints(node.exclude_endpoints.clone(), node.direction.clone()),
         )))
     }
 }
@@ -376,7 +377,7 @@ impl OptimizerRule for PushCsrTargetFilters {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> datafusion::common::Result<Transformed<LogicalPlan>> {
-        plan.transform_up(|node| {
+        let first = plan.transform_up(|node| {
             let LogicalPlan::Filter(filter) = &node else {
                 return Ok(Transformed::no(node));
             };
@@ -468,8 +469,245 @@ impl OptimizerRule for PushCsrTargetFilters {
                     None => rebuilt,
                 },
             ))
-        })
+        })?;
+        let second = rewrite_endpoint_exclusions(first.data)?;
+        Ok(Transformed::new(
+            second.data,
+            first.transformed || second.transformed,
+            second.tnr,
+        ))
     }
+}
+
+/// Replace `exclude_edge_columns` with endpoint-count exclusions (`exclude_endpoints`)
+/// across any connected component of colliding `CsrExpandNode`s where every hop is
+/// indistinguishable over parallel edges (no relationship properties, no edge filters,
+/// no outer/traversal/degrees, same orientation class, and no intervening cardinality
+/// change). Once replaced, `PruneCsrTargetColumns` drops the unused occurrence columns
+/// from both hops so neither needs to unpack or materialize physical edge row IDs.
+fn rewrite_endpoint_exclusions(
+    plan: LogicalPlan,
+) -> datafusion::common::Result<Transformed<LogicalPlan>> {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use std::collections::HashSet;
+
+    struct OccHop {
+        src_col: String,
+        dst_col: String,
+        undirected: bool,
+        eligible: bool,
+        excludes: Vec<String>,
+    }
+
+    let mut hops: HashMap<String, OccHop> = HashMap::new();
+    let mut pinned: HashSet<String> = HashSet::new();
+    let is_occ = |name: &str| name.starts_with(crate::path_value::EDGE_OCCURRENCE_PREFIX);
+    let passes_through = |e: &Expr| match e {
+        Expr::Column(_) => true,
+        Expr::Alias(a) => matches!(a.expr.as_ref(), Expr::Column(_)),
+        _ => false,
+    };
+
+    plan.apply(|node| {
+        if let LogicalPlan::Extension(ext) = node {
+            if let Some(csr) = ext.node.as_any().downcast_ref::<CsrExpandNode>() {
+                let occ = csr.endpoints[2]
+                    .as_ref()
+                    .map(|f| f.name().as_str())
+                    .filter(|n| is_occ(n));
+                let undirected = csr.direction == crate::ast::RelationshipDirection::Undirected;
+                let end_col = csr.target_id_column().map(str::to_string);
+                let eligible = !csr.outer
+                    && csr.traversal.is_none()
+                    && csr.degrees.is_none()
+                    && csr.edge.is_none()
+                    && csr.edge_filter.is_none()
+                    && end_col.is_some();
+
+                if let Some(occ_name) = occ {
+                    let end = end_col.unwrap_or_default();
+                    let (src_col, dst_col) = match csr.direction {
+                        crate::ast::RelationshipDirection::Incoming => {
+                            (end, csr.key_column.clone())
+                        }
+                        crate::ast::RelationshipDirection::Outgoing
+                        | crate::ast::RelationshipDirection::Undirected => {
+                            (csr.key_column.clone(), end)
+                        }
+                    };
+                    if !eligible {
+                        pinned.insert(occ_name.to_string());
+                    }
+                    hops.insert(
+                        occ_name.to_string(),
+                        OccHop {
+                            src_col,
+                            dst_col,
+                            undirected,
+                            eligible,
+                            excludes: csr.exclude_edge_columns.clone(),
+                        },
+                    );
+                } else {
+                    for ex in &csr.exclude_edge_columns {
+                        pinned.insert(ex.clone());
+                    }
+                }
+                return Ok(TreeNodeRecursion::Continue);
+            }
+        }
+        // Any non-passthrough expression reading an occ column (e.g. an unpushed Filter or Join)
+        // pins it.
+        let projection = matches!(node, LogicalPlan::Projection(_));
+        for e in node.expressions() {
+            if projection && passes_through(&e) {
+                continue;
+            }
+            for c in e.column_refs() {
+                if is_occ(&c.name) {
+                    pinned.insert(c.name.clone());
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
+    if hops.is_empty() {
+        return Ok(Transformed::no(plan));
+    }
+
+    // True if a Limit, Distinct, or Aggregate sits between `hop2` (whose input is `plan`)
+    // and the producer of `occ_col`, which could alter parallel-edge multiplicity.
+    let has_cardinality_barrier =
+        |plan: &LogicalPlan, occ_col: &str| -> datafusion::common::Result<bool> {
+            let mut barrier = false;
+            plan.apply(|node| {
+                if matches!(
+                    node,
+                    LogicalPlan::Limit(_) | LogicalPlan::Distinct(_) | LogicalPlan::Aggregate(_)
+                ) && node.inputs().iter().any(|inp| {
+                    inp.schema()
+                        .index_of_column_by_name(None, occ_col)
+                        .is_some()
+                }) {
+                    barrier = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(barrier)
+        };
+
+    // Verify pairwise compatibility and input schema availability for every excluded column.
+    plan.apply(|node| {
+        if let LogicalPlan::Extension(ext) = node {
+            if let Some(csr) = ext.node.as_any().downcast_ref::<CsrExpandNode>() {
+                if csr.exclude_edge_columns.is_empty() {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                let occ = csr.endpoints[2]
+                    .as_ref()
+                    .map(|f| f.name().as_str())
+                    .filter(|n| is_occ(n));
+                let undirected = csr.direction == crate::ast::RelationshipDirection::Undirected;
+                for ex in &csr.exclude_edge_columns {
+                    let ok = match hops.get(ex) {
+                        Some(prev) => {
+                            prev.eligible
+                                && prev.undirected == undirected
+                                && !has_cardinality_barrier(&csr.input, ex)?
+                                && csr
+                                    .input
+                                    .schema()
+                                    .index_of_column_by_name(None, &prev.src_col)
+                                    .is_some()
+                                && csr
+                                    .input
+                                    .schema()
+                                    .index_of_column_by_name(None, &prev.dst_col)
+                                    .is_some()
+                        }
+                        None => false,
+                    };
+                    if !ok {
+                        pinned.insert(ex.clone());
+                        if let Some(occ_name) = occ {
+                            pinned.insert(occ_name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
+    // Propagate pinning across connected components of exclude_edge_columns so no component
+    // mixes endpoint-count skipping with physical-ID exclusion.
+    loop {
+        let mut changed = false;
+        for (occ, info) in &hops {
+            let occ_pinned = pinned.contains(occ);
+            let any_ex_pinned = info.excludes.iter().any(|ex| pinned.contains(ex));
+            if occ_pinned || any_ex_pinned {
+                if pinned.insert(occ.clone()) {
+                    changed = true;
+                }
+                for ex in &info.excludes {
+                    if pinned.insert(ex.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    plan.transform_up(|node| {
+        let LogicalPlan::Extension(ext) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(csr) = ext.node.as_any().downcast_ref::<CsrExpandNode>() else {
+            return Ok(Transformed::no(node));
+        };
+        if csr.exclude_edge_columns.is_empty() {
+            return Ok(Transformed::no(node));
+        }
+        let occ = csr.endpoints[2]
+            .as_ref()
+            .map(|f| f.name().as_str())
+            .filter(|n| is_occ(n));
+        if occ.is_none_or(|n| pinned.contains(n)) {
+            return Ok(Transformed::no(node));
+        }
+        let mut new_exclude_cols = Vec::new();
+        let mut new_exclude_eps = csr.exclude_endpoints.clone();
+        let mut changed = false;
+        for ex in &csr.exclude_edge_columns {
+            if !pinned.contains(ex) {
+                if let Some(prev) = hops.get(ex) {
+                    new_exclude_eps.push(expand_exec::ExcludeEndpoint {
+                        src_column: prev.src_col.clone(),
+                        dst_column: prev.dst_col.clone(),
+                        undirected: prev.undirected,
+                    });
+                    changed = true;
+                    continue;
+                }
+            }
+            new_exclude_cols.push(ex.clone());
+        }
+        if !changed {
+            return Ok(Transformed::no(node));
+        }
+        let mut pushed = csr.clone();
+        pushed.exclude_edge_columns = new_exclude_cols;
+        pushed.exclude_endpoints = new_exclude_eps;
+        Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+            node: Arc::new(pushed),
+        })))
+    })
 }
 
 /// If `expr` is `NOT (a = b)` or `a != b` (in either operand order) comparing `edge_col`

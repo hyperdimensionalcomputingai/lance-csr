@@ -582,7 +582,8 @@ impl DataFusionPlanner {
             adjacency,
             target,
             edge,
-        )?;
+        )?
+        .with_direction(direction.clone());
         Ok(Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         })))

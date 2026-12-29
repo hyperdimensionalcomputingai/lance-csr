@@ -35,7 +35,31 @@ use super::{
     TargetColumns, TargetLookup, TargetScanState, Targets, TrailCursor, TrailWalk,
     EDGE_MASK_FRACTION,
 };
+use crate::ast::RelationshipDirection;
 use crate::error::Result;
+
+/// Prior colliding hop's physical endpoints, used to skip one matching edge per
+/// equal-endpoint occurrence without materializing physical edge row IDs.
+///
+/// Only valid when both hops are over the same relationship table, have the same
+/// orientation class (both directed or both undirected), and neither hop reads or
+/// filters relationship properties.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ExcludeEndpoint {
+    /// Input column holding the prior hop's physical source node id (or first endpoint if undirected).
+    pub(super) src_column: String,
+    /// Input column holding the prior hop's physical target node id (or second endpoint if undirected).
+    pub(super) dst_column: String,
+    /// True when both hops are undirected (unordered endpoint comparison).
+    pub(super) undirected: bool,
+}
+
+impl fmt::Display for ExcludeEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let sep = if self.undirected { "-" } else { "->" };
+        write!(f, "{}{}{}", self.src_column, sep, self.dst_column)
+    }
+}
 
 /// Logical node: append `(key_output, neighbor_output)` for every neighbour of `key_column`.
 #[derive(Clone)]
@@ -62,6 +86,11 @@ pub struct CsrExpandNode {
     /// Input columns holding prior physical edge occurrences (from the same relationship
     /// table) that must differ from this hop's edge row.
     pub(super) exclude_edge_columns: Vec<String>,
+    /// Prior colliding hops' endpoint columns for endpoint-count exclusion without
+    /// materializing edge occurrence IDs.
+    pub(super) exclude_endpoints: Vec<ExcludeEndpoint>,
+    /// Direction of this hop (`Outgoing`, `Incoming`, or `Undirected`).
+    pub(super) direction: RelationshipDirection,
     pub(super) traversal: Option<Arc<TrailWalk>>,
     /// When set, one row per input row with its neighbours' count and the self-loops
     /// among them (see [`CsrExpandNode::degrees_plan`]) instead of one row per neighbour.
@@ -120,6 +149,8 @@ impl CsrExpandNode {
             edge_filter: None,
             closing_column: None,
             exclude_edge_columns: Vec::new(),
+            exclude_endpoints: Vec::new(),
+            direction: RelationshipDirection::Outgoing,
             traversal: None,
             degrees: None,
             outer: false,
@@ -139,6 +170,7 @@ impl CsrExpandNode {
         let simple = node.target.is_some()
             && node.closing_column.is_none()
             && node.exclude_edge_columns.is_empty()
+            && node.exclude_endpoints.is_empty()
             && node.traversal.is_none()
             && node.degrees.is_none();
         let node = node.clone().into_outer().ok().filter(|_| simple)?;
@@ -221,6 +253,7 @@ impl CsrExpandNode {
             && !node.outer
             && node.closing_column.is_none()
             && node.exclude_edge_columns.is_empty()
+            && node.exclude_endpoints.is_empty()
             && node.traversal.is_none()
             && node.degrees.is_none();
         let target = node.target.as_ref().filter(|_| simple)?;
@@ -259,6 +292,20 @@ impl CsrExpandNode {
         self
     }
 
+    pub(crate) fn with_direction(mut self, direction: RelationshipDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// Output column holding this hop's target (neighbor) node id.
+    pub(super) fn target_id_column(&self) -> Option<&str> {
+        self.target
+            .as_ref()
+            .and_then(TargetLookup::id_column)
+            .or(self.closing_column.as_deref())
+            .or_else(|| self.endpoints[1].as_ref().map(|f| f.name().as_str()))
+    }
+
     pub(crate) fn with_traversal(mut self, traversal: TrailWalk) -> Self {
         self.traversal = Some(Arc::new(traversal));
         self
@@ -285,6 +332,8 @@ impl CsrExpandNode {
         node.edge_filter = self.edge_filter.clone();
         node.closing_column = self.closing_column.clone();
         node.exclude_edge_columns = self.exclude_edge_columns.clone();
+        node.exclude_endpoints = self.exclude_endpoints.clone();
+        node.direction = self.direction.clone();
         node.traversal = self.traversal.clone();
         if let Some(fields) = &self.degrees {
             node.count_degrees(fields.clone())?;
@@ -393,6 +442,8 @@ impl PartialEq for CsrExpandNode {
             && self.edge_filter == other.edge_filter
             && self.closing_column == other.closing_column
             && self.exclude_edge_columns == other.exclude_edge_columns
+            && self.exclude_endpoints == other.exclude_endpoints
+            && self.direction == other.direction
             && match (&self.traversal, &other.traversal) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -417,6 +468,8 @@ impl Hash for CsrExpandNode {
         self.edge_filter.hash(state);
         self.closing_column.hash(state);
         self.exclude_edge_columns.hash(state);
+        self.exclude_endpoints.hash(state);
+        std::mem::discriminant(&self.direction).hash(state);
         self.degrees
             .as_ref()
             .map(|f| [f[0].name(), f[1].name()])
@@ -477,7 +530,12 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
             output_columns,
             std::iter::once(self.key_column.as_str())
                 .chain(self.closing_column.as_deref())
-                .chain(self.exclude_edge_columns.iter().map(String::as_str)),
+                .chain(self.exclude_edge_columns.iter().map(String::as_str))
+                .chain(
+                    self.exclude_endpoints
+                        .iter()
+                        .flat_map(|e| [e.src_column.as_str(), e.dst_column.as_str()]),
+                ),
         )
     }
 
@@ -514,6 +572,14 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
         }
         if !self.exclude_edge_columns.is_empty() {
             write!(f, ", exclude=[{}]", self.exclude_edge_columns.join(", "))?;
+        }
+        if !self.exclude_endpoints.is_empty() {
+            let eps: Vec<String> = self
+                .exclude_endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            write!(f, ", exclude_endpoints=[{}]", eps.join(", "))?;
         }
         if let Some(walk) = &self.traversal {
             let (min_hops, max_hops) = walk.hop_bounds();
@@ -582,6 +648,8 @@ pub struct CsrExpandExec {
     edge_columns_state: Arc<EdgeScanState>,
     closing_column: Option<String>,
     exclude_edge_columns: Vec<String>,
+    exclude_endpoints: Vec<ExcludeEndpoint>,
+    direction: RelationshipDirection,
     traversal: Option<Arc<TrailWalk>>,
     /// Count each input row's neighbours instead of emitting them.
     degrees: bool,
@@ -601,6 +669,16 @@ impl CsrExpandExec {
 
     pub(super) fn with_exclude_edge_columns(mut self, columns: Vec<String>) -> Self {
         self.exclude_edge_columns = columns;
+        self
+    }
+
+    pub(super) fn with_exclude_endpoints(
+        mut self,
+        endpoints: Vec<ExcludeEndpoint>,
+        direction: RelationshipDirection,
+    ) -> Self {
+        self.exclude_endpoints = endpoints;
+        self.direction = direction;
         self
     }
 
@@ -641,6 +719,8 @@ impl CsrExpandExec {
             edge_columns_state: Arc::default(),
             closing_column,
             exclude_edge_columns: Vec::new(),
+            exclude_endpoints: Vec::new(),
+            direction: RelationshipDirection::Outgoing,
             traversal,
             degrees,
             outer,
@@ -675,6 +755,13 @@ const INDEX_CLOSING_FROM: usize = 256;
 /// A long list's neighbours to the edge rows that reach them, for closing edges.
 type HubIndex = Arc<FastMap<i64, Vec<u64>>>;
 
+/// Resolved per-row endpoint arrays for one prior colliding hop.
+struct ExcludedEndpointArrays {
+    src: Int64Array,
+    dst: Int64Array,
+    undirected: bool,
+}
+
 /// One input batch and its current row/occurrence, independent of total fan-out.
 pub(super) struct BatchExpansion {
     batch: RecordBatch,
@@ -688,6 +775,14 @@ pub(super) struct BatchExpansion {
     pub(super) edge_rows: bool,
     /// Per-row physical edge occurrences from prior colliding hops that must be skipped.
     pub(super) excluded: Vec<UInt64Array>,
+    /// Per-row prior colliding hop endpoints for endpoint-count exclusion.
+    exclude_endpoints: Vec<ExcludedEndpointArrays>,
+    /// Hop direction, used by endpoint-count exclusion.
+    direction: RelationshipDirection,
+    /// Input row index for which `skip_targets` was prepared (`usize::MAX` = none).
+    skip_row: usize,
+    /// Remaining `(neighbor_id, count)` skips for `skip_row` (persists across chunk pauses).
+    skip_targets: Vec<(i64, u32)>,
     /// Passing edge rows of the relationship filter, once built: others are skipped.
     pub(super) edge_mask: Option<Arc<EdgeMask>>,
     /// Per input row, in degree mode: neighbours kept, and those equal to the key.
@@ -721,6 +816,10 @@ impl BatchExpansion {
             walk: None,
             edge_rows: false,
             excluded: Vec::new(),
+            exclude_endpoints: Vec::new(),
+            direction: RelationshipDirection::Outgoing,
+            skip_row: usize::MAX,
+            skip_targets: Vec::new(),
             edge_mask: None,
             degrees: None,
             matched: None,
@@ -741,6 +840,87 @@ impl BatchExpansion {
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(self)
+    }
+
+    /// Populate per-row excluded endpoint arrays and hop direction for endpoint-count exclusion.
+    pub(super) fn with_excluded_endpoints(
+        mut self,
+        endpoints: &[(usize, usize, bool)],
+        direction: RelationshipDirection,
+    ) -> datafusion::common::Result<Self> {
+        self.direction = direction;
+        self.exclude_endpoints = endpoints
+            .iter()
+            .map(|&(src_idx, dst_idx, undirected)| {
+                let src = cast(self.batch.column(src_idx), &DataType::Int64)?
+                    .as_primitive::<Int64Type>()
+                    .clone();
+                let dst = cast(self.batch.column(dst_idx), &DataType::Int64)?
+                    .as_primitive::<Int64Type>()
+                    .clone();
+                Ok(ExcludedEndpointArrays {
+                    src,
+                    dst,
+                    undirected,
+                })
+            })
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        Ok(self)
+    }
+
+    /// Populate `skip_targets` for input row `i` (called once per row, surviving chunk pauses).
+    #[inline]
+    fn prepare_skips_for_row(
+        exclude_endpoints: &[ExcludedEndpointArrays],
+        direction: &RelationshipDirection,
+        skip_row: &mut usize,
+        skip_targets: &mut Vec<(i64, u32)>,
+        i: usize,
+        key: i64,
+    ) {
+        *skip_row = i;
+        skip_targets.clear();
+        for ep in exclude_endpoints {
+            if !ep.src.is_valid(i) || !ep.dst.is_valid(i) {
+                continue;
+            }
+            let s = ep.src.value(i);
+            let d = ep.dst.value(i);
+            let skip_neighbor = if ep.undirected {
+                if s == key {
+                    Some(d)
+                } else if d == key {
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                match direction {
+                    RelationshipDirection::Outgoing => (s == key).then_some(d),
+                    RelationshipDirection::Incoming => (d == key).then_some(s),
+                    RelationshipDirection::Undirected => None,
+                }
+            };
+            if let Some(target) = skip_neighbor {
+                if let Some(entry) = skip_targets.iter_mut().find(|(t, _)| *t == target) {
+                    entry.1 += 1;
+                } else {
+                    skip_targets.push((target, 1));
+                }
+            }
+        }
+    }
+
+    /// Consume one pending skip for `neighbor`, returning true if this edge should be skipped.
+    #[inline(always)]
+    fn consume_skip(skips: &mut [(i64, u32)], neighbor: i64) -> bool {
+        for (target, remaining) in skips.iter_mut() {
+            if *target == neighbor && *remaining > 0 {
+                *remaining -= 1;
+                return true;
+            }
+        }
+        false
     }
 
     /// In outer mode, the input rows that produced no row, each with null added
@@ -847,11 +1027,17 @@ impl BatchExpansion {
         };
         let limit = batch_size.max(1);
         let exclude = !self.excluded.is_empty();
+        let skip_endpoints = !self.exclude_endpoints.is_empty();
         if back.is_none() && (!ROWS || self.edge_mask.is_none()) {
             if let Some(base) = adjacency.directed_base() {
-                if let Some(paused) =
-                    self.fill_chunk_base::<ROWS, CLOSING>(base, target, limit, chunk)
-                {
+                let paused = if !ROWS && !exclude && !skip_endpoints {
+                    self.fill_chunk_base_plain::<CLOSING>(base, target, limit, chunk)
+                } else if !ROWS && !exclude && skip_endpoints {
+                    self.fill_chunk_base_skip_endpoints::<CLOSING>(base, target, limit, chunk)
+                } else {
+                    self.fill_chunk_base_rows::<ROWS, CLOSING>(base, target, limit, chunk)
+                };
+                if let Some(paused) = paused {
                     return paused;
                 }
             }
@@ -861,13 +1047,22 @@ impl BatchExpansion {
         } else {
             None
         };
-        let excluded = self.excluded.as_slice();
         'rows: while row < self.keys.len() {
             let i = row;
             let previous_work = work;
             if self.keys.is_valid(i) && self.bound.as_ref().is_none_or(|b| b.is_valid(i)) {
                 let key = self.keys.value(i);
                 let required = self.bound.as_ref().map(|b| b.value(i));
+                if skip_endpoints && self.skip_row != i {
+                    Self::prepare_skips_for_row(
+                        &self.exclude_endpoints,
+                        &self.direction,
+                        &mut self.skip_row,
+                        &mut self.skip_targets,
+                        i,
+                        key,
+                    );
+                }
                 let (mut list, mut from, mut wanted) = (adjacency, key, required);
                 let mut hub = None;
                 if let (true, Some(back), Some(r)) = (CLOSING, &back, required) {
@@ -924,7 +1119,10 @@ impl BatchExpansion {
                         let edge_row = edges[position.forward];
                         position.forward += 1;
                         work += 1;
-                        if exclude && is_edge_excluded(excluded, i, edge_row) {
+                        if exclude && is_edge_excluded(&self.excluded, i, edge_row) {
+                            continue;
+                        }
+                        if skip_endpoints && Self::consume_skip(&mut self.skip_targets, neighbor) {
                             continue;
                         }
                         if chunk.push_match::<ROWS>(
@@ -945,7 +1143,7 @@ impl BatchExpansion {
                         if wanted.is_some_and(|w| w != neighbor as i64) {
                             continue;
                         }
-                        if is_edge_excluded(excluded, i, edge_row) {
+                        if is_edge_excluded(&self.excluded, i, edge_row) {
                             continue;
                         }
                         let neighbor = if CLOSING {
@@ -953,6 +1151,9 @@ impl BatchExpansion {
                         } else {
                             neighbor as i64
                         };
+                        if skip_endpoints && Self::consume_skip(&mut self.skip_targets, neighbor) {
+                            continue;
+                        }
                         if chunk
                             .push_match::<false>(i as u32, neighbor, edge_row, None, target, limit)
                         {
@@ -971,7 +1172,7 @@ impl BatchExpansion {
                         if wanted.is_some_and(|w| w != neighbor as i64) {
                             continue;
                         }
-                        if exclude && is_edge_excluded(excluded, i, edge_row) {
+                        if exclude && is_edge_excluded(&self.excluded, i, edge_row) {
                             continue;
                         }
                         let neighbor = if CLOSING {
@@ -979,6 +1180,9 @@ impl BatchExpansion {
                         } else {
                             neighbor as i64
                         };
+                        if skip_endpoints && Self::consume_skip(&mut self.skip_targets, neighbor) {
+                            continue;
+                        }
                         if chunk.push_match::<ROWS>(
                             i as u32, neighbor, edge_row, edge_mask, target, limit,
                         ) {
@@ -1004,9 +1208,395 @@ impl BatchExpansion {
         work == 1024
     }
 
-    /// Fast path for directed, delta-free hops without an edge mask: hoist `Sources`,
-    /// `Targets`, and `Positions` layout dispatch out of the per-row inner loop.
-    fn fill_chunk_base<const ROWS: bool, const CLOSING: bool>(
+    /// Plain fast path for directed, delta-free hops without edge rows or exclusions:
+    /// isolated from `ROWS`/`exclude` codegen so non-colliding hops keep tight loops.
+    fn fill_chunk_base_plain<const CLOSING: bool>(
+        &mut self,
+        base: &CsrBase,
+        target: Option<&TargetLookup>,
+        limit: usize,
+        chunk: &mut ExpandedRows,
+    ) -> Option<bool> {
+        let start_len = chunk.rows.len();
+        let paused = match (&base.sources, &base.neighbors) {
+            (Sources::Direct { min, offsets, .. }, Targets::Wide(vals)) => {
+                let (min, offsets, vals) = (*min, offsets.as_ref(), vals.as_ref());
+                self.expand_base_slice_plain::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        if key < min {
+                            return 0..0;
+                        }
+                        let i = key.abs_diff(min);
+                        if i >= (offsets.len() - 1) as u64 {
+                            return 0..0;
+                        }
+                        let i = i as usize;
+                        offsets[i] as usize..offsets[i + 1] as usize
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Direct { min, offsets, .. }, Targets::Narrow { min: tmin, deltas }) => {
+                let (min, offsets, tbase, deltas) =
+                    (*min, offsets.as_ref(), *tmin as u64, deltas.as_ref());
+                self.expand_base_slice_plain::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        if key < min {
+                            return 0..0;
+                        }
+                        let i = key.abs_diff(min);
+                        if i >= (offsets.len() - 1) as u64 {
+                            return 0..0;
+                        }
+                        let i = i as usize;
+                        offsets[i] as usize..offsets[i + 1] as usize
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Ranges(ranges), Targets::Wide(vals)) => {
+                let vals = vals.as_ref();
+                self.expand_base_slice_plain::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        ranges
+                            .get(&key)
+                            .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize)
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Ranges(ranges), Targets::Narrow { min: tmin, deltas }) => {
+                let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
+                self.expand_base_slice_plain::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        ranges
+                            .get(&key)
+                            .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize)
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Bitmap(bitmaps), Targets::Wide(vals)) => {
+                let vals = vals.as_ref();
+                self.expand_base_slice_plain::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                            return 0..0;
+                        };
+                        let bit = 1u64 << (key & 63);
+                        let pos = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                        pos..pos + usize::from(bits & bit != 0)
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Bitmap(bitmaps), Targets::Narrow { min: tmin, deltas }) => {
+                let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
+                self.expand_base_slice_plain::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                            return 0..0;
+                        };
+                        let bit = 1u64 << (key & 63);
+                        let pos = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                        pos..pos + usize::from(bits & bit != 0)
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Wide { .. }, _) => return None,
+        };
+        if let Some(target) = target {
+            target.rows.resolve_chunk::<false>(
+                &mut chunk.rows,
+                &mut chunk.neighbor_values,
+                &mut chunk.edge_rows,
+                &mut chunk.target_positions,
+                start_len,
+            );
+        }
+        Some(paused)
+    }
+
+    #[inline(always)]
+    fn expand_base_slice_plain<const CLOSING: bool>(
+        &mut self,
+        limit: usize,
+        chunk: &mut ExpandedRows,
+        mut range_of: impl FnMut(i64) -> std::ops::Range<usize>,
+        mut target_at: impl FnMut(usize) -> i64,
+    ) -> bool {
+        let mut row = self.row;
+        let mut offset = self.position.forward;
+        let mut work = 0usize;
+        let keys = &self.keys;
+        let bound = self.bound.as_ref();
+        'rows: while row < keys.len() {
+            let i = row;
+            let previous_work = work;
+            if keys.is_valid(i) && bound.is_none_or(|b| b.is_valid(i)) {
+                let key = keys.value(i);
+                let wanted = if CLOSING {
+                    bound.map(|b| b.value(i))
+                } else {
+                    None
+                };
+                let base = range_of(key);
+                let start = base.start + offset.min(base.len());
+                let step = (base.end - start).min(1024 - work);
+                for pos in start..start + step {
+                    work += 1;
+                    offset += 1;
+                    let neighbor = target_at(pos);
+                    if CLOSING && wanted.is_some_and(|w| w != neighbor) {
+                        continue;
+                    }
+                    chunk.rows.push(i as u32);
+                    chunk.neighbor_values.push(neighbor);
+                    if chunk.rows.len() == limit {
+                        break 'rows;
+                    }
+                }
+                if work == 1024 {
+                    break;
+                }
+            }
+            if work == previous_work {
+                work += 1;
+            }
+            row += 1;
+            offset = 0;
+            if work == 1024 {
+                break;
+            }
+        }
+        self.row = row;
+        self.position.forward = offset;
+        work == 1024
+    }
+
+    /// Fast path for directed, delta-free hops with endpoint-count exclusion (no edge rows).
+    #[inline(never)]
+    fn fill_chunk_base_skip_endpoints<const CLOSING: bool>(
+        &mut self,
+        base: &CsrBase,
+        target: Option<&TargetLookup>,
+        limit: usize,
+        chunk: &mut ExpandedRows,
+    ) -> Option<bool> {
+        let start_len = chunk.rows.len();
+        let paused = match (&base.sources, &base.neighbors) {
+            (Sources::Direct { min, offsets, .. }, Targets::Wide(vals)) => {
+                let (min, offsets, vals) = (*min, offsets.as_ref(), vals.as_ref());
+                self.expand_base_slice_skip_endpoints::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        if key < min {
+                            return 0..0;
+                        }
+                        let i = key.abs_diff(min);
+                        if i >= (offsets.len() - 1) as u64 {
+                            return 0..0;
+                        }
+                        let i = i as usize;
+                        offsets[i] as usize..offsets[i + 1] as usize
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Direct { min, offsets, .. }, Targets::Narrow { min: tmin, deltas }) => {
+                let (min, offsets, tbase, deltas) =
+                    (*min, offsets.as_ref(), *tmin as u64, deltas.as_ref());
+                self.expand_base_slice_skip_endpoints::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        if key < min {
+                            return 0..0;
+                        }
+                        let i = key.abs_diff(min);
+                        if i >= (offsets.len() - 1) as u64 {
+                            return 0..0;
+                        }
+                        let i = i as usize;
+                        offsets[i] as usize..offsets[i + 1] as usize
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Ranges(ranges), Targets::Wide(vals)) => {
+                let vals = vals.as_ref();
+                self.expand_base_slice_skip_endpoints::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        ranges
+                            .get(&key)
+                            .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize)
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Ranges(ranges), Targets::Narrow { min: tmin, deltas }) => {
+                let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
+                self.expand_base_slice_skip_endpoints::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        ranges
+                            .get(&key)
+                            .map_or(0..0, |&v| (v >> 32) as usize..(v as u32) as usize)
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Bitmap(bitmaps), Targets::Wide(vals)) => {
+                let vals = vals.as_ref();
+                self.expand_base_slice_skip_endpoints::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                            return 0..0;
+                        };
+                        let bit = 1u64 << (key & 63);
+                        let pos = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                        pos..pos + usize::from(bits & bit != 0)
+                    },
+                    |pos| vals[pos] as i64,
+                )
+            }
+            (Sources::Bitmap(bitmaps), Targets::Narrow { min: tmin, deltas }) => {
+                let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
+                self.expand_base_slice_skip_endpoints::<CLOSING>(
+                    limit,
+                    chunk,
+                    |key| {
+                        let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
+                            return 0..0;
+                        };
+                        let bit = 1u64 << (key & 63);
+                        let pos = first as usize + (bits & (bit - 1)).count_ones() as usize;
+                        pos..pos + usize::from(bits & bit != 0)
+                    },
+                    |pos| tbase.wrapping_add(u64::from(deltas[pos])) as i64,
+                )
+            }
+            (Sources::Wide { .. }, _) => return None,
+        };
+        if let Some(target) = target {
+            target.rows.resolve_chunk::<false>(
+                &mut chunk.rows,
+                &mut chunk.neighbor_values,
+                &mut chunk.edge_rows,
+                &mut chunk.target_positions,
+                start_len,
+            );
+        }
+        Some(paused)
+    }
+
+    #[inline(always)]
+    fn expand_base_slice_skip_endpoints<const CLOSING: bool>(
+        &mut self,
+        limit: usize,
+        chunk: &mut ExpandedRows,
+        mut range_of: impl FnMut(i64) -> std::ops::Range<usize>,
+        mut target_at: impl FnMut(usize) -> i64,
+    ) -> bool {
+        let mut row = self.row;
+        let mut offset = self.position.forward;
+        let mut work = 0usize;
+        'rows: while row < self.keys.len() {
+            let i = row;
+            let previous_work = work;
+            if self.keys.is_valid(i) && self.bound.as_ref().is_none_or(|b| b.is_valid(i)) {
+                let key = self.keys.value(i);
+                let wanted = if CLOSING {
+                    self.bound.as_ref().map(|b| b.value(i))
+                } else {
+                    None
+                };
+                if self.skip_row != i {
+                    Self::prepare_skips_for_row(
+                        &self.exclude_endpoints,
+                        &self.direction,
+                        &mut self.skip_row,
+                        &mut self.skip_targets,
+                        i,
+                        key,
+                    );
+                }
+                let base = range_of(key);
+                let start = base.start + offset.min(base.len());
+                let step = (base.end - start).min(1024 - work);
+                if self.skip_targets.is_empty() {
+                    for pos in start..start + step {
+                        work += 1;
+                        offset += 1;
+                        let neighbor = target_at(pos);
+                        if CLOSING && wanted.is_some_and(|w| w != neighbor) {
+                            continue;
+                        }
+                        chunk.rows.push(i as u32);
+                        chunk.neighbor_values.push(neighbor);
+                        if chunk.rows.len() == limit {
+                            break 'rows;
+                        }
+                    }
+                } else {
+                    let skips = self.skip_targets.as_mut_slice();
+                    for pos in start..start + step {
+                        work += 1;
+                        offset += 1;
+                        let neighbor = target_at(pos);
+                        if CLOSING && wanted.is_some_and(|w| w != neighbor) {
+                            continue;
+                        }
+                        if Self::consume_skip(skips, neighbor) {
+                            continue;
+                        }
+                        chunk.rows.push(i as u32);
+                        chunk.neighbor_values.push(neighbor);
+                        if chunk.rows.len() == limit {
+                            break 'rows;
+                        }
+                    }
+                }
+                if work == 1024 {
+                    break;
+                }
+            }
+            if work == previous_work {
+                work += 1;
+            }
+            row += 1;
+            offset = 0;
+            if work == 1024 {
+                break;
+            }
+        }
+        self.row = row;
+        self.position.forward = offset;
+        work == 1024
+    }
+
+    /// Fast path for directed, delta-free hops that emit edge rows or check physical edge exclusions.
+    #[inline(never)]
+    fn fill_chunk_base_rows<const ROWS: bool, const CLOSING: bool>(
         &mut self,
         base: &CsrBase,
         target: Option<&TargetLookup>,
@@ -1018,7 +1608,7 @@ impl BatchExpansion {
         let paused = match (&base.sources, &base.neighbors) {
             (Sources::Direct { min, offsets, .. }, Targets::Wide(vals)) => {
                 let (min, offsets, vals) = (*min, offsets.as_ref(), vals.as_ref());
-                self.expand_base_slice::<ROWS, CLOSING>(
+                self.expand_base_slice_rows::<ROWS, CLOSING>(
                     limit,
                     chunk,
                     edge_rows,
@@ -1039,7 +1629,7 @@ impl BatchExpansion {
             (Sources::Direct { min, offsets, .. }, Targets::Narrow { min: tmin, deltas }) => {
                 let (min, offsets, tbase, deltas) =
                     (*min, offsets.as_ref(), *tmin as u64, deltas.as_ref());
-                self.expand_base_slice::<ROWS, CLOSING>(
+                self.expand_base_slice_rows::<ROWS, CLOSING>(
                     limit,
                     chunk,
                     edge_rows,
@@ -1059,7 +1649,7 @@ impl BatchExpansion {
             }
             (Sources::Ranges(ranges), Targets::Wide(vals)) => {
                 let vals = vals.as_ref();
-                self.expand_base_slice::<ROWS, CLOSING>(
+                self.expand_base_slice_rows::<ROWS, CLOSING>(
                     limit,
                     chunk,
                     edge_rows,
@@ -1073,7 +1663,7 @@ impl BatchExpansion {
             }
             (Sources::Ranges(ranges), Targets::Narrow { min: tmin, deltas }) => {
                 let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
-                self.expand_base_slice::<ROWS, CLOSING>(
+                self.expand_base_slice_rows::<ROWS, CLOSING>(
                     limit,
                     chunk,
                     edge_rows,
@@ -1087,7 +1677,7 @@ impl BatchExpansion {
             }
             (Sources::Bitmap(bitmaps), Targets::Wide(vals)) => {
                 let vals = vals.as_ref();
-                self.expand_base_slice::<ROWS, CLOSING>(
+                self.expand_base_slice_rows::<ROWS, CLOSING>(
                     limit,
                     chunk,
                     edge_rows,
@@ -1104,7 +1694,7 @@ impl BatchExpansion {
             }
             (Sources::Bitmap(bitmaps), Targets::Narrow { min: tmin, deltas }) => {
                 let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
-                self.expand_base_slice::<ROWS, CLOSING>(
+                self.expand_base_slice_rows::<ROWS, CLOSING>(
                     limit,
                     chunk,
                     edge_rows,
@@ -1134,7 +1724,7 @@ impl BatchExpansion {
     }
 
     #[inline(always)]
-    fn expand_base_slice<const ROWS: bool, const CLOSING: bool>(
+    fn expand_base_slice_rows<const ROWS: bool, const CLOSING: bool>(
         &mut self,
         limit: usize,
         chunk: &mut ExpandedRows,
@@ -1610,6 +2200,14 @@ impl DisplayAs for CsrExpandExec {
         if !self.exclude_edge_columns.is_empty() {
             write!(f, ", exclude=[{}]", self.exclude_edge_columns.join(", "))?;
         }
+        if !self.exclude_endpoints.is_empty() {
+            let eps: Vec<String> = self
+                .exclude_endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            write!(f, ", exclude_endpoints=[{}]", eps.join(", "))?;
+        }
         if let Some(walk) = &self.traversal {
             let (min_hops, max_hops) = walk.hop_bounds();
             write!(f, ", iterative hops={}..{}", min_hops, max_hops)?;
@@ -1719,6 +2317,7 @@ impl ExecutionPlan for CsrExpandExec {
                 self.schema.clone(),
             )
             .with_exclude_edge_columns(self.exclude_edge_columns.clone())
+            .with_exclude_endpoints(self.exclude_endpoints.clone(), self.direction.clone())
             .limited(self.fetch),
         ))
     }
@@ -1748,7 +2347,8 @@ impl ExecutionPlan for CsrExpandExec {
             self.outer,
             self.schema.clone(),
         )
-        .with_exclude_edge_columns(self.exclude_edge_columns.clone());
+        .with_exclude_edge_columns(self.exclude_edge_columns.clone())
+        .with_exclude_endpoints(self.exclude_endpoints.clone(), self.direction.clone());
         Some(Arc::new(plan.limited(limit)))
     }
 
@@ -1771,6 +2371,18 @@ impl ExecutionPlan for CsrExpandExec {
             .iter()
             .map(|c| input.schema().index_of(c))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let exclude_endpoint_indices: Vec<(usize, usize, bool)> = self
+            .exclude_endpoints
+            .iter()
+            .map(|ep| {
+                Ok((
+                    input.schema().index_of(&ep.src_column)?,
+                    input.schema().index_of(&ep.dst_column)?,
+                    ep.undirected,
+                ))
+            })
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        let direction = self.direction.clone();
         let adjacency = self.adjacency.clone();
         let target = self.target.clone().map(Arc::new);
         let edge = self.edge.clone().map(Arc::new);
@@ -1822,6 +2434,7 @@ impl ExecutionPlan for CsrExpandExec {
             && self.edge_filter.is_none()
             && self.closing_column.is_none()
             && self.exclude_edge_columns.is_empty()
+            && self.exclude_endpoints.is_empty()
             && self.traversal.is_none()
             && !self.degrees;
         let schema = self.schema.clone();
@@ -1860,6 +2473,8 @@ impl ExecutionPlan for CsrExpandExec {
                 let edge_columns_state = edge_columns_state.clone();
                 let traversal = traversal.clone();
                 let exclude_indices = exclude_indices.clone();
+                let exclude_endpoint_indices = exclude_endpoint_indices.clone();
+                let direction = direction.clone();
                 async move {
                     loop {
                         if remaining == Some(0) {
@@ -1875,7 +2490,11 @@ impl ExecutionPlan for CsrExpandExec {
                             };
                             let mut expansion =
                                 BatchExpansion::try_new(batch?, key_index, closing_index)?
-                                    .with_excluded(&exclude_indices)?;
+                                    .with_excluded(&exclude_indices)?
+                                    .with_excluded_endpoints(
+                                        &exclude_endpoint_indices,
+                                        direction.clone(),
+                                    )?;
                             expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
@@ -2081,7 +2700,7 @@ mod tests {
         expansion.edge_rows = true;
         let mut chunk = ExpandedRows::default();
         let paused = expansion
-            .fill_chunk_base::<true, false>(base, Some(&target), 1024, &mut chunk)
+            .fill_chunk_base_rows::<true, false>(base, Some(&target), 1024, &mut chunk)
             .expect("base fast path must run");
         assert!(!paused);
         assert_eq!(chunk.rows, vec![0, 0, 0]);
@@ -2094,7 +2713,7 @@ mod tests {
         closing.edge_rows = true;
         let mut closing_chunk = ExpandedRows::default();
         let paused = closing
-            .fill_chunk_base::<true, true>(base, Some(&target), 1024, &mut closing_chunk)
+            .fill_chunk_base_rows::<true, true>(base, Some(&target), 1024, &mut closing_chunk)
             .expect("base fast path must run for closing hop");
         assert!(!paused);
         assert_eq!(closing_chunk.rows, vec![0, 0]);
@@ -2271,7 +2890,7 @@ mod tests {
             .with_excluded(&[2])
             .unwrap();
         let mut chunk = ExpandedRows::default();
-        exp.fill_chunk_base::<false, false>(base, None, 1024, &mut chunk)
+        exp.fill_chunk_base_rows::<false, false>(base, None, 1024, &mut chunk)
             .expect("base fast path must run");
         assert!(chunk.edge_rows.is_empty());
         assert_eq!(chunk.rows.iter().filter(|&&r| r == 0).count(), n - 1);
@@ -2284,7 +2903,7 @@ mod tests {
             .unwrap();
         let mut closing_chunk = ExpandedRows::default();
         closing
-            .fill_chunk_base::<false, true>(base, None, 1024, &mut closing_chunk)
+            .fill_chunk_base_rows::<false, true>(base, None, 1024, &mut closing_chunk)
             .expect("base fast path must run for closing hop");
         assert!(closing_chunk.edge_rows.is_empty());
         assert_eq!(closing_chunk.rows, vec![0, 1, 1]);
@@ -2314,5 +2933,75 @@ mod tests {
         // Row 0 excludes edge 0 (keeps edge 1); row 1 excludes edge 1 (keeps edge 0); row 2 NULL (keeps both).
         assert_eq!(hub_chunk.rows, vec![0, 1, 2, 2]);
         assert_eq!(hub_chunk.neighbor_values, vec![999, 999, 999, 999]);
+    }
+
+    #[tokio::test]
+    async fn exclude_endpoints_survives_chunk_pausing_and_multi_skips() {
+        // Node 1 has 3 parallel edges to 2 and 1 edge to 3.
+        let edge_schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+        let edge_batch = RecordBatch::try_new(
+            edge_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 1, 1])),
+                Arc::new(Int64Array::from(vec![2, 2, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let adjacency = Adjacency::build_with_address_column(
+            futures::stream::iter([Ok::<_, arrow::error::ArrowError>(edge_batch)]),
+            "src",
+            "dst",
+            None,
+        )
+        .await
+        .unwrap();
+        let base = adjacency.base.as_ref();
+
+        // Row 0: excludes two prior hops (1->2) and (1->2) -> must skip 2 of the 3 edges to 2, keeping [2, 3].
+        // Row 1: excludes (9->2) (src != key) -> skips nothing, keeping [2, 2, 2, 3].
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s1", DataType::Int64, true),
+            Field::new("d1", DataType::Int64, true),
+            Field::new("s2", DataType::Int64, true),
+            Field::new("d2", DataType::Int64, true),
+        ]));
+        let input_batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1])),
+                Arc::new(Int64Array::from(vec![Some(1), Some(9)])),
+                Arc::new(Int64Array::from(vec![Some(2), Some(2)])),
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+                Arc::new(Int64Array::from(vec![Some(2), None])),
+            ],
+        )
+        .unwrap();
+
+        // Force chunk pausing after EVERY single emitted row (limit = 1).
+        let mut exp = BatchExpansion::try_new(input_batch, 0, None)
+            .unwrap()
+            .with_excluded_endpoints(
+                &[(1, 2, false), (3, 4, false)],
+                RelationshipDirection::Outgoing,
+            )
+            .unwrap();
+        let mut all_rows = Vec::new();
+        let mut all_neighbors = Vec::new();
+        loop {
+            let mut chunk = ExpandedRows::default();
+            exp.fill_chunk_base_skip_endpoints::<false>(base, None, 1, &mut chunk)
+                .expect("skip_endpoints base path must run");
+            if chunk.rows.is_empty() {
+                break;
+            }
+            all_rows.extend_from_slice(&chunk.rows);
+            all_neighbors.extend_from_slice(&chunk.neighbor_values);
+        }
+        assert_eq!(all_rows, vec![0, 0, 1, 1, 1, 1]);
+        assert_eq!(all_neighbors, vec![2, 3, 2, 2, 2, 3]);
     }
 }

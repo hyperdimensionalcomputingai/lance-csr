@@ -4331,4 +4331,111 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn endpoint_count_exclusion_matches_non_csr_and_falls_back_when_needed() {
+        let config = GraphConfig::builder()
+            .node_table("Account", "id")
+            .rel_table("S", "Account", "Account", "src", "dst")
+            .rel_table("T", "Account", "Account", "src", "dst")
+            .build()
+            .unwrap();
+        let make = |cols: &[(&str, &[i64])]| {
+            let fields: Vec<Field> = cols
+                .iter()
+                .map(|(n, _)| Field::new(*n, DataType::Int64, false))
+                .collect();
+            let arrays: Vec<arrow::array::ArrayRef> = cols
+                .iter()
+                .map(|(_, v)| Arc::new(Int64Array::from(v.to_vec())) as arrow::array::ArrayRef)
+                .collect();
+            EngineSource::Arrow(
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap(),
+            )
+        };
+        // Graph with:
+        // - 3 parallel self-loops (1->1) with weights w=1, 2, 3
+        // - 2 parallel directed edges (1->2) with w=1, 2
+        // - 1 opposite edge (2->1) with w=2
+        // - 1 edge (2->3) with w=1
+        // - S self-loop (1->1) and (1->2)
+        let sources = HashMap::from([
+            ("Account".to_string(), make(&[("id", &[1, 2, 3])])),
+            ("S".to_string(), make(&[("src", &[1, 1]), ("dst", &[1, 2])])),
+            (
+                "T".to_string(),
+                make(&[
+                    ("src", &[1, 1, 1, 1, 1, 2, 2]),
+                    ("dst", &[1, 1, 1, 2, 2, 1, 3]),
+                    ("w", &[1, 2, 3, 1, 2, 2, 1]),
+                ]),
+            ),
+        ]);
+
+        let csr_engine = CypherEngine::new(config.clone(), sources.clone(), true)
+            .await
+            .unwrap();
+        let join_engine = CypherEngine::new(config, sources, false).await.unwrap();
+
+        // 1. Queries that MUST use `exclude_endpoints` (no edge_occ materialized).
+        let endpoint_queries = [
+            // Closing triangle with self-loop a==c and parallel T edges
+            "MATCH (a:Account)-[:S]->(c:Account), (a)-[:T]->(b:Account), (c)-[:T]->(b) \
+             RETURN count(*) + 0 AS n",
+            // Directed 2-hop chain with parallel self-loops
+            "MATCH (a:Account)-[:T]->(b:Account)-[:T]->(c:Account) RETURN count(*) + 0 AS n",
+            // Directed 3-hop chain (comma-separated so it uses distinct_relationships, not PathMatch;
+            // keep c and d alive so their ids stay in hop 3's input schema)
+            "MATCH (a:Account)-[:T]->(b:Account), (b)-[:T]->(c:Account), (c)-[:T]->(d:Account) \
+             RETURN count(c.id + d.id) + 0 AS n",
+            // Undirected 2-hop with parallel edges, 1->2 + 2->1, and self-loops
+            "MATCH (a:Account)-[:T]-(b:Account)-[:T]-(c:Account) RETURN count(*) + 0 AS n",
+            // Shared-source 2-hop (IC6 shape)
+            "MATCH (a:Account)-[:T]->(b:Account), (a)-[:T]->(c:Account) RETURN count(*) + 0 AS n",
+        ];
+        for query in endpoint_queries {
+            let plan = csr_engine.explain(query, HashMap::new()).await.unwrap();
+            let physical = plan
+                .split("physical_plan")
+                .nth(1)
+                .expect("explain must include physical_plan");
+            assert!(
+                physical.contains("exclude_endpoints=["),
+                "expected exclude_endpoints in physical plan for {query}:\n{plan}"
+            );
+            assert!(
+                !physical.contains("__lance_csr_edge_occ__"),
+                "expected no edge_occ column in physical plan for {query}:\n{plan}"
+            );
+            let got = csr_engine.execute(query, HashMap::new()).await.unwrap();
+            let want = join_engine.execute(query, HashMap::new()).await.unwrap();
+            assert_eq!(
+                int_column(&got, "n"),
+                int_column(&want, "n"),
+                "mismatch for {query}"
+            );
+        }
+
+        // 2. Queries that MUST fall back to physical edge_occ (NOT exclude_endpoints):
+        //    mixed directed+undirected and relationship property filters.
+        let fallback_queries = [
+            "MATCH (a:Account)-[:T]-(b:Account)-[:T]->(c:Account) RETURN count(*) + 0 AS n",
+            "MATCH (a:Account)-[r1:T]->(b:Account)-[r2:T]->(c:Account) \
+             WHERE r1.w <> 2 AND r2.w = 2 RETURN count(*) + 0 AS n",
+        ];
+        for query in fallback_queries {
+            let plan = csr_engine.explain(query, HashMap::new()).await.unwrap();
+            assert!(
+                !plan.contains("exclude_endpoints=["),
+                "expected fallback to physical edge_occ for {query}:\n{plan}"
+            );
+            let got = csr_engine.execute(query, HashMap::new()).await.unwrap();
+            let want = join_engine.execute(query, HashMap::new()).await.unwrap();
+            assert_eq!(
+                int_column(&got, "n"),
+                int_column(&want, "n"),
+                "mismatch for {query}"
+            );
+        }
+    }
 }
