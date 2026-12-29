@@ -637,13 +637,22 @@ impl DataFusionPlanner {
         // The distinct-edges predicate became the self-loop/shared-end correction above.
         // Those corrections assume parallel edges between the same endpoints pass or fail
         // together: non-endpoint relationship properties can split them, and endpoint
-        // properties can split opposite-direction undirected edges.
-        if (self_loops || shared_end)
-            && !self.parallel_edges_indistinguishable(
+        // properties can split opposite-direction undirected edges. For directed chains
+        // (`self_loops` without `shared_end`, ungrouped or grouped by `middle`), we can
+        // still keep the two-hop count rewrite by intersecting passing self-loop edge
+        // occurrences directly.
+        let indistinguishable = !(self_loops || shared_end)
+            || self.parallel_edges_indistinguishable(
                 [&first, &second],
                 [&first_filter, &second_filter],
-            )
-        {
+            );
+        let exact_self_loop_overlap = !indistinguishable
+            && self_loops
+            && !shared_end
+            && group.is_none_or(|g| g == middle)
+            && first.edge_occurrence.is_some()
+            && second.edge_occurrence.is_some();
+        if !indistinguishable && !exact_self_loop_overlap {
             return Ok(None);
         }
         // Edge identity is needed only by a filter on the relationship; an unread one is left
@@ -692,7 +701,9 @@ impl DataFusionPlanner {
                 relationship_variable: bound(relationship_variable.as_deref()),
                 properties: properties.clone(),
                 target_properties: other_properties.clone(),
-                edge_occurrence: None,
+                edge_occurrence: exact_self_loop_overlap
+                    .then(|| hop.edge_occurrence.map(str::to_string))
+                    .flatten(),
             };
             Ok(wrap_filter(expand, predicates))
         };
@@ -750,8 +761,46 @@ impl DataFusionPlanner {
                 .map(Some);
         }
 
-        let first_plan = self.hop_counts(first_plan, &middle_id, &first_other, 1, self_loops)?;
-        let second_plan = self.hop_counts(second_plan, &middle_id, &second_other, 2, self_loops)?;
+        let exact_overlap = if exact_self_loop_overlap {
+            let (Some(occ1), Some(occ2)) = (first.edge_occurrence, second.edge_occurrence) else {
+                return Ok(None);
+            };
+            let s1 = LogicalPlanBuilder::from(first_plan.clone())
+                .filter(unqualified_col(&first_other).eq(unqualified_col(&middle_id)))?
+                .project(vec![
+                    unqualified_col(&middle_id).alias("__sm1"),
+                    unqualified_col(occ1).alias("__so1"),
+                ])?
+                .build()?;
+            let s2 = LogicalPlanBuilder::from(second_plan.clone())
+                .filter(unqualified_col(&second_other).eq(unqualified_col(&middle_id)))?
+                .project(vec![
+                    unqualified_col(&middle_id).alias("__sm2"),
+                    unqualified_col(occ2).alias("__so2"),
+                ])?
+                .build()?;
+            Some(
+                LogicalPlanBuilder::from(s1)
+                    .join(
+                        s2,
+                        JoinType::Inner,
+                        (vec!["__sm1", "__so1"], vec!["__sm2", "__so2"]),
+                        None,
+                    )?
+                    .aggregate(
+                        vec![unqualified_col("__sm1").alias("__mb")],
+                        vec![count(lit(1)).alias("__sb")],
+                    )?
+                    .build()?,
+            )
+        } else {
+            None
+        };
+
+        let simple_loops = self_loops && !exact_self_loop_overlap;
+        let first_plan = self.hop_counts(first_plan, &middle_id, &first_other, 1, simple_loops)?;
+        let second_plan =
+            self.hop_counts(second_plan, &middle_id, &second_other, 2, simple_loops)?;
 
         // A middle node without an optional match still has one row per first-hop edge,
         // with nulls that `count` of an optional variable skips.
@@ -767,7 +816,16 @@ impl DataFusionPlanner {
             }
         };
         let mut paths = unqualified_col("__n1") * second_count;
-        if self_loops {
+        let mut joined = LogicalPlanBuilder::from(first_plan).join(
+            second_plan,
+            join,
+            (vec!["__m1"], vec!["__m2"]),
+            None,
+        )?;
+        if let Some(overlap) = exact_overlap {
+            joined = joined.join(overlap, JoinType::Left, (vec!["__m1"], vec!["__mb"]), None)?;
+            paths = paths - coalesce(vec![unqualified_col("__sb"), lit(0_i64)]);
+        } else if self_loops {
             let excluded = when(
                 unqualified_col("__s1")
                     .gt(lit(0_i64))
@@ -777,12 +835,6 @@ impl DataFusionPlanner {
             .otherwise(lit(0_i64))?;
             paths = paths - excluded;
         }
-        let joined = LogicalPlanBuilder::from(first_plan).join(
-            second_plan,
-            join,
-            (vec!["__m1"], vec!["__m2"]),
-            None,
-        )?;
         if group.is_some() {
             let weights = joined
                 .project(vec![
