@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use crate::ast::{BooleanExpression, ComparisonOperator, RelationshipDirection, ValueExpression};
-use crate::case_insensitive::qualify_column;
+use crate::case_insensitive::{qualify_column, EqIgnoreCase};
 use crate::csr_expand::{CsrExpandNode, NodeLookupNode};
 use crate::datafusion_planner::analysis::PlanningContext;
 use crate::datafusion_planner::DataFusionPlanner;
@@ -1169,6 +1169,7 @@ impl DataFusionPlanner {
     ) -> Option<(Vec<BooleanExpression>, Vec<BooleanExpression>)> {
         // An unmatched optional row contributes one to count(*) and zero to count(x).
         let counted = |v: &str| v == x || (!outer && v == "*");
+        let is_hidden = |v: &str| hidden.iter().any(|name| name.eq_ignore_case(v));
         let mut counts = false;
         for p in projections {
             match &p.expression {
@@ -1187,8 +1188,8 @@ impl DataFusionPlanner {
                     }
                     _ => return None,
                 },
-                ValueExpression::Property(p) if !hidden.contains(p.variable.as_str()) => {}
-                ValueExpression::Variable(v) if !hidden.contains(v.as_str()) => {}
+                ValueExpression::Property(p) if !is_hidden(&p.variable) => {}
+                ValueExpression::Variable(v) if !is_hidden(v) => {}
                 _ => return None,
             }
         }
@@ -1201,7 +1202,7 @@ impl DataFusionPlanner {
             referenced(predicate, &mut names)?;
             if names.iter().all(|&n| n == x) {
                 far.push(predicate.clone());
-            } else if names.iter().any(|&n| hidden.contains(n)) {
+            } else if names.iter().any(|n| is_hidden(n)) {
                 return None;
             } else {
                 rest.push(predicate.clone());
@@ -1635,6 +1636,7 @@ mod tests {
             "count(DISTINCT b.id)",
             "count(b.age)",
             "b.age, count(b)",
+            "B.age, count(b)",
         ] {
             let query = format!("{base} RETURN a.id, {projection}");
             let plan = engine.explain(&query, HashMap::new()).await.unwrap();
