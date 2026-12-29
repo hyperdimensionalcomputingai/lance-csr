@@ -8,8 +8,9 @@
 //! without requiring a GraphConfig or Cypher parsing.
 
 use crate::error::{GraphError, Result};
-use crate::query::{normalize_record_batch, normalize_schema};
+use crate::query::{normalize_record_batches, normalize_schema, single_batch_datasets};
 use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::{SQLOptions, SessionContext};
 use std::collections::HashMap;
@@ -67,7 +68,15 @@ impl SqlQuery {
     /// # Returns
     /// A single `RecordBatch` containing all result rows.
     pub async fn execute(&self, datasets: HashMap<String, RecordBatch>) -> Result<RecordBatch> {
-        let ctx = self.build_context(datasets)?;
+        self.execute_batches(single_batch_datasets(datasets)).await
+    }
+
+    /// Execute the SQL query against multi-batch in-memory datasets without concatenating chunks.
+    pub async fn execute_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<RecordBatch>)>,
+    ) -> Result<RecordBatch> {
+        let ctx = self.build_context_from_batches(datasets)?;
         self.execute_with_context(ctx).await
     }
 
@@ -106,7 +115,15 @@ impl SqlQuery {
     ///
     /// Useful for debugging and understanding how the query will be executed.
     pub async fn explain(&self, datasets: HashMap<String, RecordBatch>) -> Result<String> {
-        let ctx = self.build_context(datasets)?;
+        self.explain_batches(single_batch_datasets(datasets)).await
+    }
+
+    /// Return the DataFusion execution plan using multi-batch in-memory datasets without concatenating chunks.
+    pub async fn explain_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<RecordBatch>)>,
+    ) -> Result<String> {
+        let ctx = self.build_context_from_batches(datasets)?;
 
         let df = ctx
             .sql_with_options(&self.sql, read_only_options())
@@ -138,15 +155,18 @@ impl SqlQuery {
         ))
     }
 
-    /// Build a DataFusion SessionContext from in-memory datasets.
-    fn build_context(&self, datasets: HashMap<String, RecordBatch>) -> Result<SessionContext> {
+    /// Build a DataFusion SessionContext from multi-batch in-memory datasets without concatenating.
+    fn build_context_from_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<RecordBatch>)>,
+    ) -> Result<SessionContext> {
         let ctx = SessionContext::new();
 
-        for (name, batch) in datasets {
-            let normalized_batch = normalize_record_batch(&batch)?;
-            let schema = normalized_batch.schema();
+        for (name, (schema, batches)) in datasets {
+            let (normalized_schema, normalized_batches) =
+                normalize_record_batches(schema, batches)?;
             let mem_table = Arc::new(
-                MemTable::try_new(schema, vec![vec![normalized_batch]]).map_err(|e| {
+                MemTable::try_new(normalized_schema, vec![normalized_batches]).map_err(|e| {
                     GraphError::PlanError {
                         message: format!("Failed to create MemTable for {}: {}", name, e),
                         location: snafu::Location::new(file!(), line!(), column!()),
@@ -388,5 +408,42 @@ mod tests {
     async fn test_sql_text_accessor() {
         let query = SqlQuery::new("SELECT 1");
         assert_eq!(query.sql(), "SELECT 1");
+    }
+
+    #[tokio::test]
+    async fn test_execute_batches_multi_chunk_and_empty() {
+        let batch = person_batch();
+        let schema = batch.schema();
+        let first = batch.slice(0, 2);
+        let second = batch.slice(2, 2);
+        let empty = RecordBatch::new_empty(schema.clone());
+
+        let query = SqlQuery::new("SELECT count(*) AS n FROM person");
+        let result = query
+            .execute_batches(HashMap::from([(
+                "person".to_string(),
+                (schema.clone(), vec![first, empty, second]),
+            )]))
+            .await
+            .unwrap();
+        let count = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 4);
+
+        let zero = query
+            .execute_batches(HashMap::from([("person".to_string(), (schema, vec![]))]))
+            .await
+            .unwrap();
+        let zero_count = zero
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(zero_count, 0);
     }
 }

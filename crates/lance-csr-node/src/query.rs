@@ -13,7 +13,7 @@ use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 
 use crate::convert::{
-    batch_to_ipc, batches, datasets, dir_namespace, graph_config, graph_error, invalid,
+    batch_lists, batch_to_ipc, datasets, dir_namespace, graph_config, graph_error, invalid,
     ipc_to_batch, params, vector_search, Dataset, DatasetInput, Deadline, GraphConfigSpec,
     NamespaceSpec, VectorSearchSpec,
 };
@@ -103,9 +103,9 @@ pub async fn cypher_query_execute(
 ) -> napi::Result<Buffer> {
     let deadline = Deadline::new(timeout_ms)?;
     let query = cypher_query(spec)?;
-    let tables = batches(datasets(datasets_in)?).await?;
+    let tables = batch_lists(datasets(datasets_in)?).await?;
     let result = deadline
-        .run(query.execute(tables, strategy(execution_strategy)))
+        .run(query.execute_batches(tables, strategy(execution_strategy)))
         .await?;
     batch_to_ipc(&result)
 }
@@ -131,8 +131,8 @@ pub async fn cypher_query_explain(
     datasets_in: HashMap<String, DatasetInput>,
 ) -> napi::Result<String> {
     let query = cypher_query(spec)?;
-    let tables = batches(datasets(datasets_in)?).await?;
-    query.explain(tables).await.map_err(graph_error)
+    let tables = batch_lists(datasets(datasets_in)?).await?;
+    query.explain_batches(tables).await.map_err(graph_error)
 }
 
 #[napi]
@@ -142,7 +142,7 @@ pub async fn cypher_query_to_sql(
     dialect: Option<SqlDialect>,
 ) -> napi::Result<String> {
     let query = cypher_query(spec)?;
-    let tables = batches(datasets(datasets_in)?).await?;
+    let tables = batch_lists(datasets(datasets_in)?).await?;
     let dialect = dialect.map(|d| match d {
         SqlDialect::Default => RustSqlDialect::Default,
         SqlDialect::Spark => RustSqlDialect::Spark,
@@ -150,7 +150,10 @@ pub async fn cypher_query_to_sql(
         SqlDialect::MySql => RustSqlDialect::MySql,
         SqlDialect::Sqlite => RustSqlDialect::Sqlite,
     });
-    query.to_sql(tables, dialect).await.map_err(graph_error)
+    query
+        .to_sql_batches(tables, dialect)
+        .await
+        .map_err(graph_error)
 }
 
 #[napi]
@@ -177,15 +180,15 @@ pub async fn cypher_query_execute_with_vector_rerank(
                 },
             ));
             let result = query
-                .execute(batches(inputs).await?, None)
+                .execute_batches(batch_lists(inputs).await?, None)
                 .await
                 .map_err(graph_error)?;
             return batch_to_ipc(&result);
         }
     }
-    let tables = batches(inputs).await?;
+    let tables = batch_lists(inputs).await?;
     let result = query
-        .execute_with_vector_rerank(tables, vector_search(&search))
+        .execute_batches_with_vector_rerank(tables, vector_search(&search))
         .await
         .map_err(graph_error)?;
     batch_to_ipc(&result)
@@ -309,9 +312,9 @@ pub async fn sql_query_execute(
     sql: String,
     datasets_in: HashMap<String, DatasetInput>,
 ) -> napi::Result<Buffer> {
-    let tables = batches(datasets(datasets_in)?).await?;
+    let tables = batch_lists(datasets(datasets_in)?).await?;
     let result = RustSqlQuery::new(&sql)
-        .execute(tables)
+        .execute_batches(tables)
         .await
         .map_err(graph_error)?;
     batch_to_ipc(&result)
@@ -322,9 +325,9 @@ pub async fn sql_query_explain(
     sql: String,
     datasets_in: HashMap<String, DatasetInput>,
 ) -> napi::Result<String> {
-    let tables = batches(datasets(datasets_in)?).await?;
+    let tables = batch_lists(datasets(datasets_in)?).await?;
     RustSqlQuery::new(&sql)
-        .explain(tables)
+        .explain_batches(tables)
         .await
         .map_err(graph_error)
 }

@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::compute::concat_batches;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{Schema, SchemaRef};
@@ -335,15 +334,18 @@ impl CypherQuery {
     ) -> PyResult<String> {
         let sql_dialect = dialect.map(|d| d.into());
 
-        // Convert datasets to Arrow RecordBatch map
-        let arrow_datasets = python_datasets_to_batches(datasets)?;
+        // Convert datasets to Arrow batch lists without concatenating chunks
+        let arrow_datasets = python_datasets_to_batch_lists(datasets)?;
 
         // Clone for async move
         let inner_query = self.inner.clone();
 
         // Execute via runtime
         let sql = RT
-            .block_on(Some(py), inner_query.to_sql(arrow_datasets, sql_dialect))?
+            .block_on(
+                Some(py),
+                inner_query.to_sql_batches(arrow_datasets, sql_dialect),
+            )?
             .map_err(graph_error_to_pyerr)?;
 
         Ok(sql)
@@ -359,8 +361,8 @@ impl CypherQuery {
     ) -> PyResult<Py<PyAny>> {
         let deadline = QueryDeadline::new(timeout)?;
         deadline.check()?;
-        // Convert datasets to Arrow batches while holding the GIL
-        let arrow_datasets = python_datasets_to_batches(datasets)?;
+        // Convert datasets to Arrow batch lists while holding the GIL (zero-copy)
+        let arrow_datasets = python_datasets_to_batch_lists(datasets)?;
 
         // Convert Python strategy to Rust strategy
         let rust_strategy = strategy.map(|s| s.into());
@@ -373,7 +375,7 @@ impl CypherQuery {
             .block_on_until(
                 Some(py),
                 deadline,
-                inner_query.execute(arrow_datasets, rust_strategy),
+                inner_query.execute_batches(arrow_datasets, rust_strategy),
             )?
             .map_err(graph_error_to_pyerr)?;
 
@@ -402,15 +404,15 @@ impl CypherQuery {
     }
 
     fn explain(&self, py: Python, datasets: &Bound<'_, PyDict>) -> PyResult<String> {
-        // Convert datasets to Arrow RecordBatch map
-        let arrow_datasets = python_datasets_to_batches(datasets)?;
+        // Convert datasets to Arrow batch lists without concatenating chunks
+        let arrow_datasets = python_datasets_to_batch_lists(datasets)?;
 
         // Clone for async move
         let inner_query = self.inner.clone();
 
         // Execute via runtime
         let plan = RT
-            .block_on(Some(py), inner_query.explain(arrow_datasets))?
+            .block_on(Some(py), inner_query.explain_batches(arrow_datasets))?
             .map_err(graph_error_to_pyerr)?;
 
         Ok(plan)
@@ -442,8 +444,8 @@ impl CypherQuery {
             }
         }
 
-        // Convert datasets to Arrow batches
-        let arrow_datasets = python_datasets_to_batches(datasets)?;
+        // Convert datasets to Arrow batch lists without concatenating chunks
+        let arrow_datasets = python_datasets_to_batch_lists(datasets)?;
 
         // Clone for async move
         let inner_query = self.inner.clone();
@@ -453,7 +455,7 @@ impl CypherQuery {
         let result = RT
             .block_on(
                 Some(py),
-                inner_query.execute_with_vector_rerank(arrow_datasets, vs),
+                inner_query.execute_batches_with_vector_rerank(arrow_datasets, vs),
             )?
             .map_err(graph_error_to_pyerr)?;
 
@@ -586,53 +588,39 @@ fn python_dataset_to_batches(value: &Bound<'_, PyAny>) -> PyResult<(SchemaRef, V
     Ok((schema, batches))
 }
 
-/// Convert a single Python dataset value to a RecordBatch
-fn python_dataset_to_batch(value: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
-    // Lance datasets land here too: the one-shot `CypherQuery` paths materialize
-    // their inputs, unlike `CypherEngine`.
-    let (schema, mut batches) = python_dataset_to_batches(value)?;
-    if batches.is_empty() {
-        return Ok(RecordBatch::new_empty(schema));
-    }
-    if batches.len() == 1 {
-        return Ok(batches.pop().expect("len == 1"));
-    }
-    concat_batches(&schema, &batches)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to concatenate batches: {}", e)))
-}
-
-fn python_datasets_to_batches(
+fn python_datasets_to_batch_lists(
     datasets: &Bound<'_, PyDict>,
-) -> PyResult<HashMap<String, RecordBatch>> {
-    python_datasets_to_batches_impl(datasets, None)
+) -> PyResult<HashMap<String, (SchemaRef, Vec<RecordBatch>)>> {
+    python_datasets_to_batch_lists_impl(datasets, None)
 }
 
-fn python_datasets_to_batches_with_override(
+fn python_datasets_to_batch_lists_with_override(
     datasets: &Bound<'_, PyDict>,
     override_label: &str,
-    override_batch: &RecordBatch,
-) -> PyResult<HashMap<String, RecordBatch>> {
-    python_datasets_to_batches_impl(datasets, Some((override_label, override_batch)))
+    override_entry: (SchemaRef, Vec<RecordBatch>),
+) -> PyResult<HashMap<String, (SchemaRef, Vec<RecordBatch>)>> {
+    python_datasets_to_batch_lists_impl(datasets, Some((override_label, override_entry)))
 }
 
-fn python_datasets_to_batches_impl(
+fn python_datasets_to_batch_lists_impl(
     datasets: &Bound<'_, PyDict>,
-    override_entry: Option<(&str, &RecordBatch)>,
-) -> PyResult<HashMap<String, RecordBatch>> {
+    mut override_entry: Option<(&str, (SchemaRef, Vec<RecordBatch>))>,
+) -> PyResult<HashMap<String, (SchemaRef, Vec<RecordBatch>)>> {
     let mut arrow_datasets = HashMap::new();
     for (key, value) in datasets.iter() {
         let table_name: String = key.extract()?;
 
-        // Check if this table should use the override batch
-        if let Some((override_label, override_batch)) = override_entry {
-            if table_name == override_label {
-                arrow_datasets.insert(table_name, override_batch.clone());
-                continue;
+        if let Some((override_label, _)) = &override_entry {
+            if table_name == *override_label {
+                if let Some((_, entry)) = override_entry.take() {
+                    arrow_datasets.insert(table_name, entry);
+                    continue;
+                }
             }
         }
 
-        let batch = python_dataset_to_batch(&value)?;
-        arrow_datasets.insert(table_name, batch);
+        let entry = python_dataset_to_batches(&value)?;
+        arrow_datasets.insert(table_name, entry);
     }
     Ok(arrow_datasets)
 }
@@ -696,14 +684,14 @@ fn try_execute_with_lance_index(
     kwargs.set_item("nearest", nearest)?;
 
     let table = dataset_value.call_method("to_table", (), Some(&kwargs))?;
-    let batch = python_any_to_record_batch(&table)?;
-    let batch = normalize_record_batch(batch)?;
+    let override_entry = python_dataset_to_batches(&table)?;
 
-    let arrow_datasets = python_datasets_to_batches_with_override(datasets, &label, &batch)?;
+    let arrow_datasets =
+        python_datasets_to_batch_lists_with_override(datasets, &label, override_entry)?;
 
     let inner_query = query.clone();
     let result = RT
-        .block_on(Some(py), inner_query.execute(arrow_datasets, None))?
+        .block_on(Some(py), inner_query.execute_batches(arrow_datasets, None))?
         .map_err(graph_error_to_pyerr)?;
 
     Ok(Some(result))
@@ -1572,22 +1560,22 @@ impl SqlQuery {
     }
 
     fn execute(&self, py: Python, datasets: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
-        let arrow_datasets = python_datasets_to_batches(datasets)?;
+        let arrow_datasets = python_datasets_to_batch_lists(datasets)?;
         let inner = self.inner.clone();
 
         let result_batch = RT
-            .block_on(Some(py), inner.execute(arrow_datasets))?
+            .block_on(Some(py), inner.execute_batches(arrow_datasets))?
             .map_err(graph_error_to_pyerr)?;
 
         record_batch_to_python_table(py, &result_batch)
     }
 
     fn explain(&self, py: Python, datasets: &Bound<'_, PyDict>) -> PyResult<String> {
-        let arrow_datasets = python_datasets_to_batches(datasets)?;
+        let arrow_datasets = python_datasets_to_batch_lists(datasets)?;
         let inner = self.inner.clone();
 
         let plan = RT
-            .block_on(Some(py), inner.explain(arrow_datasets))?
+            .block_on(Some(py), inner.explain_batches(arrow_datasets))?
             .map_err(graph_error_to_pyerr)?;
 
         Ok(plan)
