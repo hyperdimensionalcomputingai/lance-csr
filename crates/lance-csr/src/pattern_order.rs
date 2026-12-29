@@ -221,6 +221,51 @@ pub(crate) fn prefer_trail_end(
     node_selectivity(end, filter, config) > node_selectivity(start, filter, config)
 }
 
+/// An unnamed trail must stay intact to track edge occurrences. Compare its
+/// two possible walks by the scan and intermediate rows, since both emit the
+/// same final rows. Keep the written direction on ties or missing statistics.
+pub(crate) fn cheaper_trail_end(
+    path: &PathPattern,
+    fan_out: Option<&FanOut>,
+    coverage: Option<&FanOut>,
+    node_rows: Option<&HashMap<String, usize>>,
+) -> bool {
+    if !path.start_node.properties.is_empty()
+        || path.segments.iter().any(|s| {
+            s.relationship.length.is_some()
+                || !s.relationship.properties.is_empty()
+                || !s.end_node.properties.is_empty()
+        })
+    {
+        return false;
+    }
+    let cost = |forward: bool| -> Option<f64> {
+        let start = if forward {
+            &path.start_node
+        } else {
+            &path.segments.last()?.end_node
+        };
+        let [label] = start.labels.as_slice() else {
+            return None;
+        };
+        let mut rows = *node_rows?.get(&label.to_lowercase()).filter(|&&n| n > 0)? as f64;
+        let mut work = rows;
+        let mut hops = path.segments.iter();
+        let mut initial = coverage;
+        while hops.len() > 1 {
+            let hop = if forward {
+                hops.next()?
+            } else {
+                hops.next_back()?
+            };
+            rows *= hop_effective_fan_out(fan_out?, initial.take(), &hop.relationship, forward)?;
+            work += rows;
+        }
+        Some(work)
+    };
+    matches!((cost(true), cost(false)), (Some(start), Some(end)) if end < start)
+}
+
 /// The conjuncts of `filter` that read `variable` and nothing else, AND-ed together.
 ///
 /// Filtering a node's scan with them narrows it before an operator that DataFusion

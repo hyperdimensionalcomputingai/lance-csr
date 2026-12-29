@@ -1215,9 +1215,16 @@ impl<'a> LogicalPlanner<'a> {
         }
         if let [GraphPattern::Path(path)] = inferred.patterns.as_slice() {
             if path.needs_trail_across_segments() {
-                let reversed = self
-                    .read_from_end(path, filter)
-                    .then(|| Self::reversed_path(path));
+                let reverse = self.read_from_end(path, filter)
+                    || (base.is_none()
+                        && filter.is_none()
+                        && crate::pattern_order::cheaper_trail_end(
+                            path,
+                            self.fan_out,
+                            self.coverage,
+                            self.node_rows,
+                        ));
+                let reversed = reverse.then(|| Self::reversed_path(path));
                 let oriented = reversed.as_ref().unwrap_or(path);
                 if self.can_plan_shared_trail(oriented) {
                     return self.plan_inventory_path(base, oriented, None, None, filter, false);
@@ -5707,6 +5714,47 @@ mod tests {
             | LogicalOperator::VariableLengthExpand { input, .. } => start_scan(input),
             other => panic!("unexpected operator {other:?}"),
         }
+    }
+
+    #[test]
+    fn unfiltered_fixed_trail_starts_at_the_cheaper_end() {
+        let config = GraphConfig::builder()
+            .node_table("N", "id")
+            .rel_table("S", "N", "N", "src", "dst")
+            .rel_table("T", "N", "N", "src", "dst")
+            .build()
+            .unwrap();
+        let start = |pattern: &str, fan: &FanOut, rows: Option<&HashMap<String, usize>>| {
+            let ast = parse_cypher_query(&format!("MATCH {pattern} RETURN a.id")).unwrap();
+            let plan = LogicalPlanner::new(&config)
+                .with_fan_out(Some(fan))
+                .with_node_rows(rows)
+                .plan(&ast)
+                .unwrap();
+            start_scan(&plan).0
+        };
+        let forward = "(a:N)-[:S]->(b:N)-[:S]->(c:N)-[:T]->(d:N)";
+        let reverse = "(d:N)<-[:T]-(c:N)<-[:S]-(b:N)<-[:S]-(a:N)";
+        let rows = [("n".into(), 100)].into();
+        let mut fan = [
+            (("s".into(), true), 1.0),
+            (("s".into(), false), 1.0),
+            (("t".into(), false), 12.0),
+            (("t".into(), true), 12.0),
+        ]
+        .into();
+        assert_eq!(start(forward, &fan, Some(&rows)), "a");
+        assert_eq!(start(reverse, &fan, Some(&rows)), "a");
+        assert_eq!(
+            start(&format!("{reverse} WHERE d.id = 1"), &fan, Some(&rows)),
+            "d"
+        );
+        assert_eq!(start(reverse, &fan, None), "d");
+        fan.remove(&("s".into(), true));
+        assert_eq!(start(reverse, &fan, Some(&rows)), "d");
+        fan.insert(("s".into(), true), 1.0);
+        fan.insert(("t".into(), false), 1.0);
+        assert_eq!(start(reverse, &fan, Some(&rows)), "d"); // Tie.
     }
 
     /// The same anchored path, written eight ways, starts at the anchor every time.

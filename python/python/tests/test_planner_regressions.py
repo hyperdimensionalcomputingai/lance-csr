@@ -166,6 +166,26 @@ def test_shortest_path_relationships_inside_exists(use_csr: bool) -> None:
 
 
 @pytest.mark.parametrize("use_csr", [False, True])
+def test_unfiltered_trail_keeps_parallel_edges_when_reversed(use_csr: bool) -> None:
+    # Two parallel S loops give two distinct ways to reach each R edge.
+    data = {
+        **DATA,
+        "S": pa.table({"src": [0, 0], "dst": [0, 0]}),
+        "R": pa.table({"src": [0] * 8, "dst": range(8)}),
+    }
+    engine = CypherEngine(CONFIG, data, use_csr=use_csr)
+    query = (
+        "MATCH (d:P)<-[:R]-(c:P)<-[:S]-(b:P)<-[:S]-(a:P) "
+        "RETURN a.id AS src, d.id AS dst ORDER BY dst"
+    )
+    if use_csr:
+        assert "CsrExpandExec: key=a__id" in engine.explain(query)
+    assert engine.execute(query).to_pylist() == [
+        {"src": 0, "dst": dst} for dst in range(8) for _ in range(2)
+    ]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
 @pytest.mark.parametrize("loops", [1, 2, 3])
 def test_fixed_chain_preserves_parallel_self_loops(use_csr: bool, loops: int) -> None:
     # The first edge reaches 1. Any ordered pair of distinct loop rows can follow.
