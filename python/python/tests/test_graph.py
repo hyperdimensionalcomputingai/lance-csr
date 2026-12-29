@@ -293,3 +293,52 @@ def test_cypher_parameter_syntax(graph_env):
     # Should get Alice (28), Carol (29), Bob (34)
     # David is 42 (excluded)
     assert set(data["p.name"]) == {"Alice", "Carol", "Bob"}
+
+
+def test_cypher_query_multi_batch_and_empty_tables(graph_env):
+    """CypherQuery and SqlQuery accept multi-batch and empty PyArrow tables."""
+    config, datasets, _ = graph_env
+    person_batches = datasets["Person"].to_batches(max_chunksize=1)
+    assert len(person_batches) > 1
+    chunked_person = pa.Table.from_batches(
+        [
+            person_batches[0],
+            pa.RecordBatch.from_pydict(
+                {"person_id": [], "name": [], "age": [], "city": []},
+                schema=datasets["Person"].schema,
+            ),
+            *person_batches[1:],
+        ]
+    )
+    rel_batches = datasets["FRIEND_OF"].to_batches(max_chunksize=1)
+    chunked_rel = pa.Table.from_batches(rel_batches)
+
+    query = CypherQuery(
+        "MATCH (p1:Person)-[:FRIEND_OF]->(p2:Person) "
+        "RETURN p1.name, p2.name ORDER BY p1.name, p2.name"
+    ).with_config(config)
+
+    expected = query.execute(
+        {"Person": datasets["Person"], "FRIEND_OF": datasets["FRIEND_OF"]}
+    )
+    actual = query.execute({"Person": chunked_person, "FRIEND_OF": chunked_rel})
+    assert actual.to_pylist() == expected.to_pylist()
+    assert "physical_plan" in query.explain(
+        {"Person": chunked_person, "FRIEND_OF": chunked_rel}
+    )
+    assert (
+        "SELECT"
+        in query.to_sql({"Person": chunked_person, "FRIEND_OF": chunked_rel}).upper()
+    )
+
+    empty_person = pa.Table.from_batches([], schema=datasets["Person"].schema)
+    empty_rel = pa.Table.from_batches([], schema=datasets["FRIEND_OF"].schema)
+    empty_result = query.execute({"Person": empty_person, "FRIEND_OF": empty_rel})
+    assert empty_result.num_rows == 0
+
+    from lance_csr import SqlQuery
+
+    sql_out = SqlQuery("SELECT count(*) AS n FROM person").execute(
+        {"person": chunked_person}
+    )
+    assert sql_out.to_pylist() == [{"n": len(datasets["Person"])}]

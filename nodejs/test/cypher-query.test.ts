@@ -155,6 +155,30 @@ test("a RecordBatch is accepted as a dataset", async () => {
   assert.deepEqual(rows(out), [{ n: 3 }]);
 });
 
+test("multi-batch Arrow tables execute without concatenation", async () => {
+  const part1 = tableFromArrays({
+    id: new BigInt64Array([1n, 2n]),
+    name: ["Alice", "Bob"],
+    age: new Int32Array([25, 35]),
+  });
+  const part2 = tableFromArrays({
+    id: new BigInt64Array([3n]),
+    name: ["Carol"],
+    age: new Int32Array([40]),
+  });
+  const chunkedPeople = part1.concat(part2);
+  assert.equal(chunkedPeople.batches.length, 2);
+
+  const query = new CypherQuery(
+    "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.name ORDER BY a.name",
+  ).withConfig(config);
+  const out = await query.execute({ Person: chunkedPeople, KNOWS: knows });
+  assert.deepEqual(rows(out), [
+    { "a.name": "Alice", "b.name": "Bob" },
+    { "a.name": "Bob", "b.name": "Carol" },
+  ]);
+});
+
 test("explain", async () => {
   const plan = await new CypherQuery("MATCH (p:Person) WHERE p.age > 30 RETURN p.name")
     .withConfig(config)

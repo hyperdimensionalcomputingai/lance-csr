@@ -87,18 +87,60 @@ pub(crate) fn normalize_schema(schema: SchemaRef) -> Result<SchemaRef> {
     Ok(Arc::new(Schema::new(fields)))
 }
 
-/// Normalize a RecordBatch to have lowercase column names.
-///
-/// This creates a new RecordBatch with a normalized schema while
-/// preserving all the data arrays.
-pub(crate) fn normalize_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
-    let normalized_schema = normalize_schema(batch.schema())?;
-    RecordBatch::try_new(normalized_schema, batch.columns().to_vec()).map_err(|e| {
-        GraphError::PlanError {
-            message: format!("Failed to normalize record batch schema: {}", e),
-            location: snafu::Location::new(file!(), line!(), column!()),
-        }
-    })
+/// Convert single-batch datasets into the multi-batch map shape used internally.
+pub(crate) fn single_batch_datasets(
+    datasets: HashMap<String, RecordBatch>,
+) -> HashMap<String, (SchemaRef, Vec<RecordBatch>)> {
+    datasets
+        .into_iter()
+        .map(|(k, b)| (k, (b.schema(), vec![b])))
+        .collect()
+}
+
+/// Normalize a schema and its record batches to lowercase column names without copying data.
+pub(crate) fn normalize_record_batches(
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let normalized_schema = normalize_schema(schema)?;
+    let normalized_batches = batches
+        .into_iter()
+        .filter(|b| b.num_rows() > 0)
+        .map(|batch| {
+            let batch_schema = batch.schema();
+            let names_match = batch_schema.fields().len() == normalized_schema.fields().len()
+                && batch_schema
+                    .fields()
+                    .iter()
+                    .zip(normalized_schema.fields().iter())
+                    .all(|(actual, expected)| actual.name().eq_ignore_ascii_case(expected.name()));
+            if !names_match {
+                return Err(GraphError::PlanError {
+                    message: format!(
+                        "RecordBatch schema fields {:?} do not match table schema {:?}",
+                        batch_schema
+                            .fields()
+                            .iter()
+                            .map(|f| f.name())
+                            .collect::<Vec<_>>(),
+                        normalized_schema
+                            .fields()
+                            .iter()
+                            .map(|f| f.name())
+                            .collect::<Vec<_>>(),
+                    ),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                });
+            }
+            RecordBatch::try_new(normalized_schema.clone(), batch.columns().to_vec()).map_err(|e| {
+                GraphError::PlanError {
+                    message: format!("Failed to normalize record batch schema: {}", e),
+                    location: snafu::Location::new(file!(), line!(), column!()),
+                }
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((normalized_schema, normalized_batches))
 }
 
 /// Run `df` under DataFusion's `EXPLAIN ANALYZE` and return the physical plan annotated with
@@ -634,9 +676,19 @@ impl CypherQuery {
         datasets: HashMap<String, arrow::record_batch::RecordBatch>,
         strategy: Option<ExecutionStrategy>,
     ) -> Result<arrow::record_batch::RecordBatch> {
+        self.execute_batches(single_batch_datasets(datasets), strategy)
+            .await
+    }
+
+    /// Execute the query against multi-batch in-memory Arrow datasets without concatenating chunks.
+    pub async fn execute_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<arrow::record_batch::RecordBatch>)>,
+        strategy: Option<ExecutionStrategy>,
+    ) -> Result<arrow::record_batch::RecordBatch> {
         let strategy = strategy.unwrap_or_default();
         match strategy {
-            ExecutionStrategy::DataFusion => self.execute_datafusion(datasets).await,
+            ExecutionStrategy::DataFusion => self.execute_datafusion_batches(datasets).await,
             ExecutionStrategy::LanceNative => Err(GraphError::UnsupportedFeature {
                 feature: "Lance native execution strategy is not yet implemented".to_string(),
                 location: snafu::Location::new(file!(), line!(), column!()),
@@ -728,11 +780,19 @@ impl CypherQuery {
         &self,
         datasets: HashMap<String, arrow::record_batch::RecordBatch>,
     ) -> Result<String> {
+        self.explain_batches(single_batch_datasets(datasets)).await
+    }
+
+    /// Explain the query execution plan using multi-batch in-memory datasets without concatenating chunks.
+    pub async fn explain_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<arrow::record_batch::RecordBatch>)>,
+    ) -> Result<String> {
         use std::sync::Arc;
 
         // Build catalog and context from datasets
         let (catalog, ctx) = self
-            .build_catalog_and_context_from_datasets(datasets)
+            .build_catalog_and_context_from_batches(datasets)
             .await?;
 
         // Delegate to the internal explain method
@@ -767,6 +827,16 @@ impl CypherQuery {
         datasets: HashMap<String, arrow::record_batch::RecordBatch>,
         dialect: Option<SqlDialect>,
     ) -> Result<String> {
+        self.to_sql_batches(single_batch_datasets(datasets), dialect)
+            .await
+    }
+
+    /// Convert the Cypher query to a SQL string using multi-batch in-memory datasets without concatenating chunks.
+    pub async fn to_sql_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<arrow::record_batch::RecordBatch>)>,
+        dialect: Option<SqlDialect>,
+    ) -> Result<String> {
         use datafusion::common::tree_node::{Transformed, TreeNode};
         use datafusion::common::{not_impl_err, DFSchema, ScalarValue};
         use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -779,7 +849,7 @@ impl CypherQuery {
 
         // Build catalog and context from datasets using the helper
         let (catalog, ctx) = self
-            .build_catalog_and_context_from_datasets(datasets)
+            .build_catalog_and_context_from_batches(datasets)
             .await?;
 
         // Generate Logical Plan
@@ -1211,15 +1281,24 @@ impl CypherQuery {
     ///
     /// # Returns
     /// A single RecordBatch containing the query results
+    #[cfg(test)]
     async fn execute_datafusion(
         &self,
         datasets: HashMap<String, arrow::record_batch::RecordBatch>,
+    ) -> Result<arrow::record_batch::RecordBatch> {
+        self.execute_datafusion_batches(single_batch_datasets(datasets))
+            .await
+    }
+
+    async fn execute_datafusion_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<arrow::record_batch::RecordBatch>)>,
     ) -> Result<arrow::record_batch::RecordBatch> {
         use std::sync::Arc;
 
         // Build catalog and context from datasets
         let (catalog, ctx) = self
-            .build_catalog_and_context_from_datasets(datasets)
+            .build_catalog_and_context_from_batches(datasets)
             .await?;
 
         // Delegate to common execution logic
@@ -1227,10 +1306,23 @@ impl CypherQuery {
             .await
     }
 
-    /// Helper to build catalog and context from in-memory datasets
+    /// Helper to build catalog and context from single-batch in-memory datasets
+    #[cfg(test)]
     async fn build_catalog_and_context_from_datasets(
         &self,
         datasets: HashMap<String, arrow::record_batch::RecordBatch>,
+    ) -> Result<(
+        crate::InMemoryCatalog,
+        datafusion::execution::context::SessionContext,
+    )> {
+        self.build_catalog_and_context_from_batches(single_batch_datasets(datasets))
+            .await
+    }
+
+    /// Helper to build catalog and context from multi-batch in-memory datasets without concatenating
+    async fn build_catalog_and_context_from_batches(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<arrow::record_batch::RecordBatch>)>,
     ) -> Result<(
         crate::InMemoryCatalog,
         datafusion::execution::context::SessionContext,
@@ -1251,19 +1343,17 @@ impl CypherQuery {
         let mut catalog = InMemoryCatalog::new();
 
         // Register all datasets as tables
-        for (name, batch) in &datasets {
-            // Normalize the schema to lowercase field names
-            let normalized_batch = normalize_record_batch(batch)?;
+        for (name, (schema, batches)) in datasets {
+            // Normalize the schema to lowercase field names without copying buffers
+            let (normalized_schema, normalized_batches) =
+                normalize_record_batches(schema, batches)?;
 
             let mem_table = Arc::new(
-                MemTable::try_new(
-                    normalized_batch.schema(),
-                    vec![vec![normalized_batch.clone()]],
-                )
-                .map_err(|e| GraphError::PlanError {
-                    message: format!("Failed to create MemTable for {}: {}", name, e),
-                    location: snafu::Location::new(file!(), line!(), column!()),
-                })?,
+                MemTable::try_new(normalized_schema.clone(), vec![normalized_batches.clone()])
+                    .map_err(|e| GraphError::PlanError {
+                        message: format!("Failed to create MemTable for {}: {}", name, e),
+                        location: snafu::Location::new(file!(), line!(), column!()),
+                    })?,
             );
 
             // Normalize table name to lowercase
@@ -1285,16 +1375,19 @@ impl CypherQuery {
             // Register as both node and relationship source with original name
             // The config lookup is already case-insensitive, so we can use original name
             catalog = catalog
-                .with_node_source(name, table_source.clone())
-                .with_relationship_source(name, table_source);
+                .with_node_source(&name, table_source.clone())
+                .with_relationship_source(&name, table_source);
             if self
                 .require_config()?
-                .relationship_mapping_of_table(name)
+                .relationship_mapping_of_table(&name)
                 .is_some()
             {
                 catalog = catalog.with_relationship_engine_source(
-                    name,
-                    crate::engine::EngineSource::Arrow(normalized_batch),
+                    &name,
+                    crate::engine::EngineSource::from_batches(
+                        normalized_schema,
+                        normalized_batches,
+                    ),
                     None,
                 );
             }
@@ -1794,8 +1887,18 @@ impl CypherQuery {
         datasets: HashMap<String, arrow::record_batch::RecordBatch>,
         vector_search: crate::lance_vector_search::VectorSearch,
     ) -> Result<arrow::record_batch::RecordBatch> {
+        self.execute_batches_with_vector_rerank(single_batch_datasets(datasets), vector_search)
+            .await
+    }
+
+    /// Execute the query against multi-batch datasets without concatenating chunks, then rerank.
+    pub async fn execute_batches_with_vector_rerank(
+        &self,
+        datasets: HashMap<String, (SchemaRef, Vec<arrow::record_batch::RecordBatch>)>,
+        vector_search: crate::lance_vector_search::VectorSearch,
+    ) -> Result<arrow::record_batch::RecordBatch> {
         // Step 1: Execute Cypher query to get candidates
-        let candidates = self.execute(datasets, None).await?;
+        let candidates = self.execute_batches(datasets, None).await?;
 
         // Step 2: Apply vector search reranking
         vector_search.search(&candidates).await
@@ -3678,5 +3781,127 @@ mod tests {
                 result
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn test_execute_batches_multi_chunk_and_empty() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let person_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("Name", DataType::Utf8, false),
+        ]));
+        let rel_schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+
+        let p1 = RecordBatch::try_new(
+            person_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["Alice", "Bob"])),
+            ],
+        )
+        .unwrap();
+        let p_empty = RecordBatch::new_empty(person_schema.clone());
+        let p2 = RecordBatch::try_new(
+            person_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(StringArray::from(vec!["Carol"])),
+            ],
+        )
+        .unwrap();
+
+        let r1 = RecordBatch::try_new(
+            rel_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let r2 = RecordBatch::try_new(
+            rel_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Int64Array::from(vec![3])),
+            ],
+        )
+        .unwrap();
+
+        let cfg = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("KNOWS", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+
+        let datasets = HashMap::from([
+            (
+                "Person".to_string(),
+                (person_schema.clone(), vec![p1, p_empty, p2]),
+            ),
+            ("KNOWS".to_string(), (rel_schema.clone(), vec![r1, r2])),
+        ]);
+
+        let query = CypherQuery::new(
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.name ORDER BY a.name",
+        )
+        .unwrap()
+        .with_config(cfg.clone());
+
+        let result = query.execute_batches(datasets.clone(), None).await.unwrap();
+        let a_names = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b_names = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let pairs: Vec<(&str, &str)> = (0..result.num_rows())
+            .map(|i| (a_names.value(i), b_names.value(i)))
+            .collect();
+        assert_eq!(pairs, vec![("Alice", "Bob"), ("Bob", "Carol")]);
+
+        // Empty batch list (0 batches) still plans and returns 0 rows cleanly.
+        let empty_datasets = HashMap::from([
+            ("Person".to_string(), (person_schema.clone(), vec![])),
+            ("KNOWS".to_string(), (rel_schema.clone(), vec![])),
+        ]);
+        let empty_out = query.execute_batches(empty_datasets, None).await.unwrap();
+        assert_eq!(empty_out.num_rows(), 0);
+
+        // Mismatched batch column names must fail rather than silently relabeling columns.
+        let swapped_schema = Arc::new(Schema::new(vec![
+            Field::new("dst", DataType::Int64, false),
+            Field::new("src", DataType::Int64, false),
+        ]));
+        let swapped_batch = RecordBatch::try_new(
+            swapped_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let bad_datasets = HashMap::from([
+            ("Person".to_string(), (person_schema, vec![])),
+            ("KNOWS".to_string(), (rel_schema, vec![swapped_batch])),
+        ]);
+        let err = query.execute_batches(bad_datasets, None).await.unwrap_err();
+        assert!(err.to_string().contains("do not match table schema"));
+
+        // explain_batches and to_sql_batches also accept multi-batch inputs.
+        let plan = query.explain_batches(datasets.clone()).await.unwrap();
+        assert!(plan.contains("physical_plan"));
+        let sql = query.to_sql_batches(datasets, None).await.unwrap();
+        assert!(sql.to_uppercase().contains("SELECT"));
     }
 }
