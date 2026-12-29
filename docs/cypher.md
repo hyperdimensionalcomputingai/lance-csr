@@ -43,7 +43,7 @@ engine = CypherEngine(config, datasets, use_csr=True)
 | Clause | Notes |
 | --- | --- |
 | `MATCH` | Comma-separated patterns are supported. |
-| `OPTIONAL MATCH` | Must share a variable with an earlier clause; cannot be the first clause. |
+| `OPTIONAL MATCH` | Can appear as the first clause (returning one row of `null`s when nothing matches) or share a variable with an earlier clause. |
 | `WHERE` | Follows `MATCH`, `OPTIONAL MATCH` (filters inside the optional part) or `WITH`. |
 | `WITH [DISTINCT]` | Supports `ORDER BY`, `LIMIT` and `WHERE`; chain as many as needed. `WITH SKIP` is unsupported. |
 | `UNWIND list AS x` | Expands a list into one row per element. |
@@ -73,6 +73,9 @@ An explicit label restricts which relationships can match. If `WORKS_AT` goes fr
 `MATCH (:City)-[:WORKS_AT]->(:Company)` returns no rows, even when a city and a person share the same key.
 An `OPTIONAL MATCH` with that pattern keeps the outer row with nulls for new variables, and an
 `EXISTS` check returns false.
+A variable bound to multiple labels (such as `(m:Post:Comment)`) can be matched again in a later `MATCH` or
+`OPTIONAL MATCH`; the planner runs that later clause once per label while keeping nodes with the same ID in
+different tables separate.
 Endpoint labels use the same case-insensitive lookup as the table registry. For example, a pattern
 can refer to a registered `Ä` table as `ä`, including when it uses a variable from an earlier `MATCH`.
 If no combination of relationship types can complete a pattern, returning a whole node from it
@@ -164,7 +167,10 @@ RETURN length(p), nodes(p)
   `WHERE all(r IN relationships(p) WHERE ...)` and `none(r IN relationships(p) WHERE ...)` prune failing edges
   *during* the walk whenever the predicate only reads `r`'s properties, parameters and literals (comparisons,
   `IN`, `OR`, `IS NULL`); other predicates (`any()`, `single()`, or `all()` under `OR`/`NOT`) run once each path
-  is complete.
+  is complete. Monotonic step ordering (`all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].t > relationships(p)[i].t)`,
+  with `>`, `>=`, `<` or `<=`) and an optional span bound between the first and last relationship
+  (`relationships(p)[length(p) - 1].t - relationships(p)[0].t <= bound` or `<`, optionally wrapped in
+  `to_epoch_ms(...)`) also prune failing branches during the CSR walk; the enclosing `WHERE` still runs afterwards.
 
 ### Alternation and untyped relationships
 

@@ -185,7 +185,10 @@ comparisons and `IN` lists without subqueries are copied, so no pattern or compr
 
 `-[:A|B]->` and `(m:Post:Comment)` are rewritten into branches with exactly one type per relationship and at most one
 label per node, combined with `UNION ALL`. Only combinations consistent with the configured endpoint labels are kept,
-and each branch is an ordinary pattern, so each keeps the CSR and re-rooting.
+and each branch is an ordinary pattern, so each keeps the CSR and re-rooting. When a later `MATCH` or `OPTIONAL MATCH`
+reuses a variable that has multiple labels from an earlier `UNION ALL`, the planner distributes that clause across the
+input branches (`plan_on_union_branches`) so each branch binds the variable to one concrete label and nodes with the
+same ID in different tables stay separate.
 
 A relationship type registered for several pairs of node tables is rewritten into alternation over its datasets,
 so it goes through the same branching. The rewrite works on a copy of the parsed query, which keeps the type name
