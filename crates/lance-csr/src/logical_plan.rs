@@ -778,7 +778,19 @@ impl<'a> LogicalPlanner<'a> {
                 query.where_clause.as_ref().map(|w| &w.expression),
             ),
         };
-        let mut plan = self.plan_reading_clauses(None, reading_clauses, where_expr)?;
+        // Only a standalone MATCH has no later clause (including WITH) that
+        // could push a selective filter onto the written start of a trail.
+        let mut plan = match reading_clauses {
+            [ReadingClause::Match(clause)]
+                if !clause.optional
+                    && clause.where_clause.is_none()
+                    && query.where_clause.is_none()
+                    && query.with_clause.is_none() =>
+            {
+                self.plan_match_clause_with_base(None, clause, None, true)?
+            }
+            _ => self.plan_reading_clauses(None, reading_clauses, where_expr)?,
+        };
 
         // Apply WHERE clause if present (before WITH)
         if let Some(where_expr) = where_expr {
@@ -927,12 +939,7 @@ impl<'a> LogicalPlanner<'a> {
                 self.plan_optional_match(base, match_clause, None, None)
             }
             ReadingClause::Match(match_clause) => {
-                // Check here, before optional matches and label expansion can introduce
-                // synthetic clauses that no longer carry the original WHERE.
-                let unfiltered_root =
-                    base.is_none() && filter.is_none() && match_clause.where_clause.is_none();
-                let plan =
-                    self.plan_match_clause_with_base(base, match_clause, filter, unfiltered_root)?;
+                let plan = self.plan_match_clause_with_base(base, match_clause, filter, false)?;
                 Ok(match &match_clause.where_clause {
                     Some(w) => self.filter(plan, &w.expression)?,
                     None => plan,
@@ -5778,6 +5785,14 @@ mod tests {
         );
         let optional = start(&format!("OPTIONAL {anchored}"), &fan, Some(&rows));
         assert_eq!((local.as_str(), optional.as_str()), ("d", "d"));
+        assert_eq!(
+            start(
+                &format!("{reverse} WITH a, d WHERE d.id = 1"),
+                &fan,
+                Some(&rows)
+            ),
+            "d"
+        );
         assert_eq!(start(reverse, &fan, None), "d");
         fan.remove(&("s".into(), true));
         assert_eq!(start(reverse, &fan, Some(&rows)), "d");

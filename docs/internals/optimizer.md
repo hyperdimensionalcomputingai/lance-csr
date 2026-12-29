@@ -147,10 +147,10 @@ with a cycle), each next one preferring a clause that shares variables with thos
 `MATCH`, so its own rule that a path uses each edge once still holds.
 
 An [unnamed fixed chain with repeated relationship types](operators.md#trails-across-segments-of-an-unnamed-path)
-stays intact so each hop can exclude edges the path already used. For a single unfiltered, non-optional chain with no prior input or label branching,
-the planner compares the two directions by adding the starting scan's row count and the estimated rows after
-each intermediate hop. The last hop produces the same matches either way. Ties and missing estimates keep
-the written direction.
+stays intact so each hop can exclude edges the path already used. For a single `MATCH` without filters,
+`OPTIONAL`, label branching or a following `WITH`, the planner compares the two directions by adding the
+starting scan's row count and the estimated rows after each intermediate hop. The last hop produces the same
+matches either way. Ties and missing estimates keep the written direction.
 
 A single named path (`p = ...`) whose name the query reads, or a path with a variable-length segment, is not split,
 so it can only be walked from one end or the other. The planner walks it from its written end when that end is bound,
