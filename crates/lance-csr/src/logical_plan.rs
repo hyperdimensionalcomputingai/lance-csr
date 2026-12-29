@@ -778,7 +778,19 @@ impl<'a> LogicalPlanner<'a> {
                 query.where_clause.as_ref().map(|w| &w.expression),
             ),
         };
-        let mut plan = self.plan_reading_clauses(None, reading_clauses, where_expr)?;
+        // Only a standalone MATCH has no later clause (including WITH) that
+        // could push a selective filter onto the written start of a trail.
+        let mut plan = match reading_clauses {
+            [ReadingClause::Match(clause)]
+                if !clause.optional
+                    && clause.where_clause.is_none()
+                    && query.where_clause.is_none()
+                    && query.with_clause.is_none() =>
+            {
+                self.plan_match_clause_with_base(None, clause, None, true)?
+            }
+            _ => self.plan_reading_clauses(None, reading_clauses, where_expr)?,
+        };
 
         // Apply WHERE clause if present (before WITH)
         if let Some(where_expr) = where_expr {
@@ -927,7 +939,7 @@ impl<'a> LogicalPlanner<'a> {
                 self.plan_optional_match(base, match_clause, None, None)
             }
             ReadingClause::Match(match_clause) => {
-                let plan = self.plan_match_clause_with_base(base, match_clause, filter)?;
+                let plan = self.plan_match_clause_with_base(base, match_clause, filter, false)?;
                 Ok(match &match_clause.where_clause {
                     Some(w) => self.filter(plan, &w.expression)?,
                     None => plan,
@@ -1135,6 +1147,7 @@ impl<'a> LogicalPlanner<'a> {
         base: Option<LogicalOperator>,
         match_clause: &MatchClause,
         filter: Option<&BooleanExpression>,
+        unfiltered_root: bool,
     ) -> Result<LogicalOperator> {
         if match_clause.patterns.is_empty() {
             return Err(GraphError::PlanError {
@@ -1163,7 +1176,12 @@ impl<'a> LogicalPlanner<'a> {
                     inputs.clone(),
                     &combined_shared,
                     |planner, branch| {
-                        planner.plan_match_clause_with_base(Some(branch), match_clause, filter)
+                        planner.plan_match_clause_with_base(
+                            Some(branch),
+                            match_clause,
+                            filter,
+                            false,
+                        )
                     },
                 )? {
                     return Ok(distributed);
@@ -1187,7 +1205,7 @@ impl<'a> LogicalPlanner<'a> {
             )
         {
             return self.plan_unmatchable(|planner| {
-                planner.plan_match_clause_with_base(base, match_clause, filter)
+                planner.plan_match_clause_with_base(base, match_clause, filter, false)
             });
         }
         while crate::pattern_alternatives::prune_pairs(
@@ -1215,9 +1233,16 @@ impl<'a> LogicalPlanner<'a> {
         }
         if let [GraphPattern::Path(path)] = inferred.patterns.as_slice() {
             if path.needs_trail_across_segments() {
-                let reversed = self
-                    .read_from_end(path, filter)
-                    .then(|| Self::reversed_path(path));
+                let reverse = self.read_from_end(path, filter)
+                    || (unfiltered_root
+                        && self.can_plan_shared_trail(path)
+                        && crate::pattern_order::cheaper_trail_end(
+                            path,
+                            self.fan_out,
+                            self.coverage,
+                            self.node_rows,
+                        ));
+                let reversed = reverse.then(|| Self::reversed_path(path));
                 let oriented = reversed.as_ref().unwrap_or(path);
                 if self.can_plan_shared_trail(oriented) {
                     return self.plan_inventory_path(base, oriented, None, None, filter, false);
@@ -2435,7 +2460,7 @@ impl<'a> LogicalPlanner<'a> {
             where_clause: None,
         };
         let optional_base = if first_clause { None } else { Some(seed) };
-        let mut optional = self.plan_match_clause_with_base(optional_base, &inner, None)?;
+        let mut optional = self.plan_match_clause_with_base(optional_base, &inner, None, false)?;
         if let Some(w) = &clause.where_clause {
             optional = self.filter(optional, &w.expression)?;
         }
@@ -2551,7 +2576,12 @@ impl<'a> LogicalPlanner<'a> {
                     optional: false,
                     where_clause: None,
                 };
-                inputs.push(self.plan_match_clause_with_base(base.clone(), &clause, filter)?);
+                inputs.push(self.plan_match_clause_with_base(
+                    base.clone(),
+                    &clause,
+                    filter,
+                    false,
+                )?);
                 for (var, label) in &self.variables {
                     let seen = labels.entry(var.clone()).or_default();
                     if !seen.contains(label) {
@@ -5703,8 +5733,90 @@ mod tests {
             | LogicalOperator::PathMatch { input, .. }
             | LogicalOperator::Expand { input, .. }
             | LogicalOperator::VariableLengthExpand { input, .. } => start_scan(input),
+            LogicalOperator::OptionalMatch {
+                input, optional, ..
+            } => match input.as_ref() {
+                LogicalOperator::SingleRow => start_scan(optional),
+                _ => start_scan(input),
+            },
             other => panic!("unexpected operator {other:?}"),
         }
+    }
+
+    #[test]
+    fn unfiltered_fixed_trail_starts_at_the_cheaper_end() {
+        let config = GraphConfig::builder()
+            .node_table("N", "id")
+            .rel_table("S", "N", "N", "src", "dst")
+            .rel_table("T", "N", "N", "src", "dst")
+            .build()
+            .unwrap();
+        let start = |pattern: &str,
+                     fan: &FanOut,
+                     coverage: Option<&FanOut>,
+                     rows: Option<&HashMap<String, usize>>| {
+            let ast = parse_cypher_query(&format!("{pattern} RETURN a.id")).unwrap();
+            let plan = LogicalPlanner::new(&config)
+                .with_fan_out(Some(fan))
+                .with_coverage(coverage)
+                .with_node_rows(rows)
+                .plan(&ast)
+                .unwrap();
+            start_scan(&plan).0
+        };
+        let forward = "MATCH (a:N)-[:S]->(b:N)-[:S]->(c:N)-[:T]->(d:N)";
+        let reverse = "MATCH (d:N)<-[:T]-(c:N)<-[:S]-(b:N)<-[:S]-(a:N)";
+        let rows = [("n".into(), 100)].into();
+        let mut fan = [
+            (("s".into(), true), 1.0),
+            (("s".into(), false), 1.0),
+            (("t".into(), false), 12.0),
+            (("t".into(), true), 12.0),
+        ]
+        .into();
+        assert_eq!(start(forward, &fan, None, Some(&rows)), "a");
+        assert_eq!(start(reverse, &fan, None, Some(&rows)), "a");
+        assert_eq!(
+            start(
+                &format!("{reverse} WHERE d.id = 1"),
+                &fan,
+                None,
+                Some(&rows)
+            ),
+            "d"
+        );
+        let anchored = format!("{reverse} WHERE d.id = 1");
+        let local = start(
+            &format!("{anchored} OPTIONAL MATCH (a)-[:T]->(e:N)"),
+            &fan,
+            None,
+            Some(&rows),
+        );
+        let optional = start(&format!("OPTIONAL {anchored}"), &fan, None, Some(&rows));
+        assert_eq!((local.as_str(), optional.as_str()), ("d", "d"));
+        assert_eq!(
+            start(
+                &format!("{reverse} WITH a, d WHERE d.id = 1"),
+                &fan,
+                None,
+                Some(&rows)
+            ),
+            "d"
+        );
+        assert_eq!(start(reverse, &fan, None, None), "d");
+        fan.remove(&("s".into(), true));
+        assert_eq!(start(reverse, &fan, None, Some(&rows)), "d");
+        fan.insert(("s".into(), true), 1.0);
+        fan.insert(("t".into(), false), 1.0);
+        assert_eq!(start(reverse, &fan, None, Some(&rows)), "d"); // Tie.
+
+        // First-hop coverage breaks a conditional fan-out tie, without applying to hop 2.
+        let coverage: FanOut = [(("s".into(), true), 0.2), (("t".into(), false), 1.0)].into();
+        assert_eq!(start(reverse, &fan, Some(&coverage), Some(&rows)), "a");
+        fan.insert(("s".into(), true), 2.0);
+        fan.insert(("s".into(), false), 2.0);
+        let coverage: FanOut = [(("s".into(), true), 0.5), (("t".into(), false), 1.0)].into();
+        assert_eq!(start(reverse, &fan, Some(&coverage), Some(&rows)), "d"); // Tie after hop 1.
     }
 
     /// The same anchored path, written eight ways, starts at the anchor every time.
