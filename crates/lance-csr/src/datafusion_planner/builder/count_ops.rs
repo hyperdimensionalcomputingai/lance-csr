@@ -1032,7 +1032,8 @@ impl DataFusionPlanner {
             if shared {
                 continue;
             }
-            let Some((far, rest)) = self.count_only(ctx, x, &hidden, projections, &predicates)
+            let Some((far, rest)) =
+                self.count_only(ctx, x, &hidden, projections, &predicates, false)
             else {
                 continue;
             };
@@ -1122,6 +1123,38 @@ impl DataFusionPlanner {
         Ok(None)
     }
 
+    /// Count the final optional target on each input row. The existing outer expansion
+    /// has already applied the clause's own filters and ruled out shared targets.
+    pub(super) fn try_sum_optional_degrees(
+        &self,
+        ctx: &mut PlanningContext,
+        input: &LogicalOperator,
+        plan: &LogicalPlan,
+        projections: &[ProjectionItem],
+    ) -> Result<Option<LogicalPlan>> {
+        let LogicalOperator::OptionalMatch { optional, .. } = input else {
+            return Ok(None);
+        };
+        let hop = match optional.as_ref() {
+            LogicalOperator::Filter { input, .. } => input.as_ref(),
+            other => other,
+        };
+        let Some((hop, _)) = Hop::of(hop) else {
+            return Ok(None);
+        };
+        let hidden = [hop.target].into_iter().chain(hop.relationship).collect();
+        if self
+            .count_only(ctx, hop.target, &hidden, projections, &[], true)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(counted) = CsrExpandNode::degrees_on_rows(plan, "__n0", "__s0") else {
+            return Ok(None);
+        };
+        self.sum_hop_counts(ctx, counted, projections).map(Some)
+    }
+
     /// The `WHERE` conjuncts over `x` alone and the rest, when the projections are group
     /// keys that don't read `hidden` (`x` and its relationship) and plain counts of `x` or
     /// rows; `None` when anything else reads `x` or the relationship.
@@ -1132,8 +1165,10 @@ impl DataFusionPlanner {
         hidden: &HashSet<&str>,
         projections: &[ProjectionItem],
         predicates: &[&BooleanExpression],
+        outer: bool,
     ) -> Option<(Vec<BooleanExpression>, Vec<BooleanExpression>)> {
-        let counted = |v: &str| v == x || v == "*";
+        // An unmatched optional row contributes one to count(*) and zero to count(x).
+        let counted = |v: &str| v == x || (!outer && v == "*");
         let mut counts = false;
         for p in projections {
             match &p.expression {
@@ -1143,7 +1178,7 @@ impl DataFusionPlanner {
                     distinct: false,
                 } if name.eq_ignore_ascii_case("count") => match args.as_slice() {
                     [ValueExpression::Variable(v)] if counted(v) => counts = true,
-                    // `count(x)` of a node arrives as `count(x.id)`, never null.
+                    // `count(x)` of a node arrives as `count(x.id)`, non-null on matched rows.
                     [ValueExpression::Property(p)]
                         if p.variable == x
                             && self.id_column(ctx, x) == Some(qualify_column(x, &p.property)) =>
@@ -1574,6 +1609,36 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_degrees_keep_unmatched_rows() {
+        let engine = engine(&[(1, 2), (1, 2), (1, 3), (3, 3)], &[], true).await;
+        let base = "MATCH (a:Person) WHERE a.id < 5 OPTIONAL MATCH (a)-[:FOLLOWS]->(b:Person)";
+        let query = format!("{base} WHERE b.age > $age RETURN a.id, count(b) AS n ORDER BY a.id");
+        for (age, expected) in [(20, [3, 0, 1, 0]), (50, [1, 0, 1, 0]), (60, [0; 4])] {
+            let params = HashMap::from([("age".to_string(), serde_json::Value::from(age))]);
+            let plan = engine.explain(&query, params.clone()).await.unwrap();
+            assert!(plan.contains("degrees="), "{plan}");
+            let result = engine.execute(&query, params).await.unwrap();
+            assert_eq!(
+                result.column(1).as_ref(),
+                &Int64Array::from(expected.to_vec())
+            );
+        }
+        // The null row contributes to count(*), and a degree cannot replace distinct
+        // counts, nullable properties, or a group key that reads the neighbour.
+        for projection in [
+            "count(*)",
+            "count(b), count(*)",
+            "count(DISTINCT b.id)",
+            "count(b.age)",
+            "b.age, count(b)",
+        ] {
+            let query = format!("{base} RETURN a.id, {projection}");
+            let plan = engine.explain(&query, HashMap::new()).await.unwrap();
+            assert!(!plan.contains("degrees="), "{query}: {plan}");
         }
     }
 
