@@ -231,7 +231,7 @@ example, a long list or vector parameter) extend past the table's right border r
 
 When your application runs the same query shape many times with different `$parameters`, `execute()` and
 `execute_batches()` automatically skip parsing and graph planning by reusing a cached plan template. Each call
-binds its own parameter values before optimization and physical planning; rows and results are never cached.
+uses its own parameter values. The engine caches plans only. It never caches result rows.
 
 ??? note "Cache keys, eviction and bypass cases"
 
@@ -242,9 +242,10 @@ binds its own parameter values before optimization and physical planning; rows a
     - `explain()` plans values directly; `explain(..., analyze=True)` uses the cache as `execute()` does.
     - A successful [`checkout_latest()`](lance.md#checkout-latest) starts the new snapshot with an empty cache,
       even if no dataset changed; active readers keep their existing plans.
-    - When no parameter value is left to bind into the plan (no parameters, or only a start node's ID that the
-      CSR looks up), `execute()` also keeps the physical plan, so repeated calls skip optimization too. Plans with
-      nested-loop or cross joins, recursive queries or dynamic filters are not kept.
+    - `execute()` can reuse a physical plan for parameterless queries and parameterized CSR primary-key lookups.
+      The lookup reads its ID at execution. Other parameters bound into the plan must still match. Changing
+      one of those values rebuilds the plan and replaces the previous entry for that query text and types.
+      Plans with nested-loop or cross joins, recursive queries or dynamic filters are not kept.
     - Caching applies with and without the CSR and does not guarantee a speedup for every workload.
 
 ### Query parallelism { #query-parallelism }

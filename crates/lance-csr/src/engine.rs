@@ -387,10 +387,11 @@ struct EngineState {
     sources: HashMap<String, EngineSource>,
     /// Unoptimized plan templates for this snapshot; `checkout_latest()` starts an empty cache.
     plans: PlanCache<CypherQuery>,
-    /// Compiled physical plans with no remaining placeholders (parameterless or ParamRow-backed).
+    /// At most one physical plan per text and type signature, with its bound scalar values.
     physical_plans: PlanCache<(
         Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         crate::path_value::EntityColumns,
+        Arc<crate::query::PhysicalBindings>,
     )>,
     /// SQL plan templates for this snapshot, under the same rules.
     sql_plans: PlanCache<(datafusion::logical_expr::LogicalPlan, bool)>,
@@ -1729,9 +1730,18 @@ impl CypherEngine {
             .map(|(name, value)| (name.to_lowercase(), value))
             .collect();
         let key = parameter_types(&parameters);
-        if let Some((physical, entity_columns)) = key
+        if let Some((physical, entity_columns, _)) = key
             .as_ref()
             .and_then(|k| state.physical_plans.get(query, k))
+            .filter(|(_, _, bindings)| {
+                bindings.iter().all(|(name, value)| {
+                    parameters
+                        .get(name)
+                        .and_then(crate::query::scalar_value)
+                        .as_ref()
+                        == Some(value)
+                })
+            })
         {
             let physical = crate::query::reset_physical_plan(physical)?;
             let task_ctx =
@@ -1740,15 +1750,20 @@ impl CypherEngine {
         }
         let parsed = self.parse(query, parameters.clone(), &state, true)?;
         if let Some(parameter_types) = key {
-            if let Ok(Some((physical, entity_columns, cacheable))) = parsed
-                .compile_cacheable_physical_plan(state.catalog.clone(), state.context.clone())
+            if let Ok(Some((physical, entity_columns, bindings))) = parsed
+                .compile_for_cache(state.catalog.clone(), state.context.clone(), true)
                 .await
             {
-                if cacheable {
+                if let Some(bindings) = bindings {
+                    // Executing the stored instance can retain masks and fetched columns.
                     state.physical_plans.insert(
                         query,
                         parameter_types,
-                        (physical.clone(), entity_columns.clone()),
+                        (
+                            crate::query::reset_physical_plan(physical.clone())?,
+                            entity_columns.clone(),
+                            Arc::new(bindings),
+                        ),
                     );
                 }
                 let task_ctx =
@@ -2779,6 +2794,99 @@ mod tests {
         engine.checkout_latest().await.unwrap();
         assert!(engine.snapshot().plans.0.lock().unwrap().is_empty());
         assert_eq!(cached(), PLAN_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn parameterized_lookup_promotes_where_in_either_order() {
+        let engine = CypherEngine::new(person_config(), people_engine_sources(), true)
+            .await
+            .unwrap();
+        for predicate in ["p.id = $ID", "$ID = p.id"] {
+            let query = format!("MATCH (p:Person) WHERE {predicate} RETURN p.id AS value");
+            let params = |id| HashMap::from([("id".to_string(), JsonValue::from(id))]);
+            let plan = engine.explain_analyze(&query, params(1)).await.unwrap();
+            assert!(
+                plan.contains("ParamRowExec") && plan.contains("NodeLookupExec"),
+                "{plan}"
+            );
+            for id in [1, 2, 3] {
+                let rows = engine.execute(&query, params(id)).await.unwrap();
+                assert_eq!(int_column(&rows, "value"), vec![id]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parameterized_lookup_reuses_only_matching_filter_values() {
+        let config = GraphConfig::builder()
+            .node_table("Person", "id")
+            .rel_table("R", "Person", "Person", "src", "dst")
+            .build()
+            .unwrap();
+        let mut sources = people_engine_sources();
+        let edges = RecordBatch::try_from_iter(["src", "dst", "day"].map(|name| {
+            (
+                name,
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+            )
+        }))
+        .unwrap();
+        sources.insert("R".into(), EngineSource::Arrow(edges));
+        let engine = CypherEngine::new(config, sources, true).await.unwrap();
+        let query =
+            "MATCH (p:Person {id: $id})-[r:R]->(q:Person) WHERE r.day < $end RETURN q.id AS value";
+        let args = |id: i64, end: i64| params(&[("id", id.into()), ("end", end.into())]);
+        let state = engine.snapshot();
+        let cached = || {
+            let plans = state.physical_plans.0.lock().unwrap();
+            assert_eq!(plans.len(), 1);
+            let (plan, _, _) = &plans[0].2;
+            plan.clone()
+        };
+        engine.execute(query, args(1, 3)).await.unwrap();
+        let first = cached();
+        // The stored expansion must not retain the first execution's masks or columns.
+        use datafusion::common::tree_node::TreeNode;
+        assert!(first
+            .exists(|node| Ok(node
+                .downcast_ref::<crate::csr_expand::CsrExpandExec>()
+                .is_some()
+                && node.metrics().unwrap().iter().next().is_none()))
+            .unwrap());
+        let rows = engine.execute(query, args(2, 3)).await.unwrap();
+        assert_eq!(int_column(&rows, "value"), vec![2]);
+        assert!(Arc::ptr_eq(&first, &cached()));
+        let rows = engine.execute(query, args(2, 2)).await.unwrap();
+        assert_eq!(rows.num_rows(), 0);
+        assert!(!Arc::ptr_eq(&first, &cached()));
+        let (a, b) = tokio::join!(
+            engine.execute(query, args(1, 2)),
+            engine.execute(query, args(3, 4))
+        );
+        assert_eq!(int_column(&a.unwrap(), "value"), vec![1]);
+        assert_eq!(int_column(&b.unwrap(), "value"), vec![3]);
+    }
+
+    #[tokio::test]
+    async fn parameterized_lookup_checks_projected_parameters() {
+        let engine = CypherEngine::new(person_config(), people_engine_sources(), true)
+            .await
+            .unwrap();
+        let query = "MATCH (p:Person {id: $id}) RETURN $id AS echo, $x AS x";
+        for (id, x) in [(1_i64, 0.0_f64), (2, 0.0), (2, -0.0)] {
+            let rows = engine
+                .execute(query, params(&[("id", id.into()), ("x", x.into())]))
+                .await
+                .unwrap();
+            assert_eq!(int_column(&rows, "echo"), vec![id]);
+            let value = rows
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .unwrap()
+                .value(0);
+            assert_eq!(value.to_bits(), x.to_bits());
+        }
     }
 
     #[tokio::test]

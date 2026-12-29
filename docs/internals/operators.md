@@ -187,8 +187,12 @@ order, so it keeps a sort's order and lets a `LIMIT` above it run below it.
 A start node whose ID is fixed (`{id: 1}`, `WHERE a.id = $id`) is found the same way instead of by a filtered scan:
 the lookup reads a one-row input holding the ID (`ProjectionExec` over `PlaceholderRowExec`, or `ParamRowExec`
 for a parameter) and a `FilterExec: a__id IS NOT NULL` drops the null row an unknown ID produces. `ParamRowExec`
-reads the parameter's value when the plan runs, so a cached physical plan serves every value; a value that doesn't
-fit the ID column's type becomes null and matches nothing.
+reads the ID when the plan runs. A value that doesn't fit the ID column's type becomes null and matches nothing.
+
+For a lookup followed by `WHERE r.day < $day`, the physical plan can serve different IDs while `$day` stays
+the same. The engine checks every placeholder bound before optimization, including an ID also used in another
+expression. A changed value requires a new plan. The [cache](../running-queries.md#repeated-queries) keeps
+one physical plan per query text and parameter type signature.
 
 ## `PathExists`: pattern predicates walked in place
 
