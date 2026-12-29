@@ -26,10 +26,11 @@ struct BoundRelationship<'a> {
 impl DataFusionPlanner {
     /// Build a relationship expansion (graph traversal) as a series of joins
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_expand(
+    pub(super) fn build_expand(
         &self,
         ctx: &mut PlanningContext,
         input: &LogicalOperator,
+        filtered: Option<&str>,
         source_variable: &str,
         target_variable: &str,
         target_label: &str,
@@ -40,11 +41,15 @@ impl DataFusionPlanner {
         target_properties: &HashMap<String, crate::ast::PropertyValue>,
         edge_occurrence: Option<&str>,
     ) -> Result<LogicalPlan> {
-        let left_plan = self.build_operator(ctx, input)?;
+        // A filter below an expansion can belong to a previous MATCH with its
+        // own selective start. Only carry this hint down consecutive hops.
+        let below = filtered.filter(|_| matches!(input, LogicalOperator::Expand { .. }));
+        let left_plan = self.build_with_filter(ctx, input, below)?;
         let plan = self.expand_plan(
             ctx,
             input,
             left_plan,
+            filtered,
             source_variable,
             target_variable,
             target_label,
@@ -125,6 +130,7 @@ impl DataFusionPlanner {
         ctx: &mut PlanningContext,
         input: &LogicalOperator,
         left_plan: LogicalPlan,
+        filtered: Option<&str>,
         source_variable: &str,
         target_variable: &str,
         target_label: &str,
@@ -229,6 +235,34 @@ impl DataFusionPlanner {
         } else {
             None
         };
+        // Only replace a bare source scan and an unbound target. Inline predicates
+        // and closing edges need their original scans or equality checks.
+        if filtered.is_some()
+            && filtered == relationship_variable
+            && edge_occurrence.is_none()
+            && target_lookup.is_some()
+            && !matches!(direction, RelationshipDirection::Undirected)
+            && matches!(input, LogicalOperator::ScanByLabel { properties, label, .. }
+                if properties.is_empty() && label.eq_ignore_case(&node_map.label))
+        {
+            let seed = self.build_relationship_scan(
+                &rel_instance,
+                rel_source.clone(),
+                relationship_properties,
+                rel_map,
+                direction,
+                None,
+            )?;
+            let from = Self::get_source_join_key(direction, rel_map);
+            let to = Self::get_target_join_key(direction, rel_map);
+            let ends = [
+                (from, source_variable, node_map),
+                (to, target_variable, target_node_map),
+            ];
+            if let Some(plan) = self.lookup_endpoints(seed, &rel_instance.alias, ends)? {
+                return Ok(plan);
+            }
+        }
         let fused_target = target_lookup.is_some();
         // A target bound earlier in the pattern makes this a closing edge (a cycle):
         // the CSR keeps only neighbours equal to that id instead of expanding them all.
@@ -346,6 +380,57 @@ impl DataFusionPlanner {
             target_properties,
         };
         self.join_relationship_to_target(builder, cat, &target_params)
+    }
+
+    // DataFusion can push the relationship predicate below both lookups. A dangling
+    // endpoint yields a null ID, which an inner MATCH must drop.
+    fn lookup_endpoints(
+        &self,
+        mut plan: LogicalPlan,
+        alias: &str,
+        ends: [(&str, &str, &crate::config::NodeMapping); 2],
+    ) -> Result<Option<LogicalPlan>> {
+        use crate::csr_expand::{is_supported_id_type, NodeLookupNode};
+        use datafusion::common::Column;
+        for (endpoint, var, mapping) in ends {
+            let key = qualify_column(alias, endpoint);
+            let Some(rows) = self
+                .adjacency
+                .as_ref()
+                .and_then(|a| a.nodes(&mapping.label))
+            else {
+                return Ok(None);
+            };
+            if !plan
+                .schema()
+                .field_with_unqualified_name(&key)
+                .is_ok_and(|f| is_supported_id_type(f.data_type()))
+            {
+                return Ok(None);
+            }
+            let wanted = rows
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| (qualify_column(var, f.name()), f.name().clone()))
+                .collect::<Vec<_>>();
+            let lookup =
+                NodeLookupNode::try_new(plan, key, var.to_string(), rows.clone(), &wanted)?;
+            plan = LogicalPlanBuilder::from(LogicalPlan::Extension(
+                datafusion::logical_expr::Extension {
+                    node: Arc::new(lookup),
+                },
+            ))
+            .filter(
+                col(Column::new_unqualified(qualify_column(
+                    var,
+                    &mapping.id_field,
+                )))
+                .is_not_null(),
+            )?
+            .build()?;
+        }
+        Ok(Some(plan))
     }
 
     /// The condition that a bound relationship is of `rel_type`; `None` when it never is.

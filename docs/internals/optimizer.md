@@ -141,6 +141,17 @@ above, and about half the rows for each `<`/`>` comparison between two variables
 with probability `fan_out / target_rows`. A single unfiltered hop keeps its written direction, so its start table is
 still read sequentially.
 
+A direct comparison such as `WHERE r.amount < $limit` can make a directed relationship the first hop.
+When no node has a filter, the cost search credits a first-hop relationship scan with the same half-row
+estimate as other comparisons. A cheaper start can still win. This estimate does not depend on the value
+of `$limit`, so it can overestimate the benefit when nearly all edges pass.
+
+For a multi-hop match with a bare start and indexes on both endpoints, the planner can read that
+relationship table first. DataFusion pushes the predicate below two `NodeLookupExec` operators.
+They check both endpoints, drop missing nodes and reuse known keys when only IDs are needed.
+The remaining hops use the usual expansion order. Single hops keep their CSR edge filter, as do
+hops that need a physical edge ID to distinguish parallel edges when the same type occurs twice.
+
 Two related rewrites run first. A `WHERE` conjunct `v.id = <literal or $parameter>` on a node of a non-optional
 `MATCH` moves into `v`'s inline properties, so `WHERE v.id = $id` and `{id: $id}` plan the same way. Consecutive
 non-optional `MATCH` clauses without their own `WHERE` are planned starting from the clause with a filter (then one

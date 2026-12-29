@@ -37,6 +37,16 @@ impl DataFusionPlanner {
         ctx: &mut PlanningContext,
         op: &LogicalOperator,
     ) -> Result<LogicalPlan> {
+        self.build_with_filter(ctx, op, None)
+    }
+
+    // Carry a filter through inner hops and filters only. Other operators start a new scope.
+    fn build_with_filter(
+        &self,
+        ctx: &mut PlanningContext,
+        op: &LogicalOperator,
+        filtered: Option<&str>,
+    ) -> Result<LogicalPlan> {
         match op {
             LogicalOperator::SingleRow => LogicalPlanBuilder::empty(true)
                 .build()
@@ -48,7 +58,21 @@ impl DataFusionPlanner {
                 ..
             } => self.build_scan(ctx, variable, label, properties),
             LogicalOperator::Filter { input, predicate } => {
-                self.build_filter(ctx, input, predicate)
+                // Multi-hop MATCH can add a relationship-uniqueness filter between
+                // WHERE and the expansions. A single hop keeps its CSR edge filter.
+                let filtered = filtered.or_else(|| {
+                    let var = crate::pattern_order::filtered_variable(predicate)?;
+                    let mut hops = input.as_ref();
+                    while let LogicalOperator::Filter { input, .. } = hops {
+                        hops = input;
+                    }
+                    let LogicalOperator::Expand { input, .. } = hops else {
+                        return None;
+                    };
+                    matches!(input.as_ref(), LogicalOperator::Expand { .. }).then_some(var)
+                });
+                let plan = self.build_with_filter(ctx, input, filtered)?;
+                self.build_filter(plan, predicate)
             }
             LogicalOperator::Empty {
                 input,
@@ -91,6 +115,7 @@ impl DataFusionPlanner {
             } => self.build_expand(
                 ctx,
                 input,
+                filtered,
                 source_variable,
                 target_variable,
                 target_label,

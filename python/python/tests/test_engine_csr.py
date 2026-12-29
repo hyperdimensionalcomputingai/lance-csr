@@ -40,6 +40,76 @@ def test_hop_returns_requested_relationship_endpoint(pattern, field, expected):
 
 
 @pytest.mark.parametrize("lazy", [False, True])
+def test_filtered_middle_relationship(tmp_path, lazy):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .rel_table("R", "Person", "Person", "src", "dst")
+        .rel_table("S", "Person", "Person", "src", "dst")
+        .build()
+    )
+    # Parallel matches, a null property, and missing nodes on both ends. S also
+    # references the missing ids so later hops cannot mask a dropped id check.
+    tables = {
+        "Person": pa.table({"id": [1, 2, 3], "name": ["A", "B", "C"]}),
+        "R": pa.table(
+            {
+                "src": [1, 1, 1, 2, 3, 4, 1],
+                "dst": [2, 2, 3, 1, 1, 2, 4],
+                "weight": [1, 1, 3, 2, None, 1, 1],
+            }
+        ),
+        "S": pa.table({"src": [1, 2, 3, 4, 2, 3], "dst": [2, 3, 1, 1, 4, 2]}),
+    }
+    if lazy:
+        tables = {k: lance.write_dataset(v, tmp_path / k) for k, v in tables.items()}
+    csr = CypherEngine(config, tables, use_csr=True)
+    join = CypherEngine(config, tables)
+    for hop in ("-[r:R]->", "<-[r:R]-"):
+        pattern = f"MATCH (a:Person)-[:S]->(b:Person){hop}(c:Person)-[:S]->(d:Person)"
+        query = (
+            f"{pattern} WHERE r.weight < $limit "
+            "RETURN a.id, b.name, r.src, r.dst, r.weight, c.name, d.id"
+        )
+        for limit in (2, 4, 0):
+            params = {"limit": limit}
+            result = csr.execute(query, params)
+            assert rows(result) == rows(join.execute(query, params))
+            if limit == 2:
+                assert result.num_rows == 2
+        count = f"{pattern} WHERE r.weight < 2 RETURN count(*) AS n"
+        assert csr.execute(count).to_pylist() == [{"n": 2}]
+        plan = csr.explain(count)
+        assert "NodeLookupExec" in plan
+        assert "CsrExpandExec" in plan
+
+    for pattern in (
+        "(b:Person {id: 2})-[r:R]->(c:Person)-[:S]->(d:Person)",
+        "(b:Person)-[r:R]-(c:Person)-[:S]->(d:Person)",
+        "(b:Person)-[r:R]->(b)-[:S]->(d:Person)",
+    ):
+        query = f"MATCH {pattern} WHERE r.weight < 3 RETURN b.id, d.id"
+        assert rows(csr.execute(query)) == rows(join.execute(query))
+
+    # A later WHERE on r must not displace an earlier node predicate.
+    earlier = (
+        "MATCH (a:Person)-[r:R]->(b:Person) WHERE a.name = 'A' "
+        "MATCH (b)-[:S]->(c:Person)-[:S]->(d:Person) WHERE r.weight < 10 RETURN d.id"
+    )
+    assert "NodeLookupExec" not in csr.explain(earlier)
+    assert rows(csr.execute(earlier)) == rows(join.execute(earlier))
+
+    # Repeated R needs the physical edge id. Each parallel edge may pair with
+    # its sibling but never with itself.
+    repeated = (
+        "MATCH (a:Person)-[r:R]->(b:Person)<-[:R]-(a) "
+        "WHERE r.weight < 2 RETURN count(*) AS n"
+    )
+    assert csr.execute(repeated).to_pylist() == [{"n": 2}]
+    assert rows(csr.execute(repeated)) == rows(join.execute(repeated))
+
+
+@pytest.mark.parametrize("lazy", [False, True])
 def test_grouped_two_hop_counts(tmp_path, lazy):
     config = (
         GraphConfig.builder()

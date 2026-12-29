@@ -72,6 +72,28 @@ fn property_var(expr: &ValueExpression) -> Option<&str> {
     }
 }
 
+/// A direct comparison with a constant can run on the table before any expansion.
+pub(crate) fn filtered_variable(filter: &BooleanExpression) -> Option<&str> {
+    let BooleanExpression::Comparison {
+        left,
+        operator,
+        right,
+    } = filter
+    else {
+        return None;
+    };
+    if *operator == ComparisonOperator::NotEqual {
+        return None;
+    }
+    if is_constant(right) {
+        property_var(left)
+    } else if is_constant(left) {
+        property_var(right)
+    } else {
+        None
+    }
+}
+
 /// The patterns rewritten to start at their most selective node, with hops in the order
 /// [`PatternGraph::next_edge`] picks (or the lowest-cost order when every node is unfiltered
 /// and full table statistics are available), or `None` to keep them.
@@ -734,6 +756,7 @@ impl PatternGraph {
             rows_by_var: &'s HashMap<&'g str, f64>,
             edge_stats: &'s [(f64, f64, f64, f64)],
             ord_pairs: &'f [(&'f str, &'f str)],
+            filtered: Option<usize>,
             best_cost: f64,
             best_start: &'g str,
             best_order: Vec<usize>,
@@ -815,6 +838,12 @@ impl PatternGraph {
                             )
                         };
                         let mut new_rows = rows * mult;
+                        // A relationship scan can filter before producing any endpoint pairs.
+                        // Credit it like the comparisons below. A later expansion still visits
+                        // every matching adjacency entry before testing the property.
+                        if order.len() == 1 && self.filtered == Some(i) {
+                            new_rows *= 0.5;
+                        }
                         bound.insert(dst);
                         let mut new_applied = applied_ord;
                         for (k, (a, b)) in self.ord_pairs.iter().enumerate() {
@@ -849,6 +878,14 @@ impl PatternGraph {
             rows_by_var: &rows_by_var,
             edge_stats: &edge_stats,
             ord_pairs: &ord_pairs,
+            filtered: filter.and_then(filtered_variable).and_then(|v| {
+                self.edges.iter().position(|e| {
+                    e.relationship.variable.as_deref() == Some(v)
+                        && e.relationship.properties.is_empty()
+                        && e.relationship.types.len() == 1
+                        && e.relationship.direction != RelationshipDirection::Undirected
+                })
+            }),
             best_cost: f64::INFINITY,
             best_start: name(&self.nodes[0]),
             best_order: Vec::with_capacity(self.edges.len()),
@@ -1242,6 +1279,41 @@ mod tests {
             reorder("MATCH (a:Person)-[:hasMember]->(b:Forum), (c:Tag)-[:hasType]->(d:Tagclass) WHERE d.id = 1 RETURN a"),
             None
         );
+    }
+
+    #[test]
+    fn filtered_middle_relationship_starts_the_walk() {
+        let ast = parse_cypher_query(
+            "MATCH (p:Person)<-[:hasMember]-(f:Forum)-[r:forumHasTag]->(t:Tag)-[:hasType]->(c:Tagclass) WHERE r.weight < 1 RETURN count(*)",
+        ).unwrap();
+        let crate::ast::ReadingClause::Match(clause) = &ast.reading_clauses[0] else {
+            panic!("expected MATCH");
+        };
+        let graph = PatternGraph::from_patterns(&clause.patterns).unwrap();
+        let mut fan = FanOut::new();
+        for forward in [true, false] {
+            fan.insert(("hasmember".into(), forward), 1.0);
+            fan.insert(("forumhastag".into(), forward), 12.0);
+            fan.insert(("hastype".into(), forward), 1.0);
+        }
+        let rows = ["person", "forum", "tag", "tagclass"]
+            .map(|v| (v.to_string(), 1000))
+            .into();
+        let mut coverage: FanOut = fan.keys().map(|k| (k.clone(), 1.0)).collect();
+        let filter = ast.where_clause.as_ref().map(|w| &w.expression);
+        let order = |predicate, coverage: &FanOut| {
+            graph
+                .cost_based_order(predicate, &fan, coverage, &rows)
+                .unwrap()
+                .1
+        };
+        assert_ne!(order(None, &coverage)[0], 1);
+        assert_eq!(order(filter, &coverage)[0], 1);
+        // An even sparser first hop still wins.
+        for forward in [true, false] {
+            coverage.insert(("hasmember".into(), forward), 0.01);
+        }
+        assert_eq!(order(filter, &coverage)[0], 0);
     }
 
     #[test]

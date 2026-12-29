@@ -288,6 +288,17 @@ impl NodeLookupExec {
     ) -> datafusion::common::Result<RecordBatch> {
         let external = |e: GraphError| datafusion::common::DataFusionError::External(Box::new(e));
         let ids = int64_values(batch.column(key_index), "Key column").map_err(external)?;
+        // As in a fused expansion, a known key already is the node id. An
+        // unknown key must still produce a null, even for an id-only lookup.
+        if columns == [rows.id_index] {
+            let valid = ids
+                .iter()
+                .map(|id| id.filter(|&v| rows.position(v).is_some()))
+                .collect::<Int64Array>();
+            let mut output = batch.columns().to_vec();
+            output.push(cast(&valid, rows.schema.field(rows.id_index).data_type())?);
+            return Ok(RecordBatch::try_new(schema.clone(), output)?);
+        }
         let mut positions = Vec::with_capacity(ids.len());
         // Row -> its slot in `positions`, or None for a null or unknown id.
         let slots: Vec<Option<u32>> = (0..ids.len())
@@ -736,6 +747,23 @@ mod tests {
             Field::new("b__name", DataType::Utf8, true),
         ]));
         let state = TargetScanState::default();
+        let ids = Arc::new(Schema::new(vec![
+            Field::new("b__id", DataType::Int64, true),
+            Field::new("id", DataType::Int64, true),
+        ]));
+        let out = NodeLookupExec::lookup(input.clone(), 0, &rows, &[0], &ids, &state, u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.column(1).as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(30), None, None, Some(10)])
+        );
+        assert_eq!(
+            rows.fetched_cells
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
         let out = NodeLookupExec::lookup(input, 0, &rows, &[1], &schema, &state, u64::MAX)
             .await
             .unwrap();
