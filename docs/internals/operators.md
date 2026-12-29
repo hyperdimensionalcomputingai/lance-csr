@@ -342,7 +342,11 @@ Additional planning and schema details:
   fresh parameters per execution. Conjuncts of `all(r IN relationships(p) WHERE ...)` and
   `none(r IN relationships(p) WHERE ...)` that read only `r`'s properties, parameters and literals are combined
   with `AND` into each step's relationship predicate to prune failing edges during the walk (while keeping the outer
-  `WHERE`). A property missing from a table evaluates to null, and a condition that references none of the table's columns is
+  `WHERE`). Monotonic ordering between consecutive steps (`all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].col <op> relationships(p)[i].col)`)
+  and an optional span bound between the first and last step (optionally wrapped in `to_epoch_ms(...)`) are also
+  extracted into a `StepOrder` and checked during the CSR walk so failing branches stop before deeper hops. If any
+  relationship table lacks the column or uses an unsupported type, `StepOrder` is skipped and the outer `WHERE`
+  filters completed paths as usual. A property missing from a table evaluates to null, and a condition that references none of the table's columns is
   evaluated once for all of its edges. Only the condition's parameters are logical expressions of the node, since
   DataFusion cannot type its columns against the node's inputs. Each execution starts with fresh table scans that
   can share source batches within that execution.
