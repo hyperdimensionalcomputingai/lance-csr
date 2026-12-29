@@ -147,7 +147,7 @@ with a cycle), each next one preferring a clause that shares variables with thos
 `MATCH`, so its own rule that a path uses each edge once still holds.
 
 An [unnamed fixed chain with repeated relationship types](operators.md#trails-across-segments-of-an-unnamed-path)
-stays intact so each hop can exclude edges the path already used. For an unfiltered chain with no prior input,
+stays intact so each hop can exclude edges the path already used. For a single unfiltered, non-optional chain with no prior input or label branching,
 the planner compares the two directions by adding the starting scan's row count and the estimated rows after
 each intermediate hop. The last hop produces the same matches either way. Ties and missing estimates keep
 the written direction.

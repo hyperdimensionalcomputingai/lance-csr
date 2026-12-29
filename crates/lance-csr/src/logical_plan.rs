@@ -927,7 +927,12 @@ impl<'a> LogicalPlanner<'a> {
                 self.plan_optional_match(base, match_clause, None, None)
             }
             ReadingClause::Match(match_clause) => {
-                let plan = self.plan_match_clause_with_base(base, match_clause, filter)?;
+                // Check here, before optional matches and label expansion can introduce
+                // synthetic clauses that no longer carry the original WHERE.
+                let unfiltered_root =
+                    base.is_none() && filter.is_none() && match_clause.where_clause.is_none();
+                let plan =
+                    self.plan_match_clause_with_base(base, match_clause, filter, unfiltered_root)?;
                 Ok(match &match_clause.where_clause {
                     Some(w) => self.filter(plan, &w.expression)?,
                     None => plan,
@@ -1135,6 +1140,7 @@ impl<'a> LogicalPlanner<'a> {
         base: Option<LogicalOperator>,
         match_clause: &MatchClause,
         filter: Option<&BooleanExpression>,
+        unfiltered_root: bool,
     ) -> Result<LogicalOperator> {
         if match_clause.patterns.is_empty() {
             return Err(GraphError::PlanError {
@@ -1163,7 +1169,12 @@ impl<'a> LogicalPlanner<'a> {
                     inputs.clone(),
                     &combined_shared,
                     |planner, branch| {
-                        planner.plan_match_clause_with_base(Some(branch), match_clause, filter)
+                        planner.plan_match_clause_with_base(
+                            Some(branch),
+                            match_clause,
+                            filter,
+                            false,
+                        )
                     },
                 )? {
                     return Ok(distributed);
@@ -1187,7 +1198,7 @@ impl<'a> LogicalPlanner<'a> {
             )
         {
             return self.plan_unmatchable(|planner| {
-                planner.plan_match_clause_with_base(base, match_clause, filter)
+                planner.plan_match_clause_with_base(base, match_clause, filter, false)
             });
         }
         while crate::pattern_alternatives::prune_pairs(
@@ -1216,8 +1227,7 @@ impl<'a> LogicalPlanner<'a> {
         if let [GraphPattern::Path(path)] = inferred.patterns.as_slice() {
             if path.needs_trail_across_segments() {
                 let reverse = self.read_from_end(path, filter)
-                    || (base.is_none()
-                        && filter.is_none()
+                    || (unfiltered_root
                         && crate::pattern_order::cheaper_trail_end(
                             path,
                             self.fan_out,
@@ -2442,7 +2452,7 @@ impl<'a> LogicalPlanner<'a> {
             where_clause: None,
         };
         let optional_base = if first_clause { None } else { Some(seed) };
-        let mut optional = self.plan_match_clause_with_base(optional_base, &inner, None)?;
+        let mut optional = self.plan_match_clause_with_base(optional_base, &inner, None, false)?;
         if let Some(w) = &clause.where_clause {
             optional = self.filter(optional, &w.expression)?;
         }
@@ -2558,7 +2568,12 @@ impl<'a> LogicalPlanner<'a> {
                     optional: false,
                     where_clause: None,
                 };
-                inputs.push(self.plan_match_clause_with_base(base.clone(), &clause, filter)?);
+                inputs.push(self.plan_match_clause_with_base(
+                    base.clone(),
+                    &clause,
+                    filter,
+                    false,
+                )?);
                 for (var, label) in &self.variables {
                     let seen = labels.entry(var.clone()).or_default();
                     if !seen.contains(label) {
@@ -5712,6 +5727,12 @@ mod tests {
             | LogicalOperator::PathMatch { input, .. }
             | LogicalOperator::Expand { input, .. }
             | LogicalOperator::VariableLengthExpand { input, .. } => start_scan(input),
+            LogicalOperator::OptionalMatch {
+                input, optional, ..
+            } => match input.as_ref() {
+                LogicalOperator::SingleRow => start_scan(optional),
+                _ => start_scan(input),
+            },
             other => panic!("unexpected operator {other:?}"),
         }
     }
@@ -5725,7 +5746,7 @@ mod tests {
             .build()
             .unwrap();
         let start = |pattern: &str, fan: &FanOut, rows: Option<&HashMap<String, usize>>| {
-            let ast = parse_cypher_query(&format!("MATCH {pattern} RETURN a.id")).unwrap();
+            let ast = parse_cypher_query(&format!("{pattern} RETURN a.id")).unwrap();
             let plan = LogicalPlanner::new(&config)
                 .with_fan_out(Some(fan))
                 .with_node_rows(rows)
@@ -5733,8 +5754,8 @@ mod tests {
                 .unwrap();
             start_scan(&plan).0
         };
-        let forward = "(a:N)-[:S]->(b:N)-[:S]->(c:N)-[:T]->(d:N)";
-        let reverse = "(d:N)<-[:T]-(c:N)<-[:S]-(b:N)<-[:S]-(a:N)";
+        let forward = "MATCH (a:N)-[:S]->(b:N)-[:S]->(c:N)-[:T]->(d:N)";
+        let reverse = "MATCH (d:N)<-[:T]-(c:N)<-[:S]-(b:N)<-[:S]-(a:N)";
         let rows = [("n".into(), 100)].into();
         let mut fan = [
             (("s".into(), true), 1.0),
@@ -5749,6 +5770,14 @@ mod tests {
             start(&format!("{reverse} WHERE d.id = 1"), &fan, Some(&rows)),
             "d"
         );
+        let anchored = format!("{reverse} WHERE d.id = 1");
+        let local = start(
+            &format!("{anchored} OPTIONAL MATCH (a)-[:T]->(e:N)"),
+            &fan,
+            Some(&rows),
+        );
+        let optional = start(&format!("OPTIONAL {anchored}"), &fan, Some(&rows));
+        assert_eq!((local.as_str(), optional.as_str()), ("d", "d"));
         assert_eq!(start(reverse, &fan, None), "d");
         fan.remove(&("s".into(), true));
         assert_eq!(start(reverse, &fan, Some(&rows)), "d");
