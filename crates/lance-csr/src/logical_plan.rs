@@ -1235,6 +1235,7 @@ impl<'a> LogicalPlanner<'a> {
             if path.needs_trail_across_segments() {
                 let reverse = self.read_from_end(path, filter)
                     || (unfiltered_root
+                        && self.can_plan_shared_trail(path)
                         && crate::pattern_order::cheaper_trail_end(
                             path,
                             self.fan_out,
@@ -5752,10 +5753,14 @@ mod tests {
             .rel_table("T", "N", "N", "src", "dst")
             .build()
             .unwrap();
-        let start = |pattern: &str, fan: &FanOut, rows: Option<&HashMap<String, usize>>| {
+        let start = |pattern: &str,
+                     fan: &FanOut,
+                     coverage: Option<&FanOut>,
+                     rows: Option<&HashMap<String, usize>>| {
             let ast = parse_cypher_query(&format!("{pattern} RETURN a.id")).unwrap();
             let plan = LogicalPlanner::new(&config)
                 .with_fan_out(Some(fan))
+                .with_coverage(coverage)
                 .with_node_rows(rows)
                 .plan(&ast)
                 .unwrap();
@@ -5771,34 +5776,49 @@ mod tests {
             (("t".into(), true), 12.0),
         ]
         .into();
-        assert_eq!(start(forward, &fan, Some(&rows)), "a");
-        assert_eq!(start(reverse, &fan, Some(&rows)), "a");
+        assert_eq!(start(forward, &fan, None, Some(&rows)), "a");
+        assert_eq!(start(reverse, &fan, None, Some(&rows)), "a");
         assert_eq!(
-            start(&format!("{reverse} WHERE d.id = 1"), &fan, Some(&rows)),
+            start(
+                &format!("{reverse} WHERE d.id = 1"),
+                &fan,
+                None,
+                Some(&rows)
+            ),
             "d"
         );
         let anchored = format!("{reverse} WHERE d.id = 1");
         let local = start(
             &format!("{anchored} OPTIONAL MATCH (a)-[:T]->(e:N)"),
             &fan,
+            None,
             Some(&rows),
         );
-        let optional = start(&format!("OPTIONAL {anchored}"), &fan, Some(&rows));
+        let optional = start(&format!("OPTIONAL {anchored}"), &fan, None, Some(&rows));
         assert_eq!((local.as_str(), optional.as_str()), ("d", "d"));
         assert_eq!(
             start(
                 &format!("{reverse} WITH a, d WHERE d.id = 1"),
                 &fan,
+                None,
                 Some(&rows)
             ),
             "d"
         );
-        assert_eq!(start(reverse, &fan, None), "d");
+        assert_eq!(start(reverse, &fan, None, None), "d");
         fan.remove(&("s".into(), true));
-        assert_eq!(start(reverse, &fan, Some(&rows)), "d");
+        assert_eq!(start(reverse, &fan, None, Some(&rows)), "d");
         fan.insert(("s".into(), true), 1.0);
         fan.insert(("t".into(), false), 1.0);
-        assert_eq!(start(reverse, &fan, Some(&rows)), "d"); // Tie.
+        assert_eq!(start(reverse, &fan, None, Some(&rows)), "d"); // Tie.
+
+        // First-hop coverage breaks a conditional fan-out tie, without applying to hop 2.
+        let coverage: FanOut = [(("s".into(), true), 0.2), (("t".into(), false), 1.0)].into();
+        assert_eq!(start(reverse, &fan, Some(&coverage), Some(&rows)), "a");
+        fan.insert(("s".into(), true), 2.0);
+        fan.insert(("s".into(), false), 2.0);
+        let coverage: FanOut = [(("s".into(), true), 0.5), (("t".into(), false), 1.0)].into();
+        assert_eq!(start(reverse, &fan, Some(&coverage), Some(&rows)), "d"); // Tie after hop 1.
     }
 
     /// The same anchored path, written eight ways, starts at the anchor every time.
