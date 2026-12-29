@@ -96,7 +96,7 @@ pub struct CsrExpandNode {
     /// among them (see [`CsrExpandNode::degrees_plan`]) instead of one row per neighbour.
     pub(super) degrees: Option<[Field; 2]>,
     /// OPTIONAL MATCH: an input row with no neighbour is kept once, with nulls for the
-    /// columns this node adds (see [`CsrExpandNode::into_outer`]).
+    /// columns this node adds, or zero counts in degree mode.
     pub(super) outer: bool,
     pub(super) schema: DFSchemaRef,
 }
@@ -250,7 +250,6 @@ impl CsrExpandNode {
         };
         let node = ext.node.as_any().downcast_ref::<CsrExpandNode>()?;
         let simple = node.edge.is_none()
-            && !node.outer
             && node.closing_column.is_none()
             && node.exclude_edge_columns.is_empty()
             && node.exclude_endpoints.is_empty()
@@ -335,11 +334,12 @@ impl CsrExpandNode {
         node.exclude_endpoints = self.exclude_endpoints.clone();
         node.direction = self.direction.clone();
         node.traversal = self.traversal.clone();
-        if let Some(fields) = &self.degrees {
-            node.count_degrees(fields.clone())?;
-        }
+        // An outer degree is zero for a missing match, so the counts stay non-null.
         if self.outer {
             node = node.into_outer()?;
+        }
+        if let Some(fields) = &self.degrees {
+            node.count_degrees(fields.clone())?;
         }
         Ok(node)
     }
@@ -653,7 +653,7 @@ pub struct CsrExpandExec {
     traversal: Option<Arc<TrailWalk>>,
     /// Count each input row's neighbours instead of emitting them.
     degrees: bool,
-    /// Keep each input row without a neighbour once, with null added columns.
+    /// Keep each input row without a neighbour once, with nulls or zero degrees.
     outer: bool,
     /// Most rows a partition emits, from a `LIMIT` that DataFusion pushed down.
     fetch: Option<usize>,
@@ -949,12 +949,21 @@ impl BatchExpansion {
         Ok(Some(RecordBatch::try_new(schema.clone(), columns)?))
     }
 
-    /// In degree mode, the input rows with at least one neighbour, each with its two
-    /// counts; `None` otherwise or when no row has one.
-    fn degree_batch(self, schema: &SchemaRef) -> datafusion::common::Result<Option<RecordBatch>> {
+    /// An outer hop keeps every input row. An inner hop drops rows with no neighbours.
+    fn degree_batch(
+        self,
+        schema: &SchemaRef,
+        outer: bool,
+    ) -> datafusion::common::Result<Option<RecordBatch>> {
         let Some((counts, loops)) = self.degrees else {
             return Ok(None);
         };
+        if outer {
+            let mut columns = self.batch.columns().to_vec();
+            columns.push(Arc::new(Int64Array::from(counts)));
+            columns.push(Arc::new(Int64Array::from(loops)));
+            return Ok(Some(RecordBatch::try_new(schema.clone(), columns)?));
+        }
         let keep = arrow::array::BooleanArray::from_iter(counts.iter().map(|&c| Some(c > 0)));
         if keep.true_count() == 0 {
             return Ok(None);
@@ -2498,7 +2507,7 @@ impl ExecutionPlan for CsrExpandExec {
                             expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
-                            expansion.matched = outer.then(|| vec![false; rows]);
+                            expansion.matched = (outer && !degrees).then(|| vec![false; rows]);
                             let undecided = edges_known && edge_columns_state.0.get().is_none();
                             if let Some(edge) = edge.as_deref().filter(|_| undecided) {
                                 let keys = expansion.keys.iter().flatten();
@@ -2543,7 +2552,7 @@ impl ExecutionPlan for CsrExpandExec {
                                 let batch = cut(batch, &mut remaining);
                                 return Ok(Some((batch, (input, None, remaining))));
                             }
-                            if let Some(batch) = done.degree_batch(&schema)? {
+                            if let Some(batch) = done.degree_batch(&schema, outer)? {
                                 return Ok(Some((batch, (input, None, remaining))));
                             }
                             continue;

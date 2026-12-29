@@ -336,8 +336,8 @@ The two-hop count rewrite also handles plain row counts grouped by direct proper
 - **Eligibility:** requires a node index proving unique integer IDs on the middle node (preventing row
   multiplication from duplicate middle keys), plus the same fan-out gate and hop-local predicate checks as the
   scalar count. An outer grouping node bound by an ID equality keeps its selective walk instead of counting the
-  opposite hop across the graph. Grouped optional matches, distinct counts, counts of nullable properties, mixed
-  aggregates, computed grouping keys and multi-node groupings keep their regular plans.
+  opposite hop across the graph. Grouped optional matches skip this two-hop rewrite. Distinct counts, counts of nullable
+  properties, mixed aggregates, computed grouping keys and multi-node groupings keep their regular plans.
 - **Grouping by the middle node:** retains `n1(b) * n2(b)` minus edge-reuse exclusions as `__paths` per middle ID,
   uses a `NodeLookup` to fetch requested grouping properties, and sums weights by those properties (merging equal
   values across nodes, with null as a group key). Exclusions for identical far ends keep the `(middle, far end)`
@@ -410,6 +410,15 @@ SortPreservingMergeExec: [numfollowers@1 DESC], fetch=1
                       KeyStatisticsExec: distinct=[id=7117]
                         DataSourceExec: partitions=1, partition_sizes=[1]
 ```
+
+### Counting optional neighbours
+
+For `MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) WITH a, count(b) AS d`, the final outer CSR expansion
+counts neighbours on each input row. It keeps a zero when no neighbour passes the optional filter,
+including when an earlier optional hop left the source null. Summing these counts preserves repeated
+input rows and parallel edges. This applies to a single outer hop with no edge lookup when each aggregate
+counts the target or its ID and the grouping keys use earlier bindings. A `count(*)` must count an unmatched row once, so it keeps
+the ordinary expansion.
 
 ## Join statistics for graph workloads
 

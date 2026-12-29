@@ -134,6 +134,19 @@ def test_optional_hop_is_one_outer_csr_expansion():
     assert "outer" not in physical and "join_type=Left" in physical
 
 
+def test_chained_optional_degree_histogram():
+    engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS}, use_csr=True)
+    # A missing first hop feeds a null source to the second. Parallel first
+    # hops each contribute their own count to the original person's group.
+    query = (
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) "
+        "OPTIONAL MATCH (b)-[:KNOWS]->(c:Person) "
+        "WITH a, count(c) AS d RETURN d, count(*) AS n"
+    )
+    assert rows(engine.execute(query)) == [(0, 2), (1, 2), (3, 2)]
+    assert "degrees=" in engine.explain(query).split("physical_plan", 1)[1]
+
+
 def test_optional_match_needs_a_bound_variable():
     engine = CypherEngine(CONFIG, {"Person": PEOPLE, "KNOWS": KNOWS})
     with pytest.raises(Exception, match="OPTIONAL MATCH"):
