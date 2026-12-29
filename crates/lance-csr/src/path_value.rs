@@ -32,6 +32,9 @@ pub(crate) fn relationship_type_column(variable: &str) -> String {
 /// tables, so a row is identified by both.
 const NODE_TABLE_PREFIX: &str = "__lance_csr_node__";
 const EDGE_TABLE_PREFIX: &str = "__lance_csr_edge__";
+/// Reserved prefix for a hop's physical edge occurrence ID, carried internally to
+/// enforce openCypher relationship uniqueness across parallel edges.
+pub(crate) const EDGE_OCCURRENCE_PREFIX: &str = "__lance_csr_edge_occ__";
 
 pub(crate) fn node_table_column(variable: &str) -> String {
     format!("{NODE_TABLE_PREFIX}{}", variable.to_lowercase())
@@ -47,6 +50,7 @@ pub(crate) fn is_internal_column(name: &str) -> bool {
         RELATIONSHIP_TYPE_PREFIX,
         NODE_TABLE_PREFIX,
         EDGE_TABLE_PREFIX,
+        EDGE_OCCURRENCE_PREFIX,
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))

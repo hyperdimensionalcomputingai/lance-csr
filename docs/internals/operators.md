@@ -29,36 +29,35 @@ MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person {name: 'Dan'}) RETURN 
 === "use_csr=True"
 
     ```text
-    ProjectionExec: expr=[a__name@0 as a.name]
-      FilterExec: b__id@1 != a__id@2 OR c__id@0 != b__id@1, projection=[a__name@3]
-        CsrExpandExec: key=b__id, edges=4, take=a[a__id*, a__name]
-          CsrExpandExec: key=c__id, edges=4, take=b[b__id*]
-            RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
-              ProjectionExec: expr=[id@0 as c__id]
-                FilterExec: name@1 = Dan, projection=[id@0]
-                  KeyStatisticsExec: distinct=[id=4]
-                    DataSourceExec: partitions=1, partition_sizes=[1]
+    ProjectionExec: expr=[a__name@2 as a.name]
+      CsrExpandExec: key=b__id, edges=4, take=a[a__name], exclude_endpoints=[b__id->c__id]
+        CsrExpandExec: key=c__id, edges=4, take=b[b__id*]
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+            ProjectionExec: expr=[id@0 as c__id]
+              FilterExec: name@1 = Dan, projection=[id@0]
+                KeyStatisticsExec: distinct=[id=4]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
     ```
 
 === "use_csr=False"
 
     ```text
     ProjectionExec: expr=[a__name@0 as a.name]
-      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(knows_2__src@2, a__id@0)], ...
-        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b__id@1, knows_2__dst@1)], ...
-          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(knows_1__src@1, b__id@0)], ...
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c__id@0, knows_1__dst@1)], ...
+      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(knows_2__src@0, a__id@0)], projection=[a__name@2]
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b__id@1, knows_2__dst@1)], filter=__lance_csr_edge_occ__1@1 != __lance_csr_edge_occ__0@0, projection=[knows_2__src@2]
+          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(knows_1__src@0, b__id@0)], projection=[__lance_csr_edge_occ__0@1, b__id@2]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c__id@0, knows_1__dst@1)], projection=[knows_1__src@1, __lance_csr_edge_occ__0@3]
               ProjectionExec: expr=[id@0 as c__id]
                 FilterExec: name@1 = Dan, projection=[id@0]
                   KeyStatisticsExec: distinct=[id=4]
                     DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[src@0 as knows_1__src, dst@1 as knows_1__dst]
+              ProjectionExec: expr=[src@0 as knows_1__src, dst@1 as knows_1__dst, __lance_csr_edge_ordinal@2 as __lance_csr_edge_occ__0]
                 KeyStatisticsExec: distinct=[dst=3, src=3]
                   DataSourceExec: partitions=1, partition_sizes=[1]
             ProjectionExec: expr=[id@0 as b__id]
               KeyStatisticsExec: distinct=[id=4]
                 DataSourceExec: partitions=1, partition_sizes=[1]
-          ProjectionExec: expr=[src@0 as knows_2__src, dst@1 as knows_2__dst]
+          ProjectionExec: expr=[src@0 as knows_2__src, dst@1 as knows_2__dst, __lance_csr_edge_ordinal@2 as __lance_csr_edge_occ__1]
             KeyStatisticsExec: distinct=[dst=3, src=3]
               DataSourceExec: partitions=1, partition_sizes=[1]
         ProjectionExec: expr=[id@0 as a__id, name@1 as a__name]
@@ -66,9 +65,9 @@ MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person {name: 'Dan'}) RETURN 
             DataSourceExec: partitions=1, partition_sizes=[1]
     ```
 
-Four hash joins over five scans become two `CsrExpandExec`s over one filtered scan. The `FilterExec` above them
-keeps the two hops from reusing one edge. Both plans start from `c` (Dan), not `a`: that is
-[re-rooting](optimizer.md#re-rooting-start-at-the-most-selective-node).
+Four hash joins over five scans become two `CsrExpandExec`s over one filtered scan. The `exclude_endpoints` clause on
+the second hop keeps the two hops from reusing one edge without materializing edge row ids. Both plans start from `c`
+(Dan), not `a`: that is [re-rooting](optimizer.md#re-rooting-start-at-the-most-selective-node).
 
 ### What one expansion can do
 
@@ -80,6 +79,7 @@ keeps the two hops from reusing one edge. Both plans start from `c` (Dan), not `
 | Target filter: reads the filter's columns first, and fetches the rest only for neighbours that pass | `filter=age > 35` | `FilterExec` after a full fetch |
 | Relationship filter: drops failing edges before anything else is fetched | `edge_filter=since > 2020` | `FilterExec` after the join |
 | Closing edge: the target is already bound (a cycle), so only neighbours equal to it are kept. Each row reads the shorter of its two ends' lists (for a directed hop, the target's list is its incoming one), so a hub at one end costs no more than the other end's degree. When both ends are long (over 256 entries), the second row in a batch that reads the same list indexes it, and later rows answer from the index with one lookup each | `match=b__id` | Expanding everything, then filtering |
+| Relationship uniqueness exclusion: drops edges already used by an earlier colliding hop of the same relationship type. Uses physical edge row ids (`exclude`) when relationship properties or mixed directions distinguish parallel edges, or endpoint-count skipping (`exclude_endpoints`) when colliding hops are indistinguishable over parallel edges so neither hop unpacks edge row ids | `exclude=[__lance_csr_edge_occ__0]`, `exclude_endpoints=[a__id->b__id]` | `FilterExec` on edge occurrence ids after expansion |
 | [Iterative variable-length traversal](../csr.md#variable-length-traversal): one cursor per hop over typed (label, key) frontiers, with bounded output batches | `iterative hops=1..3` | One join branch per path length, combined with `UNION ALL` |
 | Outer expansion for a one-hop `OPTIONAL MATCH`: an input row with no neighbour keeps one row, with nulls in the columns the hop adds. The optional clause's own `WHERE` moves into the hop when it reads only the optional node and relationship: a neighbour that fails it is skipped, and a row left with none keeps its row of nulls. No later filter moves in, because that would turn rows it drops into rows of nulls, and a `WHERE` that also reads earlier variables keeps the left join | `outer` | Planning the input a second time to start the optional side, then a left join back |
 | Degrees: one row per input node with the number of its neighbours that pass the target filter, and how many of them are the node itself, for the [two-hop count](optimizer.md#two-hop-counts-from-degrees) | `degrees=[__n1, __s1]` | A hash aggregate over one row per edge |

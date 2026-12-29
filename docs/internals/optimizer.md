@@ -16,7 +16,8 @@ DataFusion can push a filter below a join, but not into an extension node. This 
 them, and moves:
 
 - conjuncts that read only the fused target's columns into the node's target filter;
-- conjuncts that read only the named relationship's own columns into its relationship filter.
+- conjuncts that read only the named relationship's own columns into its relationship filter;
+- relationship uniqueness inequalities (`NOT (occ_this = occ_prev)` or `occ_this != occ_prev`) between colliding hops of the same type into `exclude_edge_columns`. When every hop in a colliding component is indistinguishable over parallel edges (no relationship properties, no edge filter, same orientation class, and no intervening `Limit`, `Distinct`, or `Aggregate`), a follow-up pass rewrites those exclusions to `exclude_endpoints` so `PruneCsrTargetColumns` can drop the edge occurrence columns from both hops.
 
 Conjuncts that mix variables, or are volatile, stay where they were. The operator then reads just the filter's columns
 for each batch of candidates, evaluates the predicate, and fetches the remaining columns only for rows that pass.
@@ -52,8 +53,8 @@ ProjectionExec: expr=[b__name@2 as b.name, c__name@3 as c.name]
     NodeLookupExec: key=b__id, take=b[b__name]
       SortPreservingMergeExec: [c__id@1 DESC], fetch=2
         SortExec: TopK(fetch=2), expr=[c__id@1 DESC], preserve_partitioning=[true]
-          FilterExec: b__id@1 != a__id@0 OR c__id@2 != b__id@1, projection=[b__id@1, c__id@2]
-            CsrExpandExec: key=b__id, edges=4, take=c[c__id*]
+          ProjectionExec: expr=[b__id@1 as b__id, c__id@2 as c__id]
+            CsrExpandExec: key=b__id, edges=4, take=c[c__id*], exclude_endpoints=[a__id->b__id]
               RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
                 SliceBatchesExec: pieces=10
                   CsrExpandExec: key=a__id, edges=4, take=b[b__id*]
@@ -273,14 +274,18 @@ when the node table is in memory, rather than a hash join against the whole tabl
 `Σ n1(b) × n2(b)` (eager aggregation, after Yan and Larson), so the work follows the edges, not the paths. Each hop
 is planned from `b` on its own, after any filter on `b` alone, and grouped to one row per `b` before the two sides
 join on `b`'s id. When both hops have the same type, Cypher's rule that a path uses each edge once excludes the pairs
-that reuse a self-loop at `b`, so the planner subtracts `s1(b) × s2(b)`, the self-loops counted on each side.
+that reuse the same physical self-loop at `b`. When parallel edges are indistinguishable under the hops' filters, the
+planner subtracts `s1(b)` whenever both `s1(b) > 0` and `s2(b) > 0` (so `k` parallel self-loops exclude `k` self-pairs
+and keep the `k(k - 1)` distinct pairs). When relationship property filters can split parallel self-loops on a directed
+chain, the planner intersects the passing self-loop edge occurrence ids from both hops and subtracts that exact count.
 
-Same-type hops that share an end, such as `(a)-[:R]->(b)<-[:R]-(c)`, or where either hop is undirected, exclude
-every pair whose far ends are the same node `x`: an undirected hop may walk its edge either way round, so the
-planner's predicate compares endpoints in both orders. Edges are compared by endpoints, not identity, so `k` parallel
-edges between `b` and `x` exclude `k²` pairs, as on the join path. These hops are grouped by both ends, `b` and the
-far end, and then by `b`, which gives `n1(b)`, `n2(b)` and the excluded pairs `Σ k1(b, x) × k2(b, x)` in one pass
-over the edges; they don't count in place. An undirected hop's mean fan-out is the sum of both directions'.
+Same-type hops that share an end, such as `(a)-[:R]->(b)<-[:R]-(c)`, or where both hops are undirected, exclude
+every pair that reuses the same physical edge between `b` and a far end `x`: when parallel edges are indistinguishable,
+`k` parallel edges between `b` and `x` exclude `k` pairs (`k1(b, x)` whenever both `k1(b, x) > 0` and `k2(b, x) > 0`).
+These hops are grouped by both ends, `b` and the far end, and then by `b`, which gives `n1(b)`, `n2(b)` and the
+excluded pairs in one pass over the edges; they don't count in place. Mixed directed and undirected same-type hops, or
+shared-end hops with relationship property filters that can split parallel edges, keep the regular plan with exact edge
+occurrence ids. An undirected hop's mean fan-out is the sum of both directions'.
 
 The second hop can also be an `OPTIONAL MATCH (b)-[:S]->(c)` from the first hop's `b`. It is grouped per `b` the
 same way and left-joined, and a `b` without a match contributes `n1(b)` rows, one per first-hop edge, with `c` null:
@@ -304,9 +309,9 @@ MATCH (a:Person)-[r1:FOLLOWS]->(b:Person)-[r2:FOLLOWS]->(c:Person)
 WHERE b.age < $age_1 AND c.age > $age_2 RETURN count(*) AS numpaths
 
 ProjectionExec: expr=[CASE WHEN __paths@0 IS NOT NULL THEN __paths@0 ELSE 0 END as numpaths]
-  AggregateExec: mode=Final, gby=[], aggr=[sum(__n1 * __n2 - __s1 * __s2) as __paths]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(__n1 * __n2 - CASE WHEN __s1 > 0 AND __s2 > 0 THEN __s1 ELSE 0 END) as __paths]
     CoalescePartitionsExec
-      AggregateExec: mode=Partial, gby=[], aggr=[sum(__n1 * __n2 - __s1 * __s2) as __paths]
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(__n1 * __n2 - CASE WHEN __s1 > 0 AND __s2 > 0 THEN __s1 ELSE 0 END) as __paths]
         HashJoinExec: mode=Partitioned, join_type=Inner, on=[(__m1@0, __m2@0)], projection=[__n1@1, __s1@2, __n2@4, __s2@5]
           RepartitionExec: partitioning=Hash([__m1@0], 10), input_partitions=10
             ProjectionExec: expr=[b__id@0 as __m1, __n1@1 as __n1, __s1@2 as __s1]
@@ -338,9 +343,9 @@ The two-hop count rewrite also handles plain row counts grouped by direct proper
   values across nodes, with null as a group key). Exclusions for identical far ends keep the `(middle, far end)`
   aggregates used by the scalar rewrite.
 - **Grouping by an outer node:** emits one row per edge of the grouped hop, joins the other hop's count per middle
-  node, and applies edge-reuse exclusions (subtracting `s2(b)` for a directed self-loop of the same type, or
-  left-joining the opposite hop's `(b, a)` count for shared endpoints and undirected hops) before summing by the
-  retained outer endpoint's properties.
+  node, and applies edge-reuse exclusions (subtracting `1` for a directed self-loop of the same type when `s2(b) > 0`,
+  or subtracting `1` when a left-joined `(b, a)` count is positive for shared endpoints and undirected hops) before
+  summing by the retained outer endpoint's properties.
 - **Dropping zero weights:** both grouped plans remove zero weights before grouping so edges whose continuations
   are all excluded never emit a group with count `0` (unlike scalar `count(*)`, which still returns `0` on empty
   input).

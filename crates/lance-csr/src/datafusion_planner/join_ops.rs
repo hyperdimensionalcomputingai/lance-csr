@@ -216,6 +216,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let project = LogicalOperator::Project {
             input: Box::new(expand),
@@ -257,6 +258,7 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let project = LogicalOperator::Project {
             input: Box::new(expand),
@@ -297,6 +299,7 @@ mod tests {
             relationship_variable: Some("r".to_string()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let filter = LogicalOperator::Filter {
             input: Box::new(expand),
@@ -360,6 +363,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let project = LogicalOperator::Project {
             input: Box::new(expand),
@@ -410,6 +414,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let project = LogicalOperator::Project {
             input: Box::new(expand),
@@ -456,6 +461,7 @@ mod tests {
             relationship_variable: Some("r".into()),
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
         let pred = BooleanExpression::And(
             Box::new(BooleanExpression::Comparison {
