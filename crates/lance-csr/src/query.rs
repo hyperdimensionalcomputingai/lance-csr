@@ -306,28 +306,8 @@ pub(crate) fn session_context_with_params(
     ctx
 }
 
-pub(crate) fn plan_has_placeholders(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    let mut found = false;
-    let _ = plan.apply_with_subqueries(|node| {
-        if node.expressions().iter().any(|expr| {
-            let mut has = false;
-            let _ = expr.apply(|e| {
-                if matches!(e, datafusion::logical_expr::Expr::Placeholder(_)) {
-                    has = true;
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            });
-            has
-        }) {
-            found = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
-}
+/// Only values folded into the plan must match. ParamRow reads its ID at execution.
+pub(crate) type PhysicalBindings = Vec<(String, datafusion::common::ScalarValue)>;
 
 pub(crate) async fn collect_batch(
     df: datafusion::dataframe::DataFrame,
@@ -1037,17 +1017,60 @@ impl CypherQuery {
             bool,
         )>,
     > {
+        Ok(self
+            .compile_for_cache(catalog, ctx, false)
+            .await?
+            .map(|(plan, columns, bindings)| (plan, columns, bindings.is_some())))
+    }
+
+    /// A cacheable plan carries the exact values that must still match on reuse.
+    /// Callers without a value check can only reuse plans with no placeholders.
+    pub(crate) async fn compile_for_cache(
+        &self,
+        catalog: Arc<dyn crate::GraphSourceCatalog>,
+        ctx: datafusion::execution::context::SessionContext,
+        allow_bindings: bool,
+    ) -> Result<
+        Option<(
+            Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+            EntityColumns,
+            Option<PhysicalBindings>,
+        )>,
+    > {
+        use datafusion::common::tree_node::TreeNode;
+        use datafusion::logical_expr::LogicalPlan;
+
         let Some(template) = &self.cached_plan else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(&catalog, &template.catalog)
-            || template.has_path_match
-            || plan_has_placeholders(&template.datafusion)
-        {
+        if !Arc::ptr_eq(&catalog, &template.catalog) || template.has_path_match {
             return Ok(None);
         }
+        let mut bindings = Vec::new();
+        let names = template.datafusion.get_parameter_names()?;
+        let plan = if names.is_empty() {
+            template.datafusion.clone()
+        } else {
+            // Keep ordinary parameterized scans on the logical cache only.
+            if !allow_bindings || !template.datafusion.exists(|node| {
+                Ok(matches!(node, LogicalPlan::Extension(ext) if ext.node.as_any().is::<crate::csr_expand::ParamRowNode>()))
+            })? {
+                return Ok(None);
+            }
+            let Some(values) = self.scalar_parameters() else {
+                return Ok(None);
+            };
+            for name in names {
+                let key = name.trim_start_matches('$');
+                let Some(value) = values.get(key) else {
+                    return Ok(None);
+                };
+                bindings.push((key.to_owned(), value.clone()));
+            }
+            bind_plan_parameters(template.datafusion.clone(), values, false)?
+        };
         // Do not bake a caller-specific execution deadline into a cached physical plan.
-        let physical = query_dataframe(&ctx, template.datafusion.clone())
+        let physical = query_dataframe(&ctx, plan)
             .create_physical_plan()
             .await
             .map_err(|e| GraphError::ExecutionError {
@@ -1058,7 +1081,11 @@ impl CypherQuery {
         if !cacheable && deadline::has_deadline() {
             return Ok(None);
         }
-        Ok(Some((physical, template.entity_columns.clone(), cacheable)))
+        Ok(Some((
+            physical,
+            template.entity_columns.clone(),
+            cacheable.then_some(bindings),
+        )))
     }
 
     pub async fn execute_with_catalog_and_context(

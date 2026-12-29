@@ -4444,22 +4444,20 @@ fn promote_pk_equalities(
         else {
             return None;
         };
-        let (prop, val) = match (left, right) {
-            (ValueExpression::Property(p), ValueExpression::Literal(v))
-            | (ValueExpression::Literal(v), ValueExpression::Property(p)) => (p, v),
+        let (prop, value) = match (left, right) {
+            (ValueExpression::Property(p), v) | (v, ValueExpression::Property(p)) => (p, v),
             _ => return None,
         };
-        if !matches!(
-            val,
-            PropertyValue::Integer(_) | PropertyValue::String(_) | PropertyValue::Parameter(_)
-        ) {
-            return None;
-        }
-        Some((
-            prop.variable.to_lowercase(),
-            prop.property.clone(),
-            val.clone(),
-        ))
+        let value = match value {
+            ValueExpression::Parameter(name) => PropertyValue::Parameter(name.clone()),
+            ValueExpression::Literal(
+                v @ (PropertyValue::Integer(_)
+                | PropertyValue::String(_)
+                | PropertyValue::Parameter(_)),
+            ) => v.clone(),
+            _ => return None,
+        };
+        Some((prop.variable.to_lowercase(), prop.property.clone(), value))
     };
 
     for c in all {

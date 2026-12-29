@@ -26,10 +26,30 @@ def make_engine(use_csr):
         config,
         {
             "Person": pa.table({"id": [1, 2, 3], "age": [20, 30, 40]}),
-            "KNOWS": pa.table({"src": [1, 1, 2], "dst": [2, 3, 3]}),
+            "KNOWS": pa.table({"src": [1, 1, 2], "dst": [2, 3, 3], "day": [2, 8, 4]}),
         },
         use_csr=use_csr,
     )
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+def test_edge_filter_rebinds_with_parameterized_lookup(use_csr: bool) -> None:
+    engine = make_engine(use_csr)
+    query = (
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+        "WHERE a.id = $start AND r.day < $day RETURN b.id AS id ORDER BY id"
+    )
+    for start, day, ids in [
+        (1, 5, [2]),
+        (2, 5, [3]),
+        (1, 10, [2, 3]),
+        (1, 1, []),
+        (1, 5, [2]),
+    ]:
+        params = {"start": start, "day": day}
+        expected = [{"id": value} for value in ids]
+        assert engine.execute(query, params).to_pylist() == expected
+        assert engine.execute_batches(query, params).read_all().to_pylist() == expected
 
 
 def test_cached_target_filters_bind_each_value(engine):
