@@ -2845,6 +2845,14 @@ mod tests {
         };
         engine.execute(query, args(1, 3)).await.unwrap();
         let first = cached();
+        // The stored expansion must not retain the first execution's masks or columns.
+        use datafusion::common::tree_node::TreeNode;
+        assert!(first
+            .exists(|node| Ok(node
+                .downcast_ref::<crate::csr_expand::CsrExpandExec>()
+                .is_some()
+                && node.metrics().unwrap().iter().next().is_none()))
+            .unwrap());
         let rows = engine.execute(query, args(2, 3)).await.unwrap();
         assert_eq!(int_column(&rows, "value"), vec![2]);
         assert!(Arc::ptr_eq(&first, &cached()));
