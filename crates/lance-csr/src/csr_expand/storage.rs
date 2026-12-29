@@ -268,11 +268,76 @@ mod position_tests {
         let mut rows = vec![10, 11, 20, 21, 22, 23, 24, 25, 26, 27, 28];
         let mut neighbors = vec![99, 100, -3, -2, -1, 0, 0, 4, i64::MIN, i64::MAX, 3];
         let mut target_positions = vec![777];
-        node_rows.resolve_chunk(&mut rows, &mut neighbors, &mut target_positions, 2);
+        node_rows.resolve_chunk::<false>(
+            &mut rows,
+            &mut neighbors,
+            &mut vec![],
+            &mut target_positions,
+            2,
+        );
 
         assert_eq!(rows, vec![10, 11, 21, 23, 24, 28]);
         assert_eq!(neighbors, vec![99, 100, -2, 0, 0, 3]);
         assert_eq!(target_positions, vec![777, r0, r1, r1, r2]);
+    }
+
+    #[test]
+    fn resolve_chunk_compacts_edge_rows_across_layouts() {
+        use super::{MemoryTable, NodeRows, TableData};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let cases = [
+            // Slots (compact u32 row offsets, small key span)
+            vec![(0, 10u64), (2, 20u64), (5, 30u64)],
+            // Slots64 (wide u64 row addresses, small key span)
+            vec![
+                (0, 1u64 << 32),
+                (2, (2u64 << 32) | 5),
+                (5, (3u64 << 32) | 9),
+            ],
+            // Map (huge key span)
+            vec![(0, 100u64), (2, 200u64), (100_000_000, 300u64)],
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        for (case_idx, pairs) in cases.into_iter().enumerate() {
+            let last_key = pairs[2].0;
+            let positions = Positions::from_pairs(&pairs).unwrap();
+            let node_rows = NodeRows {
+                positions,
+                count: 3,
+                data: TableData::Memory(MemoryTable::from_batches(vec![])),
+                schema: schema.clone(),
+                id_index: 0,
+                fetched_cells: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let mut rows = vec![10, 11, 20, 21, 22, 23, 24, 25];
+            let mut neighbors = vec![99, 100, -1, 0, 2, 2, 999_999, last_key];
+            let mut edge_rows = vec![1, 2, 30, 40, 50, 51, 60, 70];
+            let mut target_positions = vec![777];
+
+            node_rows.resolve_chunk::<true>(
+                &mut rows,
+                &mut neighbors,
+                &mut edge_rows,
+                &mut target_positions,
+                2,
+            );
+
+            assert_eq!(rows, vec![10, 11, 21, 22, 23, 25], "case {case_idx}");
+            assert_eq!(
+                neighbors,
+                vec![99, 100, 0, 2, 2, last_key],
+                "case {case_idx}"
+            );
+            assert_eq!(edge_rows, vec![1, 2, 40, 50, 51, 70], "case {case_idx}");
+            assert_eq!(
+                target_positions,
+                vec![777, pairs[0].1, pairs[1].1, pairs[1].1, pairs[2].1],
+                "case {case_idx}"
+            );
+        }
     }
 }
 
@@ -584,14 +649,15 @@ impl NodeRows {
         self.positions.get(id)
     }
 
-    /// Resolve target positions for `neighbors[start..]`, compacting `rows` and
-    /// `neighbors` in place if any neighbor is absent from this node table.
+    /// Resolve target positions for `neighbors[start..]`, compacting `rows`, `neighbors`,
+    /// and (when `ROWS`) `edge_rows` in place if any neighbor is absent from this node table.
     ///
     /// Dispatches on [`Positions`] once per chunk rather than per edge.
-    pub(super) fn resolve_chunk(
+    pub(super) fn resolve_chunk<const ROWS: bool>(
         &self,
         rows: &mut Vec<u32>,
         neighbors: &mut Vec<i64>,
+        edge_rows: &mut Vec<u64>,
         target_positions: &mut Vec<u64>,
         start: usize,
     ) {
@@ -606,6 +672,9 @@ impl NodeRows {
                         if write != read {
                             rows[write] = rows[read];
                             neighbors[write] = id;
+                            if ROWS {
+                                edge_rows[write] = edge_rows[read];
+                            }
                         }
                         target_positions.push(pos);
                         write += 1;
@@ -625,6 +694,9 @@ impl NodeRows {
                                 if write != read {
                                     rows[write] = rows[read];
                                     neighbors[write] = id;
+                                    if ROWS {
+                                        edge_rows[write] = edge_rows[read];
+                                    }
                                 }
                                 target_positions.push(u64::from(pos));
                                 write += 1;
@@ -646,6 +718,9 @@ impl NodeRows {
                                 if write != read {
                                     rows[write] = rows[read];
                                     neighbors[write] = id;
+                                    if ROWS {
+                                        edge_rows[write] = edge_rows[read];
+                                    }
                                 }
                                 target_positions.push(pos);
                                 write += 1;
@@ -657,6 +732,9 @@ impl NodeRows {
         }
         rows.truncate(write);
         neighbors.truncate(write);
+        if ROWS {
+            edge_rows.truncate(write);
+        }
     }
 
     /// Fetch `columns` (ascending schema indices) of the rows at `positions`, in

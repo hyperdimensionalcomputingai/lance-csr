@@ -39,7 +39,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{
-    Expr, Extension, LogicalPlan, LogicalPlanBuilder, UserDefinedLogicalNode,
+    Expr, Extension, LogicalPlan, LogicalPlanBuilder, Operator, UserDefinedLogicalNode,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
@@ -311,21 +311,24 @@ impl ExtensionPlanner for CsrExtensionPlanner {
             (Some(edge), Some(filter)) => Some(edge.compile_filter(filter, session_state)?),
             _ => None,
         };
-        Ok(Some(Arc::new(CsrExpandExec::new(
-            physical_inputs[0].clone(),
-            node.key_column.clone(),
-            node.endpoints.each_ref().map(Option::is_some),
-            node.adjacency.clone(),
-            node.target.clone(),
-            node.edge.clone(),
-            target_filter,
-            edge_filter,
-            node.closing_column.clone(),
-            node.traversal.clone(),
-            node.degrees.is_some(),
-            node.outer,
-            Arc::new(node.schema.as_arrow().clone()),
-        ))))
+        Ok(Some(Arc::new(
+            CsrExpandExec::new(
+                physical_inputs[0].clone(),
+                node.key_column.clone(),
+                node.endpoints.each_ref().map(Option::is_some),
+                node.adjacency.clone(),
+                node.target.clone(),
+                node.edge.clone(),
+                target_filter,
+                edge_filter,
+                node.closing_column.clone(),
+                node.traversal.clone(),
+                node.degrees.is_some(),
+                node.outer,
+                Arc::new(node.schema.as_arrow().clone()),
+            )
+            .with_exclude_edge_columns(node.exclude_edge_columns.clone()),
+        )))
     }
 }
 
@@ -410,22 +413,49 @@ impl OptimizerRule for PushCsrTargetFilters {
                         && refs.iter().all(|c| columns.contains_key(&c.name))
                 })
             };
-            let (mut to_target, mut to_edge, mut kept) = (vec![], vec![], vec![]);
+            let edge_occ_column = if !csr.outer && csr.traversal.is_none() && csr.degrees.is_none()
+            {
+                csr.endpoints[2]
+                    .as_ref()
+                    .map(|f| f.name().as_str())
+                    .filter(|name| name.starts_with(crate::path_value::EDGE_OCCURRENCE_PREFIX))
+            } else {
+                None
+            };
+            let (mut to_target, mut to_edge, mut to_exclude, mut kept) =
+                (vec![], vec![], vec![], vec![]);
             for e in split_conjunction(&filter.predicate) {
                 if over(e, &target_columns) {
                     to_target.push(e.clone());
                 } else if over(e, &edge_columns) {
                     to_edge.push(e.clone());
+                } else if let Some(prev) = edge_occ_column
+                    .and_then(|edge_col| excluded_occurrence_column(e, edge_col))
+                    .filter(|prev| {
+                        prev.starts_with(crate::path_value::EDGE_OCCURRENCE_PREFIX)
+                            && csr
+                                .input
+                                .schema()
+                                .index_of_column_by_name(None, prev)
+                                .is_some()
+                    })
+                {
+                    to_exclude.push(prev);
                 } else {
                     kept.push(e);
                 }
             }
-            if to_target.is_empty() && to_edge.is_empty() {
+            if to_target.is_empty() && to_edge.is_empty() && to_exclude.is_empty() {
                 return Ok(Transformed::no(node));
             }
             let mut pushed = csr.clone();
             pushed.target_filter = conjunction(csr.target_filter.iter().cloned().chain(to_target));
             pushed.edge_filter = conjunction(csr.edge_filter.iter().cloned().chain(to_edge));
+            for col in to_exclude {
+                if !pushed.exclude_edge_columns.contains(&col) {
+                    pushed.exclude_edge_columns.push(col);
+                }
+            }
             let mut rebuilt = LogicalPlan::Extension(Extension {
                 node: Arc::new(pushed),
             });
@@ -439,6 +469,28 @@ impl OptimizerRule for PushCsrTargetFilters {
                 },
             ))
         })
+    }
+}
+
+/// If `expr` is `NOT (a = b)` or `a != b` (in either operand order) comparing `edge_col`
+/// to another column, return that other column's name.
+fn excluded_occurrence_column(expr: &Expr, edge_col: &str) -> Option<String> {
+    let (left, right) = match expr {
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::BinaryExpr(b) if b.op == Operator::Eq => (b.left.as_ref(), b.right.as_ref()),
+            _ => return None,
+        },
+        Expr::BinaryExpr(b) if b.op == Operator::NotEq => (b.left.as_ref(), b.right.as_ref()),
+        _ => return None,
+    };
+    match (left, right) {
+        (Expr::Column(l), Expr::Column(r)) if l.name == edge_col && r.name != edge_col => {
+            Some(r.name.clone())
+        }
+        (Expr::Column(l), Expr::Column(r)) if r.name == edge_col && l.name != edge_col => {
+            Some(l.name.clone())
+        }
+        _ => None,
     }
 }
 

@@ -743,6 +743,7 @@ mod tests {
             relationship_variable: None,
             properties: Default::default(),
             target_properties: Default::default(),
+            edge_occurrence: None,
         };
 
         // An unknown type is an error that names it, not a hop that is dropped.

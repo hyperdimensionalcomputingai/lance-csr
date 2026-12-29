@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow::compute::{cast, filter as filter_array, take};
-use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, UInt64Type};
 use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{
@@ -59,6 +59,9 @@ pub struct CsrExpandNode {
     /// Closing edge: input column holding the already-bound target id. Only neighbours
     /// equal to it are kept, replacing a filter after a full expansion.
     pub(super) closing_column: Option<String>,
+    /// Input columns holding prior physical edge occurrences (from the same relationship
+    /// table) that must differ from this hop's edge row.
+    pub(super) exclude_edge_columns: Vec<String>,
     pub(super) traversal: Option<Arc<TrailWalk>>,
     /// When set, one row per input row with its neighbours' count and the self-loops
     /// among them (see [`CsrExpandNode::degrees_plan`]) instead of one row per neighbour.
@@ -116,6 +119,7 @@ impl CsrExpandNode {
             target_filter: None,
             edge_filter: None,
             closing_column: None,
+            exclude_edge_columns: Vec::new(),
             traversal: None,
             degrees: None,
             outer: false,
@@ -134,6 +138,7 @@ impl CsrExpandNode {
         let node = ext.node.as_any().downcast_ref::<CsrExpandNode>()?;
         let simple = node.target.is_some()
             && node.closing_column.is_none()
+            && node.exclude_edge_columns.is_empty()
             && node.traversal.is_none()
             && node.degrees.is_none();
         let node = node.clone().into_outer().ok().filter(|_| simple)?;
@@ -215,6 +220,7 @@ impl CsrExpandNode {
         let simple = node.edge.is_none()
             && !node.outer
             && node.closing_column.is_none()
+            && node.exclude_edge_columns.is_empty()
             && node.traversal.is_none()
             && node.degrees.is_none();
         let target = node.target.as_ref().filter(|_| simple)?;
@@ -278,6 +284,7 @@ impl CsrExpandNode {
         node.target_filter = self.target_filter.clone();
         node.edge_filter = self.edge_filter.clone();
         node.closing_column = self.closing_column.clone();
+        node.exclude_edge_columns = self.exclude_edge_columns.clone();
         node.traversal = self.traversal.clone();
         if let Some(fields) = &self.degrees {
             node.count_degrees(fields.clone())?;
@@ -385,6 +392,7 @@ impl PartialEq for CsrExpandNode {
             && self.target_filter == other.target_filter
             && self.edge_filter == other.edge_filter
             && self.closing_column == other.closing_column
+            && self.exclude_edge_columns == other.exclude_edge_columns
             && match (&self.traversal, &other.traversal) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -408,6 +416,7 @@ impl Hash for CsrExpandNode {
         self.target_filter.hash(state);
         self.edge_filter.hash(state);
         self.closing_column.hash(state);
+        self.exclude_edge_columns.hash(state);
         self.degrees
             .as_ref()
             .map(|f| [f[0].name(), f[1].name()])
@@ -466,7 +475,9 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
         necessary_input_columns(
             &self.input,
             output_columns,
-            std::iter::once(self.key_column.as_str()).chain(self.closing_column.as_deref()),
+            std::iter::once(self.key_column.as_str())
+                .chain(self.closing_column.as_deref())
+                .chain(self.exclude_edge_columns.iter().map(String::as_str)),
         )
     }
 
@@ -500,6 +511,9 @@ impl UserDefinedLogicalNodeCore for CsrExpandNode {
         }
         if let Some(column) = &self.closing_column {
             write!(f, ", match={}", column)?;
+        }
+        if !self.exclude_edge_columns.is_empty() {
+            write!(f, ", exclude=[{}]", self.exclude_edge_columns.join(", "))?;
         }
         if let Some(walk) = &self.traversal {
             let (min_hops, max_hops) = walk.hop_bounds();
@@ -567,6 +581,7 @@ pub struct CsrExpandExec {
     /// The same, for the named relationship's output columns.
     edge_columns_state: Arc<EdgeScanState>,
     closing_column: Option<String>,
+    exclude_edge_columns: Vec<String>,
     traversal: Option<Arc<TrailWalk>>,
     /// Count each input row's neighbours instead of emitting them.
     degrees: bool,
@@ -581,6 +596,11 @@ pub struct CsrExpandExec {
 impl CsrExpandExec {
     fn limited(mut self, fetch: Option<usize>) -> Self {
         self.fetch = fetch;
+        self
+    }
+
+    pub(super) fn with_exclude_edge_columns(mut self, columns: Vec<String>) -> Self {
+        self.exclude_edge_columns = columns;
         self
     }
 
@@ -620,6 +640,7 @@ impl CsrExpandExec {
             target_state: Arc::default(),
             edge_columns_state: Arc::default(),
             closing_column,
+            exclude_edge_columns: Vec::new(),
             traversal,
             degrees,
             outer,
@@ -665,6 +686,8 @@ pub(super) struct BatchExpansion {
     walk: Option<(usize, TrailCursor)>,
     /// Record each output row's edge row, for a relationship-column fetch.
     pub(super) edge_rows: bool,
+    /// Per-row physical edge occurrences from prior colliding hops that must be skipped.
+    pub(super) excluded: Vec<UInt64Array>,
     /// Passing edge rows of the relationship filter, once built: others are skipped.
     pub(super) edge_mask: Option<Arc<EdgeMask>>,
     /// Per input row, in degree mode: neighbours kept, and those equal to the key.
@@ -697,11 +720,27 @@ impl BatchExpansion {
             position: NeighborPosition::default(),
             walk: None,
             edge_rows: false,
+            excluded: Vec::new(),
             edge_mask: None,
             degrees: None,
             matched: None,
             hubs: FastMap::default(),
         })
+    }
+
+    /// Populate per-row excluded edge occurrence arrays from `exclude_indices`.
+    pub(super) fn with_excluded(
+        mut self,
+        exclude_indices: &[usize],
+    ) -> datafusion::common::Result<Self> {
+        self.excluded = exclude_indices
+            .iter()
+            .map(|&i| {
+                cast(self.batch.column(i), &DataType::UInt64)
+                    .map(|a| a.as_primitive::<UInt64Type>().clone())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(self)
     }
 
     /// In outer mode, the input rows that produced no row, each with null added
@@ -807,9 +846,12 @@ impl BatchExpansion {
             None
         };
         let limit = batch_size.max(1);
-        if !ROWS && back.is_none() {
+        let exclude = !self.excluded.is_empty();
+        if back.is_none() && (!ROWS || self.edge_mask.is_none()) {
             if let Some(base) = adjacency.directed_base() {
-                if let Some(paused) = self.fill_chunk_base::<CLOSING>(base, target, limit, chunk) {
+                if let Some(paused) =
+                    self.fill_chunk_base::<ROWS, CLOSING>(base, target, limit, chunk)
+                {
                     return paused;
                 }
             }
@@ -819,6 +861,7 @@ impl BatchExpansion {
         } else {
             None
         };
+        let excluded = self.excluded.as_slice();
         'rows: while row < self.keys.len() {
             let i = row;
             let previous_work = work;
@@ -846,9 +889,18 @@ impl BatchExpansion {
                             Some(None) if fresh => {
                                 let mut index: FastMap<i64, Vec<u64>> = FastMap::default();
                                 let mut at = NeighborPosition::default();
-                                for (n, e) in list.candidates_from::<ROWS>(from, &mut at).flatten()
-                                {
-                                    index.entry(n as i64).or_default().push(e);
+                                if ROWS || exclude {
+                                    for (n, e) in
+                                        list.candidates_from::<true>(from, &mut at).flatten()
+                                    {
+                                        index.entry(n as i64).or_default().push(e);
+                                    }
+                                } else {
+                                    for (n, e) in
+                                        list.candidates_from::<false>(from, &mut at).flatten()
+                                    {
+                                        index.entry(n as i64).or_default().push(e);
+                                    }
                                 }
                                 let index = Arc::new(index);
                                 self.hubs.insert((flipped, from), Some(index.clone()));
@@ -872,9 +924,38 @@ impl BatchExpansion {
                         let edge_row = edges[position.forward];
                         position.forward += 1;
                         work += 1;
+                        if exclude && is_edge_excluded(excluded, i, edge_row) {
+                            continue;
+                        }
                         if chunk.push_match::<ROWS>(
                             i as u32, neighbor, edge_row, edge_mask, target, limit,
                         ) {
+                            break 'rows;
+                        }
+                    }
+                } else if !ROWS && exclude {
+                    for candidate in list
+                        .candidates_from::<true>(from, &mut position)
+                        .take(1024 - work)
+                    {
+                        work += 1;
+                        let Some((neighbor, edge_row)) = candidate else {
+                            continue;
+                        };
+                        if wanted.is_some_and(|w| w != neighbor as i64) {
+                            continue;
+                        }
+                        if is_edge_excluded(excluded, i, edge_row) {
+                            continue;
+                        }
+                        let neighbor = if CLOSING {
+                            required.unwrap_or(neighbor as i64)
+                        } else {
+                            neighbor as i64
+                        };
+                        if chunk
+                            .push_match::<false>(i as u32, neighbor, edge_row, None, target, limit)
+                        {
                             break 'rows;
                         }
                     }
@@ -888,6 +969,9 @@ impl BatchExpansion {
                             continue;
                         };
                         if wanted.is_some_and(|w| w != neighbor as i64) {
+                            continue;
+                        }
+                        if exclude && is_edge_excluded(excluded, i, edge_row) {
                             continue;
                         }
                         let neighbor = if CLOSING {
@@ -920,9 +1004,9 @@ impl BatchExpansion {
         work == 1024
     }
 
-    /// Fast path for directed, delta-free hops without edge rows: hoist `Sources`,
+    /// Fast path for directed, delta-free hops without an edge mask: hoist `Sources`,
     /// `Targets`, and `Positions` layout dispatch out of the per-row inner loop.
-    fn fill_chunk_base<const CLOSING: bool>(
+    fn fill_chunk_base<const ROWS: bool, const CLOSING: bool>(
         &mut self,
         base: &CsrBase,
         target: Option<&TargetLookup>,
@@ -930,12 +1014,14 @@ impl BatchExpansion {
         chunk: &mut ExpandedRows,
     ) -> Option<bool> {
         let start_len = chunk.rows.len();
+        let edge_rows = &base.edge_rows;
         let paused = match (&base.sources, &base.neighbors) {
             (Sources::Direct { min, offsets, .. }, Targets::Wide(vals)) => {
                 let (min, offsets, vals) = (*min, offsets.as_ref(), vals.as_ref());
-                self.expand_base_slice::<CLOSING>(
+                self.expand_base_slice::<ROWS, CLOSING>(
                     limit,
                     chunk,
+                    edge_rows,
                     |key| {
                         if key < min {
                             return 0..0;
@@ -953,9 +1039,10 @@ impl BatchExpansion {
             (Sources::Direct { min, offsets, .. }, Targets::Narrow { min: tmin, deltas }) => {
                 let (min, offsets, tbase, deltas) =
                     (*min, offsets.as_ref(), *tmin as u64, deltas.as_ref());
-                self.expand_base_slice::<CLOSING>(
+                self.expand_base_slice::<ROWS, CLOSING>(
                     limit,
                     chunk,
+                    edge_rows,
                     |key| {
                         if key < min {
                             return 0..0;
@@ -972,9 +1059,10 @@ impl BatchExpansion {
             }
             (Sources::Ranges(ranges), Targets::Wide(vals)) => {
                 let vals = vals.as_ref();
-                self.expand_base_slice::<CLOSING>(
+                self.expand_base_slice::<ROWS, CLOSING>(
                     limit,
                     chunk,
+                    edge_rows,
                     |key| {
                         ranges
                             .get(&key)
@@ -985,9 +1073,10 @@ impl BatchExpansion {
             }
             (Sources::Ranges(ranges), Targets::Narrow { min: tmin, deltas }) => {
                 let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
-                self.expand_base_slice::<CLOSING>(
+                self.expand_base_slice::<ROWS, CLOSING>(
                     limit,
                     chunk,
+                    edge_rows,
                     |key| {
                         ranges
                             .get(&key)
@@ -998,9 +1087,10 @@ impl BatchExpansion {
             }
             (Sources::Bitmap(bitmaps), Targets::Wide(vals)) => {
                 let vals = vals.as_ref();
-                self.expand_base_slice::<CLOSING>(
+                self.expand_base_slice::<ROWS, CLOSING>(
                     limit,
                     chunk,
+                    edge_rows,
                     |key| {
                         let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
                             return 0..0;
@@ -1014,9 +1104,10 @@ impl BatchExpansion {
             }
             (Sources::Bitmap(bitmaps), Targets::Narrow { min: tmin, deltas }) => {
                 let (tbase, deltas) = (*tmin as u64, deltas.as_ref());
-                self.expand_base_slice::<CLOSING>(
+                self.expand_base_slice::<ROWS, CLOSING>(
                     limit,
                     chunk,
+                    edge_rows,
                     |key| {
                         let Some(&(bits, first)) = bitmaps.get(&(key >> 6)) else {
                             return 0..0;
@@ -1031,9 +1122,10 @@ impl BatchExpansion {
             (Sources::Wide { .. }, _) => return None,
         };
         if let Some(target) = target {
-            target.rows.resolve_chunk(
+            target.rows.resolve_chunk::<ROWS>(
                 &mut chunk.rows,
                 &mut chunk.neighbor_values,
+                &mut chunk.edge_rows,
                 &mut chunk.target_positions,
                 start_len,
             );
@@ -1042,10 +1134,11 @@ impl BatchExpansion {
     }
 
     #[inline(always)]
-    fn expand_base_slice<const CLOSING: bool>(
+    fn expand_base_slice<const ROWS: bool, const CLOSING: bool>(
         &mut self,
         limit: usize,
         chunk: &mut ExpandedRows,
+        edge_rows: &crate::csr_index::PackedU64,
         mut range_of: impl FnMut(i64) -> std::ops::Range<usize>,
         mut target_at: impl FnMut(usize) -> i64,
     ) -> bool {
@@ -1054,6 +1147,8 @@ impl BatchExpansion {
         let mut work = 0usize;
         let keys = &self.keys;
         let bound = self.bound.as_ref();
+        let excluded = self.excluded.as_slice();
+        let exclude = !excluded.is_empty();
         'rows: while row < keys.len() {
             let i = row;
             let previous_work = work;
@@ -1067,17 +1162,52 @@ impl BatchExpansion {
                 let base = range_of(key);
                 let start = base.start + offset.min(base.len());
                 let step = (base.end - start).min(1024 - work);
-                for pos in start..start + step {
-                    work += 1;
-                    offset += 1;
-                    let neighbor = target_at(pos);
-                    if CLOSING && wanted.is_some_and(|w| w != neighbor) {
-                        continue;
+                if (ROWS || exclude) && !CLOSING {
+                    // Cache block headers across 128-value PackedU64 blocks when inspecting every edge.
+                    for (pos, edge_row) in
+                        (start..start + step).zip(edge_rows.iter(start..start + step))
+                    {
+                        work += 1;
+                        offset += 1;
+                        if exclude && is_edge_excluded(excluded, i, edge_row) {
+                            continue;
+                        }
+                        let neighbor = target_at(pos);
+                        chunk.rows.push(i as u32);
+                        chunk.neighbor_values.push(neighbor);
+                        if ROWS {
+                            chunk.edge_rows.push(edge_row);
+                        }
+                        if chunk.rows.len() == limit {
+                            break 'rows;
+                        }
                     }
-                    chunk.rows.push(i as u32);
-                    chunk.neighbor_values.push(neighbor);
-                    if chunk.rows.len() == limit {
-                        break 'rows;
+                } else {
+                    for pos in start..start + step {
+                        work += 1;
+                        offset += 1;
+                        let neighbor = target_at(pos);
+                        if CLOSING && wanted.is_some_and(|w| w != neighbor) {
+                            continue;
+                        }
+                        if ROWS || exclude {
+                            // Unpack the edge row only after the closing target matches.
+                            let edge_row = edge_rows.get(pos);
+                            if exclude && is_edge_excluded(excluded, i, edge_row) {
+                                continue;
+                            }
+                            chunk.rows.push(i as u32);
+                            chunk.neighbor_values.push(neighbor);
+                            if ROWS {
+                                chunk.edge_rows.push(edge_row);
+                            }
+                        } else {
+                            chunk.rows.push(i as u32);
+                            chunk.neighbor_values.push(neighbor);
+                        }
+                        if chunk.rows.len() == limit {
+                            break 'rows;
+                        }
                     }
                 }
                 if work == 1024 {
@@ -1442,6 +1572,15 @@ fn retain_by_mask<T>(values: &mut Vec<T>, keep: &[bool]) {
     values.retain(|_| *keep.next().expect("one mask entry per value"));
 }
 
+/// True when any valid entry in `excluded` for input `row` equals `edge_row`.
+/// Null entries (e.g. from an unmatched OPTIONAL MATCH hop) never exclude live edges.
+#[inline(always)]
+fn is_edge_excluded(excluded: &[UInt64Array], row: usize, edge_row: u64) -> bool {
+    excluded
+        .iter()
+        .any(|col| col.is_valid(row) && col.value(row) == edge_row)
+}
+
 impl DisplayAs for CsrExpandExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
@@ -1467,6 +1606,9 @@ impl DisplayAs for CsrExpandExec {
         }
         if let Some(column) = &self.closing_column {
             write!(f, ", match={}", column)?;
+        }
+        if !self.exclude_edge_columns.is_empty() {
+            write!(f, ", exclude=[{}]", self.exclude_edge_columns.join(", "))?;
         }
         if let Some(walk) = &self.traversal {
             let (min_hops, max_hops) = walk.hop_bounds();
@@ -1576,6 +1718,7 @@ impl ExecutionPlan for CsrExpandExec {
                 self.outer,
                 self.schema.clone(),
             )
+            .with_exclude_edge_columns(self.exclude_edge_columns.clone())
             .limited(self.fetch),
         ))
     }
@@ -1604,7 +1747,8 @@ impl ExecutionPlan for CsrExpandExec {
             self.degrees,
             self.outer,
             self.schema.clone(),
-        );
+        )
+        .with_exclude_edge_columns(self.exclude_edge_columns.clone());
         Some(Arc::new(plan.limited(limit)))
     }
 
@@ -1622,6 +1766,11 @@ impl ExecutionPlan for CsrExpandExec {
             .as_deref()
             .map(|c| input.schema().index_of(c))
             .transpose()?;
+        let exclude_indices: Vec<usize> = self
+            .exclude_edge_columns
+            .iter()
+            .map(|c| input.schema().index_of(c))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let adjacency = self.adjacency.clone();
         let target = self.target.clone().map(Arc::new);
         let edge = self.edge.clone().map(Arc::new);
@@ -1672,6 +1821,7 @@ impl ExecutionPlan for CsrExpandExec {
             && self.target_filter.is_none()
             && self.edge_filter.is_none()
             && self.closing_column.is_none()
+            && self.exclude_edge_columns.is_empty()
             && self.traversal.is_none()
             && !self.degrees;
         let schema = self.schema.clone();
@@ -1709,6 +1859,7 @@ impl ExecutionPlan for CsrExpandExec {
                 let (target_state, scan_columns) = (target_state.clone(), scan_columns.clone());
                 let edge_columns_state = edge_columns_state.clone();
                 let traversal = traversal.clone();
+                let exclude_indices = exclude_indices.clone();
                 async move {
                     loop {
                         if remaining == Some(0) {
@@ -1723,7 +1874,8 @@ impl ExecutionPlan for CsrExpandExec {
                                 return Ok(None);
                             };
                             let mut expansion =
-                                BatchExpansion::try_new(batch?, key_index, closing_index)?;
+                                BatchExpansion::try_new(batch?, key_index, closing_index)?
+                                    .with_excluded(&exclude_indices)?;
                             expansion.edge_rows = edge.is_some() || row_output;
                             let rows = expansion.keys.len();
                             expansion.degrees = degrees.then(|| (vec![0; rows], vec![0; rows]));
@@ -1867,5 +2019,300 @@ impl ExecutionPlan for CsrExpandExec {
             partition,
             input_time,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csr_expand::{Adjacency, NodeRows};
+
+    #[tokio::test]
+    async fn fill_chunk_base_with_rows_preserves_parallel_edge_rows() {
+        // Edges: row 0: 1->2, row 1: 1->99 (missing target), row 2: 1->2 (parallel), row 3: 1->3.
+        let edge_schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+        let edge_batch = RecordBatch::try_new(
+            edge_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 1, 1])),
+                Arc::new(Int64Array::from(vec![2, 99, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let adjacency = Adjacency::build_with_address_column(
+            futures::stream::iter([Ok::<_, arrow::error::ArrowError>(edge_batch)]),
+            "src",
+            "dst",
+            None,
+        )
+        .await
+        .unwrap();
+        let base = adjacency.base.as_ref();
+
+        // Target table contains nodes 1, 2, 3 (node 99 is missing and must be compacted out).
+        let node_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let node_batch =
+            RecordBatch::try_new(node_schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))])
+                .unwrap();
+        let target = TargetLookup {
+            variable: "b".to_string(),
+            rows: Arc::new(NodeRows::from_batch(node_batch, "id").unwrap().unwrap()),
+            fields: vec![],
+            columns: vec![],
+        };
+
+        // 1. Non-closing (ROWS = true, CLOSING = false): PackedIter path + resolve_chunk::<true>.
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("a__id", DataType::Int64, false),
+            Field::new("bound__id", DataType::Int64, false),
+        ]));
+        let input_batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let mut expansion = BatchExpansion::try_new(input_batch.clone(), 0, None).unwrap();
+        expansion.edge_rows = true;
+        let mut chunk = ExpandedRows::default();
+        let paused = expansion
+            .fill_chunk_base::<true, false>(base, Some(&target), 1024, &mut chunk)
+            .expect("base fast path must run");
+        assert!(!paused);
+        assert_eq!(chunk.rows, vec![0, 0, 0]);
+        assert_eq!(chunk.neighbor_values, vec![2, 2, 3]);
+        assert_eq!(chunk.edge_rows, vec![0, 2, 3]);
+        assert_eq!(chunk.target_positions, vec![1, 1, 2]);
+
+        // 2. Closing (ROWS = true, CLOSING = true): get(pos) only on matching target.
+        let mut closing = BatchExpansion::try_new(input_batch, 0, Some(1)).unwrap();
+        closing.edge_rows = true;
+        let mut closing_chunk = ExpandedRows::default();
+        let paused = closing
+            .fill_chunk_base::<true, true>(base, Some(&target), 1024, &mut closing_chunk)
+            .expect("base fast path must run for closing hop");
+        assert!(!paused);
+        assert_eq!(closing_chunk.rows, vec![0, 0]);
+        assert_eq!(closing_chunk.neighbor_values, vec![2, 2]);
+        assert_eq!(closing_chunk.edge_rows, vec![0, 2]);
+        assert_eq!(closing_chunk.target_positions, vec![1, 1]);
+    }
+
+    #[tokio::test]
+    async fn push_csr_target_filters_pushes_occurrence_inequality_and_guards() {
+        use crate::path_value::EDGE_OCCURRENCE_PREFIX;
+        use datafusion::logical_expr::{col, Expr, LogicalPlanBuilder, Operator};
+        use datafusion::optimizer::OptimizerContext;
+
+        let occ0 = format!("{EDGE_OCCURRENCE_PREFIX}0");
+        let occ1 = format!("{EDGE_OCCURRENCE_PREFIX}1");
+
+        let edge_schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+        let edge_batch = RecordBatch::try_new(
+            edge_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let adjacency = Neighbors::directed(Arc::new(
+            Adjacency::build_with_address_column(
+                futures::stream::iter([Ok::<_, arrow::error::ArrowError>(edge_batch)]),
+                "src",
+                "dst",
+                None,
+            )
+            .await
+            .unwrap(),
+        ));
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("a__id", DataType::Int64, false),
+            Field::new(&occ0, DataType::UInt64, false),
+            Field::new("other_col", DataType::UInt64, false),
+        ]));
+        let input = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::try_from(input_schema).unwrap()),
+            },
+        ))
+        .build()
+        .unwrap();
+        let csr = CsrExpandNode::with_endpoints(
+            input,
+            "a__id".to_string(),
+            [
+                None,
+                Some(Field::new("b__id", DataType::Int64, false)),
+                Some(Field::new(&occ1, DataType::UInt64, false)),
+            ],
+            adjacency,
+            None,
+            None,
+        )
+        .unwrap();
+        let csr_plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(csr.clone()),
+        });
+        let ctx = OptimizerContext::new();
+
+        // 1. NOT (occ1 = occ0) -> pushed, Filter removed.
+        let plan = LogicalPlanBuilder::from(csr_plan.clone())
+            .filter(Expr::Not(Box::new(col(&occ1).eq(col(&occ0)))))
+            .unwrap()
+            .build()
+            .unwrap();
+        let rewritten = PushCsrTargetFilters.rewrite(plan, &ctx).unwrap().data;
+        let LogicalPlan::Extension(ext) = rewritten else {
+            panic!("expected Filter to be removed, got {rewritten:?}");
+        };
+        let node = ext.node.as_any().downcast_ref::<CsrExpandNode>().unwrap();
+        assert_eq!(node.exclude_edge_columns, vec![occ0.clone()]);
+
+        // 2. occ0 != occ1 (reversed operands) -> pushed, Filter removed.
+        let neq = Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+            Box::new(col(&occ0)),
+            Operator::NotEq,
+            Box::new(col(&occ1)),
+        ));
+        let plan = LogicalPlanBuilder::from(csr_plan.clone())
+            .filter(neq)
+            .unwrap()
+            .build()
+            .unwrap();
+        let rewritten = PushCsrTargetFilters.rewrite(plan, &ctx).unwrap().data;
+        let LogicalPlan::Extension(ext) = rewritten else {
+            panic!("expected Filter to be removed, got {rewritten:?}");
+        };
+        let node = ext.node.as_any().downcast_ref::<CsrExpandNode>().unwrap();
+        assert_eq!(node.exclude_edge_columns, vec![occ0.clone()]);
+
+        // 3. outer = true -> NOT pushed.
+        let outer = csr.clone().into_outer().unwrap();
+        let plan = LogicalPlanBuilder::from(LogicalPlan::Extension(Extension {
+            node: Arc::new(outer),
+        }))
+        .filter(Expr::Not(Box::new(col(&occ1).eq(col(&occ0)))))
+        .unwrap()
+        .build()
+        .unwrap();
+        let rewritten = PushCsrTargetFilters.rewrite(plan, &ctx).unwrap().data;
+        assert!(matches!(rewritten, LogicalPlan::Filter(_)));
+
+        // 4. Non-occurrence column -> NOT pushed.
+        let plan = LogicalPlanBuilder::from(csr_plan)
+            .filter(Expr::Not(Box::new(col(&occ1).eq(col("other_col")))))
+            .unwrap()
+            .build()
+            .unwrap();
+        let rewritten = PushCsrTargetFilters.rewrite(plan, &ctx).unwrap().data;
+        assert!(matches!(rewritten, LogicalPlan::Filter(_)));
+    }
+
+    #[tokio::test]
+    async fn exclude_edge_columns_filters_non_closing_closing_hub_index_and_nulls() {
+        // Edges: 2 parallel 1->999 (rows 0, 1) plus 260 1->(1000+k) to exceed INDEX_CLOSING_FROM.
+        let n = 262;
+        let srcs: Vec<i64> = vec![1; n];
+        let mut dsts = vec![999i64, 999];
+        dsts.extend((0..(n - 2)).map(|k| 1000 + k as i64));
+        let edge_schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int64, false),
+            Field::new("dst", DataType::Int64, false),
+        ]));
+        let edge_batch = RecordBatch::try_new(
+            edge_schema,
+            vec![
+                Arc::new(Int64Array::from(srcs)),
+                Arc::new(Int64Array::from(dsts)),
+            ],
+        )
+        .unwrap();
+        let (fwd, rev) = Adjacency::build_pair_with_address_column(
+            futures::stream::iter([Ok::<_, arrow::error::ArrowError>(edge_batch)]),
+            "src",
+            "dst",
+            None,
+        )
+        .await
+        .unwrap();
+        let adj = Neighbors::directed(Arc::new(fwd)).with_back(Some(Arc::new(rev)));
+        let base = adj.directed_base().unwrap();
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("a__id", DataType::Int64, false),
+            Field::new("bound__id", DataType::Int64, false),
+            Field::new("occ0", DataType::UInt64, true),
+        ]));
+        // Row 0 excludes edge 0; row 1 has NULL occ0 (must exclude nothing).
+        let input_batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1])),
+                Arc::new(Int64Array::from(vec![999, 999])),
+                Arc::new(UInt64Array::from(vec![Some(0), None])),
+            ],
+        )
+        .unwrap();
+
+        // 1. Non-closing base fast path (ROWS = false, exclude = true).
+        let mut exp = BatchExpansion::try_new(input_batch.clone(), 0, None)
+            .unwrap()
+            .with_excluded(&[2])
+            .unwrap();
+        let mut chunk = ExpandedRows::default();
+        exp.fill_chunk_base::<false, false>(base, None, 1024, &mut chunk)
+            .expect("base fast path must run");
+        assert!(chunk.edge_rows.is_empty());
+        assert_eq!(chunk.rows.iter().filter(|&&r| r == 0).count(), n - 1);
+        assert_eq!(chunk.rows.iter().filter(|&&r| r == 1).count(), n);
+
+        // 2. Closing base fast path (ROWS = false, CLOSING = true, exclude = true).
+        let mut closing = BatchExpansion::try_new(input_batch.clone(), 0, Some(1))
+            .unwrap()
+            .with_excluded(&[2])
+            .unwrap();
+        let mut closing_chunk = ExpandedRows::default();
+        closing
+            .fill_chunk_base::<false, true>(base, None, 1024, &mut closing_chunk)
+            .expect("base fast path must run for closing hop");
+        assert!(closing_chunk.edge_rows.is_empty());
+        assert_eq!(closing_chunk.rows, vec![0, 1, 1]);
+        assert_eq!(closing_chunk.neighbor_values, vec![999, 999, 999]);
+
+        // 3. HubIndex / back.is_some() path with row_output = false (ROWS = false, exclude = true).
+        let hub_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("a__id", DataType::Int64, false),
+                Field::new("bound__id", DataType::Int64, false),
+                Field::new("occ0", DataType::UInt64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 1])),
+                Arc::new(Int64Array::from(vec![999, 999, 999])),
+                Arc::new(UInt64Array::from(vec![Some(0), Some(1), None])),
+            ],
+        )
+        .unwrap();
+        let mut hub_exp = BatchExpansion::try_new(hub_batch, 0, Some(1))
+            .unwrap()
+            .with_excluded(&[2])
+            .unwrap();
+        let mut hub_chunk = ExpandedRows::default();
+        hub_exp.fill_chunk::<false, true>(&adj, None, 1024, &mut hub_chunk);
+        assert!(hub_chunk.edge_rows.is_empty());
+        // Row 0 excludes edge 0 (keeps edge 1); row 1 excludes edge 1 (keeps edge 0); row 2 NULL (keeps both).
+        assert_eq!(hub_chunk.rows, vec![0, 1, 2, 2]);
+        assert_eq!(hub_chunk.neighbor_values, vec![999, 999, 999, 999]);
     }
 }

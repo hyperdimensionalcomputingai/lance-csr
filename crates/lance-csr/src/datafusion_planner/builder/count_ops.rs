@@ -45,6 +45,8 @@ struct Hop<'a> {
     relationship: Option<&'a str>,
     rel_type: &'a str,
     direction: &'a RelationshipDirection,
+    edge_occurrence: Option<&'a str>,
+    has_rel_properties: bool,
 }
 
 impl<'a> Hop<'a> {
@@ -56,6 +58,8 @@ impl<'a> Hop<'a> {
             relationship_types,
             direction,
             relationship_variable,
+            properties,
+            edge_occurrence,
             ..
         } = op
         else {
@@ -70,6 +74,8 @@ impl<'a> Hop<'a> {
                 relationship: relationship_variable.as_deref(),
                 rel_type: &relationship_types[0],
                 direction,
+                edge_occurrence: edge_occurrence.as_deref(),
+                has_rel_properties: !properties.is_empty(),
             },
             input.as_ref(),
         ))
@@ -220,15 +226,114 @@ impl DataFusionPlanner {
     /// `NOT (x1 = y1 AND x2 = y2)` over node ids, or, when a hop is undirected, an `OR` of
     /// that and the swapped endpoints. Every endpoint is the middle node `m` or a far end,
     /// `a` of the first hop or `c` of the second; `None` for any other predicate.
+    /// Whether every filter predicate on the two hops treats parallel edges between the
+    /// same `(m, x)` identically: no non-endpoint relationship property reads, and no
+    /// relationship property reads at all on undirected hops.
+    fn parallel_edges_indistinguishable(
+        &self,
+        hops: [&Hop; 2],
+        filters: [&[BooleanExpression]; 2],
+    ) -> bool {
+        let is_endpoint = |prop: &str, endpoints: &[&str; 2]| {
+            endpoints.iter().any(|ep| ep.eq_ignore_ascii_case(prop))
+        };
+        for (hop, hop_filters) in hops.into_iter().zip(filters) {
+            let Some(rel) = hop.relationship else {
+                continue;
+            };
+            let Some(mapping) = self.config.get_relationship_mapping(hop.rel_type) else {
+                return false;
+            };
+            let endpoints = if *hop.direction == RelationshipDirection::Undirected {
+                ["", ""]
+            } else {
+                [
+                    mapping.source_id_field.as_str(),
+                    mapping.target_id_field.as_str(),
+                ]
+            };
+            for expr in hop_filters {
+                let mut disallowed = false;
+                crate::ast::visit_booleans(expr, &mut |b| match b {
+                    BooleanExpression::Exists(p)
+                        if p.variable.eq_ignore_ascii_case(rel)
+                            && !is_endpoint(&p.property, &endpoints) =>
+                    {
+                        disallowed = true;
+                    }
+                    BooleanExpression::PatternExists { .. } => disallowed = true,
+                    _ => {}
+                });
+                crate::ast::visit_boolean_values(expr, &mut |v| match v {
+                    ValueExpression::Property(p)
+                        if p.variable.eq_ignore_ascii_case(rel)
+                            && !is_endpoint(&p.property, &endpoints) =>
+                    {
+                        disallowed = true;
+                    }
+                    ValueExpression::Variable(name) if name.eq_ignore_ascii_case(rel) => {
+                        disallowed = true;
+                    }
+                    _ => {}
+                });
+                if disallowed {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn excluded_pairs(
         &self,
         ctx: &PlanningContext,
         expr: &BooleanExpression,
         [m, a, c]: [&str; 3],
+        first: &Hop,
+        second: &Hop,
     ) -> Option<Excluded> {
         let BooleanExpression::Not(inner) = expr else {
             return None;
         };
+        if let (
+            Some(o1),
+            Some(o2),
+            BooleanExpression::Comparison {
+                left: ValueExpression::Variable(l),
+                operator: ComparisonOperator::Equal,
+                right: ValueExpression::Variable(r),
+            },
+        ) = (
+            first.edge_occurrence,
+            second.edge_occurrence,
+            inner.as_ref(),
+        ) {
+            let matches_pair = (l == o1 && r == o2) || (l == o2 && r == o1);
+            if matches_pair {
+                if first.has_rel_properties || second.has_rel_properties {
+                    return None;
+                }
+                let dir_from_middle = |hop: &Hop| {
+                    if hop.source == m {
+                        hop.direction.clone()
+                    } else {
+                        hop.direction.reversed()
+                    }
+                };
+                return match (dir_from_middle(first), dir_from_middle(second)) {
+                    (RelationshipDirection::Outgoing, RelationshipDirection::Incoming)
+                    | (RelationshipDirection::Incoming, RelationshipDirection::Outgoing) => {
+                        Some(Excluded::SelfLoops)
+                    }
+                    (RelationshipDirection::Outgoing, RelationshipDirection::Outgoing)
+                    | (RelationshipDirection::Incoming, RelationshipDirection::Incoming)
+                    | (RelationshipDirection::Undirected, RelationshipDirection::Undirected) => {
+                        Some(Excluded::SameFarEnd)
+                    }
+                    _ => None,
+                };
+            }
+        }
         let variable = |value: &ValueExpression| match value {
             ValueExpression::Property(p)
                 if self.id_column(ctx, &p.variable)
@@ -495,7 +600,7 @@ impl DataFusionPlanner {
             if group.is_some_and(|g| g != middle && self.binds_id(ctx, g, predicate)) {
                 return Ok(None);
             }
-            if let Some(excluded) = self.excluded_pairs(ctx, predicate, ends) {
+            if let Some(excluded) = self.excluded_pairs(ctx, predicate, ends, &first, &second) {
                 match excluded {
                     Excluded::SelfLoops => self_loops = true,
                     Excluded::SameFarEnd => shared_end = true,
@@ -529,8 +634,19 @@ impl DataFusionPlanner {
             second_filter.push((*predicate).clone());
             read.extend(names);
         }
-        // The distinct-edges predicate became the self-loop correction above, so edge
-        // identity is needed only by a filter on the relationship; an unread one is left
+        // The distinct-edges predicate became the self-loop/shared-end correction above.
+        // Those corrections assume parallel edges between the same endpoints pass or fail
+        // together: non-endpoint relationship properties can split them, and endpoint
+        // properties can split opposite-direction undirected edges.
+        if (self_loops || shared_end)
+            && !self.parallel_edges_indistinguishable(
+                [&first, &second],
+                [&first_filter, &second_filter],
+            )
+        {
+            return Ok(None);
+        }
+        // Edge identity is needed only by a filter on the relationship; an unread one is left
         // unbound, and the CSR does not fetch its edge rows.
         let bound = |relationship: Option<&str>| {
             relationship
@@ -576,6 +692,7 @@ impl DataFusionPlanner {
                 relationship_variable: bound(relationship_variable.as_deref()),
                 properties: properties.clone(),
                 target_properties: other_properties.clone(),
+                edge_occurrence: None,
             };
             Ok(wrap_filter(expand, predicates))
         };
@@ -651,7 +768,14 @@ impl DataFusionPlanner {
         };
         let mut paths = unqualified_col("__n1") * second_count;
         if self_loops {
-            paths = paths - unqualified_col("__s1") * unqualified_col("__s2");
+            let excluded = when(
+                unqualified_col("__s1")
+                    .gt(lit(0_i64))
+                    .and(unqualified_col("__s2").gt(lit(0_i64))),
+                unqualified_col("__s1"),
+            )
+            .otherwise(lit(0_i64))?;
+            paths = paths - excluded;
         }
         let joined = LogicalPlanBuilder::from(first_plan).join(
             second_plan,
@@ -779,11 +903,17 @@ impl DataFusionPlanner {
                 (vec![middle, endpoint], vec!["__cm", "__cx"]),
                 None,
             )?;
-            weight = weight - coalesce(vec![column("__excluded"), lit(0_i64)]);
+            weight = weight
+                - when(column("__excluded").gt(lit(0_i64)), lit(1_i64)).otherwise(lit(0_i64))?;
         } else if excluded == Some(Excluded::SelfLoops) {
             weight = weight
-                - when(column(endpoint).eq(column(middle)), column("__s2"))
-                    .otherwise(lit(0_i64))?;
+                - when(
+                    column(endpoint)
+                        .eq(column(middle))
+                        .and(column("__s2").gt(lit(0_i64))),
+                    lit(1_i64),
+                )
+                .otherwise(lit(0_i64))?;
         }
         columns.push(weight.alias("__paths"));
         joined
@@ -894,7 +1024,14 @@ impl DataFusionPlanner {
                 .build()
         };
         let [(first, first_other), (second, second_other)] = hops;
-        let pairs = (column("__k1") * column("__k2")).alias("__c");
+        let pairs = when(
+            column("__k1")
+                .gt(lit(0_i64))
+                .and(column("__k2").gt(lit(0_i64))),
+            column("__k1"),
+        )
+        .otherwise(lit(0_i64))?
+        .alias("__c");
         LogicalPlanBuilder::from(side(first, first_other, [1, 0])?)
             .union(side(second, second_other, [0, 1])?)?
             .aggregate(
@@ -1029,7 +1166,7 @@ impl DataFusionPlanner {
                         .flatten()
                         .any(|n| hidden.contains(n.as_str()));
             }
-            if shared {
+            if shared || hop.edge_occurrence.is_some() {
                 continue;
             }
             let Some((far, rest)) = self.count_only(ctx, x, &hidden, projections, &predicates)
@@ -1083,6 +1220,7 @@ impl DataFusionPlanner {
                     target_properties
                 }
                 .clone(),
+                edge_occurrence: None,
             };
             let counted = if at_root {
                 // The usual plan would start at `x`: count each `m`'s `x` once, plan the
@@ -1304,11 +1442,12 @@ mod tests {
     async fn self_loops_at_the_middle_node() {
         // in(2) × out(2) = 4 includes the self-loop paired with itself.
         assert_eq!(count(&[(1, 2), (2, 3), (2, 2)], &[], CHAIN).await, 3);
-        // Endpoints are compared, so two parallel self-loops exclude all four of their pairs.
-        assert_eq!(count(&[(2, 2), (2, 2)], &[], CHAIN).await, 0);
+        // Physical edge IDs are compared, so two parallel self-loops still form two
+        // valid trails: (r1, r2) and (r2, r1).
+        assert_eq!(count(&[(2, 2), (2, 2)], &[], CHAIN).await, 2);
         assert_eq!(
             count(&[(1, 2), (2, 3), (2, 2), (2, 2)], &[], CHAIN).await,
-            5
+            7
         );
         // Parallel edges between different nodes count like any others.
         assert_eq!(
@@ -1678,14 +1817,14 @@ mod tests {
             "MATCH (a:Person)-[r1:FOLLOWS]->(b:Person)<-[r2:FOLLOWS]-(c:Person) RETURN count(*)";
         let out_of =
             "MATCH (a:Person)<-[:FOLLOWS]-(b:Person)-[:FOLLOWS]->(c:Person) RETURN count(c)";
-        // The engine's dense block adds 400 paths to each shape: each of its five middle
-        // nodes has two parallel edges to five far ends, 10² - 5 · 2² pairs.
-        const DENSE: i64 = 400;
+        // The engine's dense block adds 450 paths to each shape: each of its five middle
+        // nodes has two parallel edges to five far ends, 10² - 5 · 2 pairs.
+        const DENSE: i64 = 450;
         // 1 and 3 follow 2: each pairs with the other, never with itself.
         assert_eq!(count(&[(1, 2), (3, 2)], &[], into).await, DENSE + 2);
-        // Endpoints are compared: 1's two parallel edges to 2 exclude all four of their
-        // pairs, as on the join path, leaving 1 and 3 paired both ways, twice each.
-        assert_eq!(count(&[(1, 2), (1, 2), (3, 2)], &[], into).await, DENSE + 4);
+        // Physical edge IDs are compared: 1's two parallel edges to 2 pair with each
+        // other both ways (2), plus 1 and 3 paired both ways twice each (4).
+        assert_eq!(count(&[(1, 2), (1, 2), (3, 2)], &[], into).await, DENSE + 6);
         // A self-loop at 2 is one more far end, 2 itself.
         assert_eq!(count(&[(1, 2), (2, 2)], &[], into).await, DENSE + 2);
         assert_eq!(
@@ -1731,15 +1870,49 @@ mod tests {
         let both = "MATCH (a:Person)-[:FOLLOWS]-(b:Person)-[:FOLLOWS]-(c:Person) RETURN count(*)";
         assert_eq!(extra(&[(1, 2), (2, 3)], &[], both).await, 2);
         assert_eq!(extra(&[(1, 2), (2, 3), (2, 2)], &[], both).await, 6);
-        // Endpoints are compared either way round, so 1→2 and 2→1 never pair up.
-        assert_eq!(extra(&[(1, 2), (2, 1), (2, 3)], &[], both).await, 4);
-        // Only 1-2-3: 3-2-3 would walk 2→3, or 3→2 against it, twice.
+        // Physical edge IDs are compared, so 1→2 and 2→1 are distinct edges:
+        // 6 paths through node 2 plus 2 paths through node 1.
+        assert_eq!(extra(&[(1, 2), (2, 1), (2, 3)], &[], both).await, 8);
+        // Physical edge IDs are compared, so 2→3 and 3→2 are distinct edges:
+        // mixed undirected + directed skips the rewrite and keeps the exact edge-ID filter.
+        let exact = |edges: &'static [(i64, i64)], q: &'static str| async move {
+            let mut base = Vec::new();
+            let mut with_edges = Vec::new();
+            for use_csr in [false, true] {
+                let b = engine(&[], &[], use_csr)
+                    .await
+                    .execute(q, HashMap::new())
+                    .await
+                    .unwrap();
+                let w = engine(edges, &[], use_csr)
+                    .await
+                    .execute(q, HashMap::new())
+                    .await
+                    .unwrap();
+                base.push(
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(0),
+                );
+                with_edges.push(
+                    w.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(0),
+                );
+            }
+            assert_eq!(base[0], base[1], "{q}");
+            assert_eq!(with_edges[0], with_edges[1], "{q}");
+            with_edges[0] - base[0]
+        };
         let half = "MATCH (a:Person)-[:FOLLOWS]-(b:Person)-[:FOLLOWS]->(c:Person) RETURN count(c)";
-        assert_eq!(extra(&[(1, 2), (2, 3), (3, 2)], &[], half).await, 1);
-        // At 2: three edges in from a.age > 15, four neighbours, three far ends shared.
+        assert_eq!(exact(&[(1, 2), (2, 3), (3, 2)], half).await, 3);
         let into = "MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]-(c:Person) \
                     WHERE a.age > 15 RETURN count(*)";
-        assert_eq!(extra(&[(1, 2), (3, 2), (4, 2), (2, 2)], &[], into).await, 9);
+        assert_eq!(exact(&[(1, 2), (3, 2), (4, 2), (2, 2)], into).await, 9);
         // The root hop, counted per node.
         let follows = [(1, 2), (3, 2), (2, 2), (2, 4)];
         let query = "MATCH (a:Person)-[:FOLLOWS]-(b:Person) RETURN b.id AS b, count(a) AS n";
