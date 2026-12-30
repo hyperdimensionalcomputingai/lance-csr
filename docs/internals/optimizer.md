@@ -106,9 +106,11 @@ ProjectionExec: expr=[a__id@0 as a.id, k__since@1 as k.since]
 A relationship whose source or target row is missing must not match. The two `NodeLookup`s check both ends of each
 relationship that passes the filter against the node indexes, and the `IS NOT NULL` filters drop the ones they
 don't find. Column pruning keeps the ids for those checks and only the node properties the query reads.
-An id-only lookup probes the index and reads nothing from the node table. On lazy tables, fetching
-properties for a few scattered endpoints can take longer than expanding from a sequential node scan.
-When many edges pass, fetching their endpoint properties can increase peak memory.
+An id-only lookup probes the index and reads nothing from the node table. For a single hop, the scan
+offers only the endpoint ids, so reading any other node property keeps the expansion. This avoids
+scattered lookups on lazy tables. In a query with multiple relationships the scan can also fetch
+properties, avoiding a full node scan and expansion of the first hop. This can cost more for very
+selective lazy reads, and fetching properties for many pairs can increase peak memory.
 
 The hop stays a `CsrExpand` when it is undirected, optional or has no relationship filter, when a node has a
 filter, when an endpoint label has no node index, or when a later hop has to exclude its edges. The planner builds the scan along with the hop, and the rule decides between them

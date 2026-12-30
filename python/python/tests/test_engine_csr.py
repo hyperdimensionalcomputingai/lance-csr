@@ -355,9 +355,13 @@ def test_csr_operator_used_only_for_supported_shapes(datasets):
     filtered = (
         "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2002 RETURN b.age"
     )
-    assert "NodeLookupExec: key=r__dst" in csr.explain(filtered)
-    assert rows(csr.execute(filtered)) == rows(join.execute(filtered))
-    bounded = filtered.replace("WHERE", "WHERE a.age > 20 AND")
+    for projection in ("a.name", "b.age", "a.name, b.name"):
+        query = filtered.replace("b.age", projection)
+        assert "edge_filter=" in csr.explain(query)
+        assert rows(csr.execute(query)) == rows(join.execute(query))
+    ids = filtered.replace("b.age", "a.id, b.id")
+    assert "NodeLookupExec: key=r__dst" in csr.explain(ids)
+    bounded = ids.replace("WHERE", "WHERE a.age > 20 AND")
     assert "edge_filter=" in csr.explain(bounded)
     inline = "MATCH (a:Person)-[r:KNOWS {since: 2001}]->(b:Person) RETURN b.id"
     assert "CsrExpand" not in csr.explain(inline)
@@ -455,10 +459,10 @@ def test_filtered_hop_scans_the_edge_table(tmp_path, arrow):
                 f"UNION MATCH {hop} WHERE r.since < $y RETURN p.id",
                 True,
             ),
-            ("r.since >= $y RETURN p.age, r.since", True),
-            ("r.since >= $y RETURN c.name, r.since", True),
-            ("r.since >= $y AND r.since < 6 RETURN p.age, c.name", True),
-            # A node filter or no relationship filter keeps the hop.
+            # Reading a node property or filtering on a node keeps the single hop.
+            ("r.since >= $y RETURN p.age, r.since", False),
+            ("r.since >= $y RETURN c.name, r.since", False),
+            ("r.since >= $y AND r.since < 6 RETURN p.age, c.name", False),
             ("r.since >= $y AND p.age > 25 RETURN r.since", False),
             ("r.since >= $y AND c.name = 'y' RETURN r.since", False),
             ("p.id > 0 AND r.since >= $y RETURN r.since", False),

@@ -254,6 +254,7 @@ impl DataFusionPlanner {
                     direction,
                     source_variable,
                     target,
+                    ctx.analysis.relationship_instances.len() > 1,
                 )?,
             _ => None,
         };
@@ -511,6 +512,7 @@ impl DataFusionPlanner {
         direction: &RelationshipDirection,
         source_variable: &str,
         target: &crate::csr_expand::TargetLookup,
+        multi_hop: bool,
     ) -> Result<Option<LogicalPlan>> {
         let source_rows = match input {
             LogicalOperator::ScanByLabel {
@@ -541,12 +543,13 @@ impl DataFusionPlanner {
         )?;
         for ((variable, rows), key) in ends.into_iter().zip(keys) {
             let id_column = qualify_column(variable, rows.id_name());
-            // The scan must cover the same output as an expansion. Once selected,
-            // the usual lookup pruning keeps only requested properties and the id.
+            // On a single hop, keep the sequential node read for properties.
+            // ScanFilteredEdges only picks this plan if it covers every output.
             let wanted = rows
                 .schema()
                 .fields()
                 .iter()
+                .filter(|f| multi_hop || f.name() == rows.id_name())
                 .map(|f| (qualify_column(variable, f.name()), f.name().clone()))
                 .collect::<Vec<_>>();
             let lookup = crate::csr_expand::NodeLookupNode::try_new(
