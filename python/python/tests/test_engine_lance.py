@@ -318,3 +318,40 @@ def test_in_memory_tables_are_split_across_partitions():
         .num_rows
         == 0
     )
+
+
+@pytest.mark.parametrize("tz", [None, "UTC"])
+def test_datetime_window_pushdown_and_fractional_bounds(tmp_path, tz):
+    ts = pa.array([-1, 0, 1, None], pa.timestamp("us", tz))
+    people = lance.write_dataset(
+        pa.table({"id": [1, 2, 3, 4], "ts": ts}), tmp_path / "people.lance"
+    )
+    knows = lance.write_dataset(
+        pa.table({"src": [1, 2, 3, 4], "dst": [2, 3, 4, 1], "ts": ts}),
+        tmp_path / "knows.lance",
+    )
+    engine = CypherEngine(CONFIG, {"Person": people, "KNOWS": knows}, use_csr=True)
+    for match, pushed in [
+        ("MATCH (t:Person)", "full_filter=ts >= TimestampMicrosecond"),
+        ("MATCH (:Person)-[t:KNOWS]->(:Person)", "edge_filter=ts@0 >= 0"),
+    ]:
+        query = (
+            f"{match} WHERE t.ts >= datetime('1970-01-01T00:00:00Z') "
+            "AND t.ts < datetime('1970-01-01T00:00:00.000001Z') RETURN count(*)"
+        )
+        plan = engine.explain(query).split("physical_plan", 1)[1]
+        assert pushed in plan
+        assert engine.execute(query).column(0).to_pylist() == [1]
+
+        # The only tick strictly between -1 ns and +1 ns is the epoch.
+        before = "datetime('1969-12-31T23:59:59.999999999Z')"
+        after = "datetime('1970-01-01T00:00:00.000000001Z')"
+        for predicate, expected in [
+            (f"{before} < t.ts AND t.ts < {after}", 1),
+            (f"t.ts >= {after}", 1),
+            (f"t.ts <= {before}", 1),
+            (f"t.ts = {after}", 0),
+            (f"t.ts <> {after}", 3),
+        ]:
+            result = engine.execute(f"{match} WHERE {predicate} RETURN count(*)")
+            assert result.column(0).to_pylist() == [expected]
