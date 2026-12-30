@@ -268,6 +268,7 @@ def test_filtered_shortest_path(tmp_path, use_csr, lazy):
     )
     assert engine.execute(both, params).to_pylist() == [{"x": 2, "y": 2}]
     assert "ShortestPathExec" in engine.explain(both, params)
+    assert "PathMatchExec" not in engine.explain(both, params)
     later = f"MATCH p = shortestPath({path}) MATCH (a)" + where + " RETURN length(p)"
     assert engine.execute(later, params).num_rows == 0
     batched = "UNWIND [1] AS x " + match.replace("id: 1", "id: x") + " RETURN length(p)"
