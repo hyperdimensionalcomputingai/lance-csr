@@ -206,6 +206,7 @@ impl DataFusionPlanner {
                 max_hops,
                 all,
                 path_variable,
+                relationship_condition,
             } => self.build_shortest_path(
                 ctx,
                 input,
@@ -215,6 +216,7 @@ impl DataFusionPlanner {
                 (*min_hops, *max_hops),
                 *all,
                 path_variable,
+                relationship_condition.as_ref(),
             ),
         }
     }

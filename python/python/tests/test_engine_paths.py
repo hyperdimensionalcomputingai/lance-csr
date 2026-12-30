@@ -9,6 +9,7 @@ Uses the graph from ``test_engine_csr.py``: people 1-6 named a-f, with valid edg
 
 from itertools import pairwise, product
 
+import lance
 import pyarrow as pa
 import pytest
 from lance_csr import CypherEngine, GraphConfig
@@ -170,6 +171,86 @@ def test_shortest_paths_shares_a_source_across_targets(use_csr):
         (2, 2, [5, 1, 2]),
         (3, 2, [5, 1, 3]),
     ]
+
+
+@pytest.mark.parametrize("use_csr", [False, True])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_filtered_shortest_path(tmp_path, use_csr, lazy):
+    # The direct edges fail the time window. The two parallel first hops
+    # give distinct shortest paths through node 2.
+    tables = {
+        "Person": pa.table({"id": [1, 2, 3]}),
+        "KNOWS": pa.table(
+            {
+                "src": [1, 1, 1, 1, 2, 1, 99],
+                "dst": [3, 3, 2, 2, 3, 99, 3],
+                "createTime": [0, None, 1, 2, 3, 2, 2],
+            }
+        ),
+    }
+    if lazy:
+        tables = {
+            k: lance.write_dataset(t, tmp_path / k, max_rows_per_file=2)
+            for k, t in tables.items()
+        }
+    engine = CypherEngine(CONFIG, tables, use_csr=use_csr)
+    path = "(a:Person {id: 1})-[:KNOWS*]->(b:Person {id: 3})"
+    where = (
+        " WHERE all(e IN relationships(p) WHERE "
+        "$lo < e.createTime AND e.createTime < $hi)"
+    )
+    match = f"MATCH p = shortestPath({path})" + where
+    query = (
+        "OPTIONAL "
+        + match
+        + " RETURN CASE WHEN p IS NULL THEN -1 ELSE length(p) END AS hops"
+    )
+    for lo, hi, expected in [(0, 4, 2), (0, 3, -1), (-1, 4, 1), (2, 4, -1)]:
+        assert engine.execute(query, {"lo": lo, "hi": hi}).to_pylist() == [
+            {"hops": expected}
+        ]
+    params = {"lo": 0, "hi": 4}
+    assert "ShortestPathExec" in engine.explain(query, params)
+    assert engine.execute(match + " RETURN length(p)", {"lo": 0, "hi": 3}).num_rows == 0
+    tied = f"MATCH p = allShortestPaths({path})" + where
+    assert (
+        engine.execute(tied + " RETURN nodes(p)", params).column(0).to_pylist()
+        == [[1, 2, 3]] * 2
+    )
+    rich = tied + " RETURN [e IN relationships(p) | e.createTime] AS times"
+    assert sorted(engine.execute(rich, params).column(0).to_pylist()) == [
+        [1, 3],
+        [2, 3],
+    ]
+    # The apparent route through 99 has no intermediate node.
+    assert engine.execute(match + " RETURN nodes(p)", {"lo": 1, "hi": 3}).num_rows == 0
+    for arrow in ["<-[:KNOWS*]-", "-[:KNOWS*]-"]:
+        backwards = (
+            f"MATCH p = shortestPath((a:Person {{id: 3}}){arrow}(b:Person {{id: 1}}))"
+        )
+        none = " WHERE none(e IN relationships(p) WHERE e.createTime <= 0)"
+        assert engine.execute(backwards + none + " RETURN length(p)").column(
+            0
+        ).to_pylist() == [2]
+    conjunction = match + " AND a.id = 1 RETURN length(p)"
+    assert engine.execute(conjunction, params).column(0).to_pylist() == [2]
+    pair = f"MATCH p = shortestPath({path}), q = shortestPath((a)-[:KNOWS*]->(b))"
+    assert engine.execute(
+        pair + where + " RETURN length(p) AS x, length(q) AS y", params
+    ).to_pylist() == [{"x": 2, "y": 1}]
+    later = f"MATCH p = shortestPath({path}) MATCH (a)" + where + " RETURN length(p)"
+    assert engine.execute(later, params).num_rows == 0
+    batched = "UNWIND [1] AS x " + match.replace("id: 1", "id: x") + " RETURN length(p)"
+    assert engine.execute(batched, params).column(0).to_pylist() == [2]
+    exists = (
+        "MATCH (a:Person {id: 1}) WHERE EXISTS { "
+        + match.replace("(a:Person {id: 1})", "(a)")
+        + " } RETURN a.id"
+    )
+    assert engine.execute(exists, params).column(0).to_pylist() == [1]
+    # A later WITH filter tests the already selected shortest path.
+    post = f"MATCH p = shortestPath({path}) WITH p" + where + " RETURN length(p)"
+    assert engine.execute(post, params).num_rows == 0
 
 
 @pytest.mark.parametrize("use_csr", [False, True])

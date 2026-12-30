@@ -610,7 +610,7 @@ impl UserDefinedLogicalNodeCore for PathMatchNode {
 }
 
 /// `condition` with its columns named as in `fields`; a property they lack is null.
-fn on_fields(condition: &Expr, fields: &arrow_schema::Fields) -> Result<Expr> {
+pub(crate) fn on_fields(condition: &Expr, fields: &arrow_schema::Fields) -> Result<Expr> {
     condition
         .clone()
         .transform(|e| match &e {

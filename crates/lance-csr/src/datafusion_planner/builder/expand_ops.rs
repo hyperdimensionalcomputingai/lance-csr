@@ -841,6 +841,7 @@ impl DataFusionPlanner {
         (min_hops, max_hops): (u32, u32),
         all: bool,
         path_variable: &str,
+        relationship_condition: Option<&crate::ast::BooleanExpression>,
     ) -> Result<LogicalPlan> {
         use crate::csr_expand::Neighbors;
         use crate::shortest_path::{SearchDirection, ShortestPathNode, ShortestPathSpec};
@@ -857,14 +858,22 @@ impl DataFusionPlanner {
             RelationshipDirection::Incoming => SearchDirection::Incoming,
             RelationshipDirection::Undirected => SearchDirection::Undirected,
         };
-        let adjacency = self.adjacency.as_ref().and_then(|cat| match search {
-            SearchDirection::Outgoing => cat.get(table, true).cloned().map(Neighbors::directed),
-            SearchDirection::Incoming => cat.get(table, false).cloned().map(Neighbors::directed),
-            SearchDirection::Undirected => cat
-                .get(table, true)
-                .zip(cat.get(table, false))
-                .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
-        });
+        // The snapshot CSR includes rejected edges. Reuse the scan-backed BFS
+        // over the filtered endpoint pairs instead.
+        let adjacency = self
+            .adjacency
+            .as_ref()
+            .filter(|_| relationship_condition.is_none())
+            .and_then(|cat| match search {
+                SearchDirection::Outgoing => cat.get(table, true).cloned().map(Neighbors::directed),
+                SearchDirection::Incoming => {
+                    cat.get(table, false).cloned().map(Neighbors::directed)
+                }
+                SearchDirection::Undirected => cat
+                    .get(table, true)
+                    .zip(cat.get(table, false))
+                    .map(|(out, inc)| Neighbors::undirected(out.clone(), inc.clone())),
+            });
         let reverse_adjacency = self
             .adjacency
             .as_ref()
@@ -898,17 +907,54 @@ impl DataFusionPlanner {
             field(&rel_map.source_id_field)?,
             field(&rel_map.target_id_field)?,
         );
-        let edges = match adjacency {
-            Some(_) => None,
-            None => Some(
+        let edges = if let Some(condition) = relationship_condition {
+            let mut scan = LogicalPlanBuilder::scan(
+                self.config.dataset_reference(&table.to_lowercase()),
+                source,
+                None,
+            )?;
+            let expr = crate::datafusion_planner::expression::to_df_boolean_expr(condition);
+            let expr = crate::path_match::on_fields(&expr, schema.fields())?;
+            let predicate = self.resolve_expr(expr, scan.schema())?;
+            scan = scan.filter(predicate)?;
+            let endpoints = [src, dst].map(|i| {
+                col(datafusion::common::Column::new_unqualified(
+                    schema.field(i).name(),
+                ))
+            });
+            // The compact search compares ids within one label. Like the path
+            // inventory, exclude dangling edges before they can form a shortcut.
+            let nodes =
+                self.build_scan(ctx, source_variable, &source_map.label, &HashMap::new())?;
+            let id = col(datafusion::common::Column::new_unqualified(qualify_column(
+                source_variable,
+                &source_map.id_field,
+            )));
+            // Every interior node of a directed path is a destination. Only
+            // undirected walks can pass through a node with two outgoing edges.
+            let checks = match search {
+                SearchDirection::Undirected => &endpoints[..],
+                _ => &endpoints[1..],
+            };
+            for endpoint in checks {
+                scan = scan.join_on(
+                    nodes.clone(),
+                    JoinType::LeftSemi,
+                    [endpoint.clone().eq(id.clone())],
+                )?;
+            }
+            Some(scan.project(endpoints)?.build()?)
+        } else if adjacency.is_none() {
+            Some(
                 LogicalPlanBuilder::scan(
                     self.config.dataset_reference(&table.to_lowercase()),
                     source,
                     Some(vec![src, dst]),
-                )
-                .and_then(|b| b.build())
-                .map_err(|e| self.plan_error("Failed to scan edges for shortestPath", e))?,
-            ),
+                )?
+                .build()?,
+            )
+        } else {
+            None
         };
         let spec = ShortestPathSpec {
             source_column: qualify_column(source_variable, &source_map.id_field),
