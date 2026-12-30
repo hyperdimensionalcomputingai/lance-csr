@@ -169,8 +169,10 @@ RETURN length(p), nodes(p)
   `IN`, `OR`, `IS NULL`); other predicates (`any()`, `single()`, or `all()` under `OR`/`NOT`) run once each path
   is complete. Monotonic step ordering (`all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].t > relationships(p)[i].t)`,
   with `>`, `>=`, `<` or `<=`) and an optional span bound between the first and last relationship
-  (`relationships(p)[length(p) - 1].t - relationships(p)[0].t <= bound` or `<`, optionally wrapped in
-  `to_epoch_ms(...)`) also prune failing branches during the CSR walk; the enclosing `WHERE` still runs afterwards.
+  (`last(relationships(p)).t - head(relationships(p)).t <= bound` or `<`, with an integer literal as the bound) also
+  prune failing branches during the CSR walk; the enclosing `WHERE` still runs afterwards. The ends can also be written
+  `relationships(p)[length(p) - 1].t` and `relationships(p)[0].t`, and both can be wrapped in `to_epoch_ms(...)`
+  (milliseconds) or `date_part('epoch', ...)` (seconds).
 
 ### Alternation and untyped relationships
 

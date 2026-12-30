@@ -13,6 +13,7 @@ use crate::error::{GraphError, Result};
 use crate::{ast::*, GraphConfig};
 use serde::{Deserialize, Serialize};
 use snafu::Location;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type EdgeOccurrences = HashMap<(usize, usize), String>;
@@ -4252,9 +4253,10 @@ fn all_relationships_condition(
 
 /// Extract monotonic adjacent-step ordering (`all(i IN range(0, length(p) - 2) WHERE
 /// relationships(p)[i + 1].col <op> relationships(p)[i].col)`) and an optional matching
-/// path-span bound (`[to_epoch_ms(]relationships(p)[length(p) - 1].col[)] -
-/// [to_epoch_ms(]relationships(p)[0].col[)] < bound`) so `PathMatchExec` can prune
-/// failing transitions during traversal.
+/// path-span bound (`relationships(p)[length(p) - 1].col - relationships(p)[0].col < bound`)
+/// so `PathMatchExec` can prune failing transitions during traversal. The ends may also be
+/// written `last(relationships(p))` and `head(relationships(p))`, and both sides may be
+/// wrapped in `to_epoch_ms(...)` or `date_part('epoch', ...)`.
 fn path_step_order(
     path: &PathPattern,
     filter: &BooleanExpression,
@@ -4279,38 +4281,65 @@ fn path_step_order(
                 if v.eq_ignore_ascii_case(expected)
         )
     };
-    // Match `relationships(p)[idx].col` and return `(idx, col)`.
+    // Match `relationships(p)[idx].col` and return `(idx, col)`, reading `head(...)` as
+    // index `0` and `last(...)` as index `length(p) - 1`.
     fn rel_prop<'a>(
         expr: &'a ValueExpression,
         path_var: &str,
-    ) -> Option<(&'a ValueExpression, &'a str)> {
+    ) -> Option<(Cow<'a, ValueExpression>, &'a str)> {
         let ValueExpression::Field { base, field } = expr else {
             return None;
         };
         let ValueExpression::ScalarFunction { name, args } = base.as_ref() else {
             return None;
         };
-        if name != "__index" || args.len() != 2 {
-            return None;
-        }
-        let is_rels = matches!(
-            &args[0],
+        let path_args = match args.first()? {
             ValueExpression::ScalarFunction { name, args }
                 if name.eq_ignore_ascii_case("relationships")
-                    && matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(path_var))
-        );
-        if !is_rels {
-            return None;
-        }
-        Some((&args[1], field.as_str()))
+                    && matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(path_var)) =>
+            {
+                args
+            }
+            _ => return None,
+        };
+        let int = |v| ValueExpression::Literal(PropertyValue::Integer(v));
+        let index = match (name.to_ascii_lowercase().as_str(), args.as_slice()) {
+            ("__index", [_, index]) => Cow::Borrowed(index),
+            ("head", [_]) => Cow::Owned(int(0)),
+            ("last", [_]) => Cow::Owned(ValueExpression::Arithmetic {
+                left: Box::new(ValueExpression::ScalarFunction {
+                    name: "length".to_string(),
+                    args: path_args.clone(),
+                }),
+                operator: ArithmeticOperator::Subtract,
+                right: Box::new(int(1)),
+            }),
+            _ => return None,
+        };
+        Some((index, field.as_str()))
     }
-    fn unwrap_epoch_ms(expr: &ValueExpression) -> (&ValueExpression, bool) {
+    #[derive(PartialEq)]
+    enum SpanUnit {
+        Raw,
+        EpochMs,
+        EpochSeconds,
+    }
+    fn unwrap_epoch(expr: &ValueExpression) -> (&ValueExpression, SpanUnit) {
         if let ValueExpression::ScalarFunction { name, args } = expr {
-            if name.eq_ignore_ascii_case("to_epoch_ms") && args.len() == 1 {
-                return (&args[0], true);
+            match args.as_slice() {
+                [value] if name.eq_ignore_ascii_case("to_epoch_ms") => {
+                    return (value, SpanUnit::EpochMs);
+                }
+                [ValueExpression::Literal(PropertyValue::String(part)), value]
+                    if name.eq_ignore_ascii_case("date_part")
+                        && part.eq_ignore_ascii_case("epoch") =>
+                {
+                    return (value, SpanUnit::EpochSeconds);
+                }
+                _ => {}
             }
         }
-        (expr, false)
+        (expr, SpanUnit::Raw)
     }
     let is_idx_plus_one = |expr: &ValueExpression, iter_var: &str| {
         matches!(
@@ -4390,7 +4419,7 @@ fn path_step_order(
         if !lc.eq_ignore_ascii_case(rc) {
             continue;
         }
-        let (ascending, strict) = if is_idx_plus_one(li, iter_var) && is_var(ri, iter_var) {
+        let (ascending, strict) = if is_idx_plus_one(&li, iter_var) && is_var(&ri, iter_var) {
             match op {
                 ComparisonOperator::GreaterThan => (true, true),
                 ComparisonOperator::GreaterThanOrEqual => (true, false),
@@ -4398,7 +4427,7 @@ fn path_step_order(
                 ComparisonOperator::LessThanOrEqual => (false, false),
                 _ => continue,
             }
-        } else if is_var(li, iter_var) && is_idx_plus_one(ri, iter_var) {
+        } else if is_var(&li, iter_var) && is_idx_plus_one(&ri, iter_var) {
             match op {
                 ComparisonOperator::LessThan => (true, true),
                 ComparisonOperator::LessThanOrEqual => (true, false),
@@ -4448,9 +4477,9 @@ fn path_step_order(
         else {
             continue;
         };
-        let (end_inner, end_ms) = unwrap_epoch_ms(end_expr);
-        let (start_inner, start_ms) = unwrap_epoch_ms(start_expr);
-        if end_ms != start_ms {
+        let (end_inner, end_unit) = unwrap_epoch(end_expr);
+        let (start_inner, start_unit) = unwrap_epoch(start_expr);
+        if end_unit != start_unit {
             continue;
         }
         let (Some((ei, ec)), Some((si, sc))) = (
@@ -4463,12 +4492,24 @@ fn path_step_order(
             continue;
         }
         let matches_dir = if order.ascending {
-            is_len_minus(ei, 1) && is_int(si, 0)
+            is_len_minus(&ei, 1) && is_int(&si, 0)
         } else {
-            is_int(ei, 0) && is_len_minus(si, 1)
+            is_int(&ei, 0) && is_len_minus(&si, 1)
         };
-        if matches_dir {
-            order.max_span = Some((*bound, strict, end_ms));
+        if !matches_dir {
+            continue;
+        }
+        order.max_span = match end_unit {
+            SpanUnit::Raw => Some((*bound, strict, false)),
+            SpanUnit::EpochMs => Some((*bound, strict, true)),
+            // `date_part('epoch', ...)` is a rounded Float64, so a span just past the bound
+            // can still pass the WHERE. One extra second keeps the pruning safe.
+            SpanUnit::EpochSeconds => bound
+                .checked_add(1)
+                .and_then(|seconds| seconds.checked_mul(1_000))
+                .map(|ms| (ms, strict, true)),
+        };
+        if order.max_span.is_some() {
             break;
         }
     }
@@ -6525,5 +6566,82 @@ mod tests {
                 .max_span,
             None
         );
+    }
+
+    #[test]
+    fn path_step_order_reads_head_last_and_epoch_seconds() {
+        let max_span = |step: &str, span: &str| {
+            let ast = parse_cypher_query(&format!(
+                "MATCH p = (a:Account)-[:Transfer*2..3]->(b:Account) \
+                 WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts {step} relationships(p)[i].ts) \
+                   AND {span} \
+                 RETURN count(*) AS n",
+            ))
+            .unwrap();
+            let ReadingClause::Match(m) = &ast.reading_clauses[0] else {
+                panic!("expected MATCH");
+            };
+            let GraphPattern::Path(path) = &m.patterns[0] else {
+                panic!("expected Path");
+            };
+            path_step_order(path, &ast.where_clause.as_ref().unwrap().expression)
+                .expect("expected StepOrder")
+                .max_span
+        };
+        let last = "last(relationships(p)).ts";
+        let head = "head(relationships(p)).ts";
+        let epoch = |end: &str, start: &str| {
+            format!("date_part('epoch', {end}) - date_part('EPOCH', {start})")
+        };
+
+        // Seconds become milliseconds, with one second of slack for Float64 rounding.
+        let seconds = Some((86_401_000, true, true));
+        assert_eq!(
+            max_span(">", &format!("{} < 86400", epoch(last, head))),
+            seconds
+        );
+        assert_eq!(
+            max_span(
+                ">",
+                &format!(
+                    "{} < 86400",
+                    epoch(
+                        "relationships(p)[length(p) - 1].ts",
+                        "relationships(p)[0].ts"
+                    )
+                )
+            ),
+            seconds
+        );
+        assert_eq!(
+            max_span(">", &format!("{} <= 86400", epoch(last, head))),
+            Some((86_401_000, false, true))
+        );
+        // A descending path spans from its first relationship to its last.
+        assert_eq!(
+            max_span("<", &format!("{} < 86400", epoch(head, last))),
+            seconds
+        );
+        assert_eq!(
+            max_span(
+                ">",
+                &format!("to_epoch_ms({last}) - to_epoch_ms({head}) < 5")
+            ),
+            Some((5, true, true))
+        );
+        assert_eq!(
+            max_span(">", &format!("{last} - {head} < 5")),
+            Some((5, true, false))
+        );
+
+        // Not a span of the ordered steps, or not one that fits in milliseconds.
+        for span in [
+            format!("{} < 86400", epoch(head, last)),
+            format!("date_part('epoch', {last}) - to_epoch_ms({head}) < 86400"),
+            format!("date_part('day', {last}) - date_part('day', {head}) < 5"),
+            format!("{} < {}", epoch(last, head), i64::MAX),
+        ] {
+            assert_eq!(max_span(">", &span), None, "{span}");
+        }
     }
 }
