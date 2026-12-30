@@ -286,6 +286,8 @@ def test_optional_edge_count_prunes_payload(tmp_path, lazy):
             for value in ("count(r)", "count(DISTINCT r)", "count(r.amount)"):
                 q = query.replace("count(r)", value)
                 assert rows(csr.execute(q, params)) == rows(join.execute(q, params))
+            count = query.removesuffix(", sum(r.amount) AS total")
+            assert rows(csr.execute(count, params)) == rows(join.execute(count, params))
         plan = csr.explain(query, {"id": 1})
         line = next(s for s in plan.splitlines() if "CsrExpandExec:" in s)
         assert "edge=r[r__amount]" in line and "r__note" not in line
