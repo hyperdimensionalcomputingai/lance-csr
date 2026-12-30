@@ -214,7 +214,8 @@ fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStep
     };
     Some(ResolvedStepOrder {
         col_indices,
-        ascending: order.ascending,
+        // The comparison is written in path order, but candidates arrive in walk order.
+        ascending: order.ascending != spec.reversed,
         strict: order.strict,
         max_span,
     })
@@ -1791,17 +1792,19 @@ impl Walk {
                     ..
                 } = &graph.mode
                 {
-                    let Some(val) = edges.edge_order[edge as usize] else {
-                        continue;
-                    };
+                    // A single edge has no adjacent pair, even if its property is null.
                     if let Some(&prev_edge) = self.path.edges.last() {
-                        let prev = edges.edge_order[prev_edge as usize].expect("kept edge order");
+                        let (Some(prev), Some(val)) = (
+                            edges.edge_order[prev_edge as usize],
+                            edges.edge_order[edge as usize],
+                        ) else {
+                            continue;
+                        };
                         if !order.allows_step(prev, val) {
                             continue;
                         }
-                    }
-                    if let Some(&first_edge) = self.path.edges.first() {
-                        let first = edges.edge_order[first_edge as usize].expect("kept edge order");
+                        let first =
+                            edges.edge_order[self.path.edges[0] as usize].expect("kept edge order");
                         if !order.allows_span(first, val) {
                             continue;
                         }

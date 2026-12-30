@@ -1431,10 +1431,7 @@ impl<'a> LogicalPlanner<'a> {
                         )
                     });
                     let reversed = from_end.is_some();
-                    let step_order = (!reversed)
-                        .then_some(filter)
-                        .flatten()
-                        .and_then(|f| path_step_order(path, f));
+                    let step_order = filter.and_then(|f| path_step_order(path, f));
                     plan =
                         Some(self.plan_inventory_path(
                             plan, path, condition, step_order, filter, reversed,
@@ -3444,8 +3441,11 @@ impl<'a> LogicalPlanner<'a> {
     fn plan_with_clause_inner(
         &mut self,
         with_clause: &WithClause,
-        input: LogicalOperator,
+        mut input: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        if let Some(filter) = &with_clause.where_clause {
+            push_with_order(&mut input, with_clause, &filter.expression);
+        }
         // WITH creates a projection (like RETURN), but its output must stay addressable by
         // later clauses: an unaliased `b.name` keeps the internal name `b__name`, and a
         // bare node variable passes all its columns through (see `build_simple_project`).
@@ -4255,6 +4255,58 @@ fn take_relationships_condition(
     condition
 }
 
+/// A projection of the path's relationships, either intact or mapped to one property.
+struct StepList<'a> {
+    name: &'a str,
+    property: Option<&'a str>,
+}
+
+/// Only cross row-preserving projections. Keep the WHERE to check the written path.
+fn push_with_order(input: &mut LogicalOperator, clause: &WithClause, filter: &BooleanExpression) {
+    let mut node = input;
+    while let LogicalOperator::Filter { input, .. } = node {
+        node = input;
+    }
+    let LogicalOperator::PathMatch {
+        path, step_order, ..
+    } = node
+    else {
+        return;
+    };
+    let Some(var) = path.variable.as_deref() else {
+        return;
+    };
+    if path.shortest.is_some()
+        || step_order.is_some()
+        || clause.limit.is_some()
+        || clause.distinct
+        || clause
+            .items
+            .iter()
+            .any(|i| crate::datafusion_planner::expression::contains_aggregate(&i.expression))
+    {
+        return;
+    }
+    *step_order = clause.items.iter().find_map(|item| {
+        let name = item.alias.as_deref()?;
+        let (list, property) = match &item.expression {
+            ValueExpression::ListComprehension { variable, list, filter: None, map: Some(map) } => {
+                let ValueExpression::Property(p) = map.as_ref() else { return None };
+                if !p.variable.eq_ignore_ascii_case(variable) { return None }
+                (list.as_ref(), Some(p.property.as_str()))
+            }
+            value => (value, None),
+        };
+        let ValueExpression::ScalarFunction { name: func, args } = list else { return None };
+        if !func.eq_ignore_ascii_case("relationships")
+            || !matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(var))
+        {
+            return None;
+        }
+        extract_step_order(var, filter, Some(StepList { name, property }))
+    });
+}
+
 /// Extract monotonic adjacent-step ordering (`all(i IN range(0, length(p) - 2) WHERE
 /// relationships(p)[i + 1].col <op> relationships(p)[i].col)`) and an optional matching
 /// path-span bound (`relationships(p)[length(p) - 1].col - relationships(p)[0].col < bound`)
@@ -4269,7 +4321,20 @@ fn path_step_order(
         .variable
         .as_deref()
         .filter(|_| path.shortest.is_none())?;
+    extract_step_order(path_var, filter, None)
+}
+
+fn extract_step_order(
+    path_var: &str,
+    filter: &BooleanExpression,
+    projected: Option<StepList<'_>>,
+) -> Option<crate::path_match::StepOrder> {
     let is_len_of = |expr: &ValueExpression| {
+        if let Some(list) = &projected {
+            return matches!(expr, ValueExpression::ScalarFunction { name, args }
+                if name.eq_ignore_ascii_case("size")
+                    && matches!(args.as_slice(), [ValueExpression::Variable(v)] if v.eq_ignore_ascii_case(list.name)));
+        }
         matches!(
             expr,
             ValueExpression::ScalarFunction { name, args }
@@ -4416,8 +4481,25 @@ fn path_step_order(
         else {
             continue;
         };
-        let (Some((li, lc)), Some((ri, rc))) = (rel_prop(lhs, path_var), rel_prop(rhs, path_var))
-        else {
+        let step = |expr| {
+            let Some(list) = &projected else {
+                return rel_prop(expr, path_var);
+            };
+            let (base, field) = match (expr, list.property) {
+                (ValueExpression::Field { base, field }, None) => (base.as_ref(), field.as_str()),
+                (base, Some(field)) => (base, field),
+                _ => return None,
+            };
+            let ValueExpression::ScalarFunction { name, args } = base else {
+                return None;
+            };
+            let [ValueExpression::Variable(v), index] = args.as_slice() else {
+                return None;
+            };
+            (name == "__index" && v.eq_ignore_ascii_case(list.name))
+                .then_some((Cow::Borrowed(index), field))
+        };
+        let (Some((li, lc)), Some((ri, rc))) = (step(lhs), step(rhs)) else {
             continue;
         };
         if !lc.eq_ignore_ascii_case(rc) {
@@ -4452,6 +4534,9 @@ fn path_step_order(
     }
 
     let mut order = order?;
+    if projected.is_some() {
+        return Some(order);
+    }
     // Attach a matching monotonic span bound if present.
     for conjunct in &conjuncts {
         let BooleanExpression::Comparison {
@@ -6508,6 +6593,48 @@ mod tests {
             panic!("expected Union over Post and Comment branches: {plan:?}");
         };
         assert_eq!(inputs.len(), 2, "{plan:?}");
+    }
+
+    #[test]
+    fn with_order_follows_only_the_projected_relationships() {
+        for (list, suffix, comparison, expected) in [
+            ("[e IN relationships(p) | e.day]", "", "<", true),
+            ("relationships(p)", ".day", "<=", true),
+            (
+                "[e IN relationships(p) WHERE e.day > 0 | e.day]",
+                "",
+                "<",
+                false,
+            ),
+            ("[e IN relationships(p) | e.day + 1]", "", "<", false),
+        ] {
+            for (src, dst) in [(" {host_id: 1}", ""), ("", " {host_id: 2}")] {
+                let query = format!("MATCH p = (c:Computer{src})-[:AUTH*1..3]->(d:Computer{dst}) \
+                    WHERE all(e IN relationships(p) WHERE e.day > 0) \
+                    WITH p, {list} AS ts, [n IN nodes(p) | n.host_id] AS ids \
+                    WHERE all(i IN range(0, size(ts) - 2) WHERE ts[i]{suffix} {comparison} ts[i+1]{suffix}) \
+                    AND size(ids) > 1 RETURN length(p)");
+                let plan = format!("{:?}", computer_plan(&query));
+                assert_eq!(
+                    plan.contains("step_order: Some"),
+                    expected,
+                    "{query}: {plan}"
+                );
+                assert_eq!(plan.contains("reversed: true"), !dst.is_empty(), "{query}");
+                if expected {
+                    assert_eq!(plan.contains("strict: true"), comparison == "<");
+                    let limited = query.replace("AS ids WHERE", "AS ids LIMIT 1 WHERE");
+                    assert!(!format!("{:?}", computer_plan(&limited)).contains("step_order: Some"));
+                }
+            }
+        }
+        let shortest = computer_plan(
+            "MATCH (c:Computer {host_id: 1}), (d:Computer {host_id: 2}) \
+            MATCH p = shortestPath((c)-[:AUTH*1..3]->(d)) \
+            WITH p, [e IN relationships(p) | e.day] AS ts \
+            WHERE all(i IN range(0, size(ts) - 2) WHERE ts[i] < ts[i+1]) RETURN length(p)",
+        );
+        assert!(!format!("{shortest:?}").contains("step_order: Some"));
     }
 
     #[test]

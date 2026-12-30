@@ -360,7 +360,10 @@ Additional planning and schema details:
   `WHERE`). Monotonic ordering between consecutive steps (`all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].col <op> relationships(p)[i].col)`)
   and an optional span bound between the first and last step (optionally wrapped in `to_epoch_ms(...)` or
   `date_part('epoch', ...)`) are also
-  extracted into a `StepOrder` and checked during the CSR walk so failing branches stop before deeper hops. If any
+  extracted into a `StepOrder` and checked during the CSR walk so failing branches stop before deeper hops.
+  The walk also recognises a list such as `[e IN relationships(p) | e.ts] AS ts` in the next `WITH`
+  when its `WHERE` compares adjacent entries over `range(0, size(ts) - 2)`. It checks the comparison
+  in the opposite direction when walking from the end. The original filter still checks the written path. If any
   relationship table lacks the column or uses an unsupported type, `StepOrder` is skipped and the outer `WHERE`
   filters completed paths as usual. An epoch bound on a column that is not a timestamp is left to the outer `WHERE`,
   while the step ordering still prunes. A property missing from a table evaluates to null, and a condition that references none of the table's columns is

@@ -106,6 +106,62 @@ def test_csr_walk_matches_edge_inventory(tmp_path, lazy):
         assert rows(csr, query) == rows(inventory, query), query
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_step_order_through_with(tmp_path, lazy):
+    # Equal days, a decreasing pair, and a null on a one-hop path.
+    data = dict(
+        DATA,
+        R=pa.table(
+            {
+                "src": [0, 1, 1, 1, 0, 2],
+                "dst": [1, 2, 2, 2, 2, 3],
+                "day": [2, 1, 2, 3, None, 4],
+            }
+        ),
+    )
+    if lazy:
+        data = lance_tables(tmp_path, data, {})
+    csr = CypherEngine(CONFIG, data, use_csr=True)
+    inventory = CypherEngine(CONFIG, data)
+    for pattern in [
+        "(a:P {id: 0})-[:R*1..3]->(b:P)",
+        "(a:P)-[:R*1..3]->(b:P {id: 2})",
+        "(a:P)-[:R*1..3]->(b:P {id: 3})",
+    ]:
+        for op in ["<", "<=", ">", ">="]:
+            query = (
+                f"MATCH p = {pattern} "
+                "WITH p, [e IN relationships(p) | e.day] AS ts, "
+                "[n IN nodes(p) | n.id] AS ids "
+                f"WHERE all(i IN range(0, size(ts) - 2) WHERE ts[i] {op} ts[i+1]) "
+                "AND all(i IN range(0, size(ids) - 2) WHERE "
+                "all(j IN range(i+1, size(ids)-1) WHERE ids[i] <> ids[j])) "
+                "RETURN ids, ts, length(p) AS hops"
+            )
+            expected = rows(inventory, query)
+            assert expected and rows(csr, query) == expected
+            edges = query.replace("[e IN relationships(p) | e.day]", "relationships(p)")
+            edges = edges.replace("ts[i]", "ts[i].day").replace(
+                "ts[i+1]", "ts[i+1].day"
+            )
+            # Compare written node ids and days, since the two engines use
+            # different internal relationship ids across Lance fragments.
+            edges = edges.replace(
+                "RETURN ids, ts,", "RETURN ids, [e IN ts | e.day] AS ts,"
+            )
+            assert rows(csr, edges) == rows(inventory, edges) == expected
+    for bound in (1, 2, 3):
+        query = (
+            "MATCH p = (a:P)-[:R*1..3]->(b:P {id: 3}) "
+            "WHERE all(i IN range(0, length(p)-2) WHERE "
+            "relationships(p)[i].day < relationships(p)[i+1].day) "
+            f"AND last(relationships(p)).day - head(relationships(p)).day < {bound} "
+            "RETURN [e IN relationships(p) | e.day] AS days"
+        )
+        assert "reversed: true" in csr.explain(query)
+        assert rows(csr, query) == rows(inventory, query)
+
+
 def test_filtered_walk_checks_reached_edges_before_switching_to_a_mask(tmp_path):
     # 30,000 edges switch to a whole-column mask after 117 checked: the start node's
     # 30 edges are fetched one by one, later frames use the mask.
