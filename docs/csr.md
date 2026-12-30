@@ -222,6 +222,10 @@ scattered row takes to a sequential read for fixed-width columns (up to 256 MiB)
 (strings, lists, embeddings) and in-memory PyArrow tables always gather by position. See
 [Performance details](internals/operators.md#performance-details) for exact thresholds.
 
+When a hop starts from every node of a label, filters only on `k` and reads no node property except the ids, as in
+`MATCH (a)-[k:KNOWS]->(b) WHERE k.since > 2020 RETURN a.id, count(*)`, the engine scans the relationship table with
+that filter instead of expanding (see [`ScanFilteredEdges`](internals/optimizer.md#scanfilterededges)).
+
 !!! note "Large hops on lazily read tables"
 
     Expanding a large share of a relationship and returning several target properties fetches those properties one

@@ -278,6 +278,7 @@ impl DataFusionPlanner {
                 target,
                 false,
                 rank.as_deref(),
+                None,
             )?
             else {
                 return Ok(None);

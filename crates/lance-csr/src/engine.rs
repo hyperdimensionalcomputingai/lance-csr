@@ -50,7 +50,7 @@ use crate::config::{GraphConfig, RelationshipMapping};
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
     AdjacencyScratch, CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns,
-    PushCsrTargetFilters,
+    PushCsrTargetFilters, ScanFilteredEdges,
 };
 use crate::csr_store;
 use crate::error::{GraphError, Result};
@@ -960,8 +960,9 @@ pub(crate) async fn open_namespace_table(
 }
 
 /// Build a DataFusion [`SessionContext`] configured with the CSR query planner,
-/// logical optimizer rules (`PushCsrTargetFilters`, `PruneCsrTargetColumns`), and
-/// physical optimizer rules (`CrossJoinBuildRows`, `SpreadExpandInput`).
+/// logical optimizer rules (`PushCsrTargetFilters`, `PruneCsrTargetColumns`,
+/// `ScanFilteredEdges`), and physical optimizer rules (`CrossJoinBuildRows`,
+/// `SpreadExpandInput`).
 pub(crate) fn build_session_context(target_partitions: Option<usize>) -> SessionContext {
     let mut session_config = SessionConfig::new();
     if let Some(partitions) = target_partitions {
@@ -978,6 +979,7 @@ pub(crate) fn build_session_context(target_partitions: Option<usize>) -> Session
                 // the filter columns from the take.
                 .with_optimizer_rule(Arc::new(PushCsrTargetFilters))
                 .with_optimizer_rule(Arc::new(PruneCsrTargetColumns))
+                .with_optimizer_rule(Arc::new(ScanFilteredEdges))
                 .build(),
         ),
     ))

@@ -640,6 +640,11 @@ impl NodeRows {
         &self.schema
     }
 
+    /// The id column's name.
+    pub(crate) fn id_name(&self) -> &str {
+        self.schema.field(self.id_index).name()
+    }
+
     pub(crate) fn in_memory(&self) -> bool {
         matches!(self.data, TableData::Memory(_))
     }

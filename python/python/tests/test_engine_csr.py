@@ -265,7 +265,9 @@ def test_csr_operator_used_only_for_supported_shapes(datasets):
     assert "CsrExpand" not in join.explain(single)
     named = "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN r.since"
     assert "edge=r[r__since]" in csr.explain(named)
-    filtered = "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2002 RETURN b.id"
+    filtered = (
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2002 RETURN b.age"
+    )
     assert "edge_filter=" in csr.explain(filtered)
     inline = "MATCH (a:Person)-[r:KNOWS {since: 2001}]->(b:Person) RETURN b.id"
     assert "CsrExpand" not in csr.explain(inline)
@@ -306,13 +308,83 @@ def test_relationship_filter_over_many_batches(tmp_path, lazy):
     join = CypherEngine(CONFIG, datasets)
     for query in [
         "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2020 "
-        "RETURN a.id, b.id, r.since",
+        "RETURN a.id, b.age, r.since",
         "MATCH (a:Person)<-[r:KNOWS]-(b:Person) WHERE r.since < 1995 AND a.age > 40 "
         "RETURN a.id, b.id",
         "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since = 2001 "
-        "RETURN count(*) AS n",
+        "RETURN count(b.age) AS n",
     ]:
+        assert "edge_filter=" in csr.explain(query)
         assert rows(csr.execute(query)) == rows(join.execute(query)), query
+
+
+@pytest.mark.parametrize("arrow", ["->", "<-"])
+def test_filtered_hop_scans_the_edge_table(tmp_path, arrow):
+    # Person and City share ids, so an end checked against the wrong label shows up.
+    # 1->20 is stored twice; one edge has no city, one no person and two a null end.
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .node_table("City", "id")
+        .rel_table("LIVES", "Person", "City", "src", "dst")
+        .rel_table("NEAR", "City", "City", "src", "dst")
+        .build()
+    )
+    tables = {
+        # A non-null id: the scan's is nullable, which every parent has to pick up.
+        "Person": pa.table(
+            {"id": [1, 2, 3], "age": [20, 30, 40]},
+            schema=pa.schema(
+                [pa.field("id", pa.int64(), nullable=False), ("age", pa.int64())]
+            ),
+        ),
+        "City": pa.table({"id": [3, 20], "name": ["x", "y"]}),
+        "LIVES": pa.table(
+            {
+                "src": pa.array([1, 1, 2, 3, 2, 20, None, 1], pa.int64()),
+                "dst": pa.array([20, 20, 3, 3, 1, 20, 20, None], pa.int64()),
+                "since": [5, 5, 6, 1, 7, 8, 9, 9],
+            }
+        ),
+        "NEAR": pa.table({"src": [20, 3], "dst": [3, 20]}),
+    }
+    lazy = {n: lance.write_dataset(t, tmp_path / n) for n, t in tables.items()}
+    hop = "(p:Person)-[r:LIVES]->(c:City)"
+    if arrow == "<-":
+        hop = "(c:City)<-[r:LIVES]-(p:Person)"
+    for data in (tables, lazy):
+        csr = CypherEngine(config, data, use_csr=True)
+        join = CypherEngine(config, data)
+        for tail, scans in [
+            ("r.since >= $y RETURN count(*) AS n, sum(r.since) AS s", True),
+            ("r.since >= $y RETURN p.id, c.id, r.src, r.since", True),
+            ("r.since % 2 = 1 RETURN count(DISTINCT p) AS n", True),
+            (
+                "r.since >= $y RETURN p.id "
+                f"UNION MATCH {hop} WHERE r.since < $y RETURN p.id",
+                True,
+            ),
+            # A node property, a node filter or no relationship filter keeps the hop.
+            ("r.since >= $y RETURN p.age, r.since", False),
+            ("r.since >= $y RETURN c.name, r.since", False),
+            ("r.since >= $y AND p.age > 25 RETURN r.since", False),
+            ("r.since >= $y AND c.name = 'y' RETURN r.since", False),
+            ("p.id > 0 AND r.since >= $y RETURN r.since", False),
+        ]:
+            query, params = f"MATCH {hop} WHERE {tail}", {"y": 5}
+            plan = csr.explain(query, params)
+            assert ("CsrExpandExec" not in plan) == scans, query
+            result = rows(csr.execute(query, params))
+            assert result == rows(join.execute(query, params)), query
+        query = f"MATCH {hop} WHERE r.since >= 5 RETURN r.since AS y ORDER BY y"
+        assert csr.execute(query).column("y").to_pylist() == [5, 5, 6]
+        # A later hop expands from the scan's rows.
+        query = (
+            f"MATCH {hop} WHERE r.since >= 5 WITH p, c "
+            "MATCH (c)-[:NEAR]->(d:City) RETURN p.id, d.name"
+        )
+        assert csr.explain(query).count("CsrExpandExec") == 1
+        assert rows(csr.execute(query)) == rows(join.execute(query))
 
 
 def test_variable_length_hops_use_csr(datasets):

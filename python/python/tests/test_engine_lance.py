@@ -333,7 +333,14 @@ def test_datetime_window_pushdown_and_fractional_bounds(tmp_path, tz):
     engine = CypherEngine(CONFIG, {"Person": people, "KNOWS": knows}, use_csr=True)
     for match, pushed in [
         ("MATCH (t:Person)", "full_filter=ts >= TimestampMicrosecond"),
-        ("MATCH (:Person)-[t:KNOWS]->(:Person)", "edge_filter=ts@0 >= 0"),
+        (
+            "MATCH (:Person)-[t:KNOWS]->(:Person)",
+            "full_filter=ts >= TimestampMicrosecond",
+        ),
+        (
+            "MATCH (a:Person) WHERE a.id > 0 MATCH (a)-[t:KNOWS]->(:Person)",
+            "edge_filter=ts@0 >= 0",
+        ),
     ]:
         query = (
             f"{match} WHERE t.ts >= datetime('1970-01-01T00:00:00Z') "
