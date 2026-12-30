@@ -4,6 +4,14 @@ lance-csr changes plans at two levels: graph rewrites before the plan reaches Da
 rules that understand the [custom operators](operators.md). It also gives DataFusion the join statistics it needs for
 the hops that stay relational.
 
+## Timestamp comparisons
+
+When you compare a timestamp column with a `datetime()` string literal, the planner parses the instant in UTC
+and expresses the bound in the column's unit and time zone. This leaves the column available for Lance scan
+filters and CSR edge filters. If the bound falls between two ticks, the planner adjusts the comparison.
+For example, a microsecond timestamp strictly below one nanosecond after the epoch can be at most the epoch.
+Equality cannot match a tick in that case, and a null timestamp still gives null.
+
 ## Logical optimizer rules
 
 DataFusion's own optimizer treats extension nodes as opaque, so two `OptimizerRule`s fill the gaps. They run
