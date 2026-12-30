@@ -10,7 +10,7 @@ use crate::case_insensitive::qualify_column;
 use crate::datafusion_planner::udf;
 use datafusion::functions::string::lower;
 use datafusion::functions::string::upper;
-use datafusion::logical_expr::{col, lit, BinaryExpr, Expr, Operator};
+use datafusion::logical_expr::{binary_expr, col, lit, BinaryExpr, Expr, Operator};
 use datafusion_functions_aggregate::array_agg::array_agg;
 use datafusion_functions_aggregate::average::avg;
 use datafusion_functions_aggregate::count::count;
@@ -30,8 +30,8 @@ impl super::DataFusionPlanner {
             .resolve_lambda_variables(schema)
             .map(|e| e.data)
             .map_err(|e| self.plan_error("Failed to resolve expression scope", e))?;
-        rewrite_string_plus(resolved, schema)
-            .map_err(|e| self.plan_error("Failed to resolve string concatenation", e))
+        resolve_binary_ops(resolved, schema)
+            .map_err(|e| self.plan_error("Failed to resolve binary expression", e))
     }
 
     pub(crate) fn value_expr(
@@ -181,9 +181,59 @@ fn is_string_data_type(data_type: &arrow_schema::DataType) -> bool {
     )
 }
 
-/// Rewrite Cypher string `+` (`Operator::Plus` on string/null operands) into DataFusion's
-/// null-propagating `Operator::StringConcat` (`||`).
-pub(crate) fn rewrite_string_plus(
+/// Compare in the column's unit before DataFusion can truncate a finer bound
+/// when it unwraps the column cast. Leave parse and range errors to datetime().
+fn datetime_comparison(binary: &BinaryExpr, schema: &datafusion::common::DFSchema) -> Option<Expr> {
+    use arrow_schema::{DataType::Timestamp, TimeUnit::*};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::ExprSchemable;
+    use Operator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+
+    let (column, cast, mut op) = match (binary.left.as_ref(), binary.right.as_ref()) {
+        (c @ Expr::Column(_), Expr::Cast(cast)) => (c, cast, binary.op),
+        (Expr::Cast(cast), c @ Expr::Column(_)) => (c, cast, binary.op.swap()?),
+        _ => return None,
+    };
+    let source = cast.field.data_type();
+    if !matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+        || !matches!(source, Timestamp(Nanosecond, Some(tz)) if tz.as_ref() == "UTC")
+    {
+        return None;
+    }
+    let Expr::Literal(value @ ScalarValue::Utf8(Some(_)), _) = cast.expr.as_ref() else {
+        return None;
+    };
+    let Ok(target @ Timestamp(unit, _)) = column.get_type(schema) else {
+        return None;
+    };
+    let Ok(ScalarValue::TimestampNanosecond(Some(ns), _)) = value.cast_to(source) else {
+        return None;
+    };
+    let step = match unit {
+        Second => 1_000_000_000,
+        Millisecond => 1_000_000,
+        Microsecond => 1_000,
+        Nanosecond => 1,
+    };
+    // Between ticks, x < bound means x <= floor(bound), even before 1970.
+    // Self-comparisons preserve NULL for impossible equality and its negation.
+    if ns % step != 0 {
+        op = match op {
+            Lt | LtEq => LtEq,
+            Gt | GtEq => Gt,
+            Eq => return Some(column.clone().not_eq(column.clone())),
+            NotEq => return Some(column.clone().eq(column.clone())),
+            _ => return None,
+        };
+    }
+    let Ok(bound) = ScalarValue::Int64(Some(ns.div_euclid(step))).cast_to(&target) else {
+        return None;
+    };
+    Some(binary_expr(column.clone(), op, lit(bound)))
+}
+
+/// Resolve timestamp comparisons and Cypher string concatenation in one pass.
+fn resolve_binary_ops(
     expr: Expr,
     schema: &datafusion::common::DFSchema,
 ) -> datafusion::common::Result<Expr> {
@@ -195,6 +245,9 @@ pub(crate) fn rewrite_string_plus(
             let Expr::BinaryExpr(mut binary) = e else {
                 return Ok(Transformed::no(e));
             };
+            if let Some(comparison) = datetime_comparison(&binary, schema) {
+                return Ok(Transformed::yes(comparison));
+            }
             if binary.op != Operator::Plus {
                 return Ok(Transformed::no(Expr::BinaryExpr(binary)));
             }
@@ -894,6 +947,36 @@ mod tests {
     // ========================================================================
     // Unit tests for to_df_boolean_expr()
     // ========================================================================
+
+    #[test]
+    fn datetime_comparisons_require_an_exact_instant() {
+        use arrow_schema::{DataType::Timestamp, Field, Schema, TimeUnit::*};
+        use datafusion::common::{DFSchema, ScalarValue};
+
+        let datetime = |s: &str| cast_to(lit(s), Timestamp(Nanosecond, Some("UTC".into())));
+        for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+            for tz in [None, Some("UTC".into())] {
+                let ty = Timestamp(unit, tz);
+                let schema =
+                    DFSchema::try_from(Schema::new(vec![Field::new("ts", ty.clone(), true)]))
+                        .unwrap();
+                let resolve = |e| resolve_binary_ops(e, &schema).unwrap();
+                let instant = datetime("1969-12-31T19:00:01-05:00");
+                let expected = lit(ScalarValue::TimestampSecond(Some(1), None)
+                    .cast_to(&ty)
+                    .unwrap());
+                assert_eq!(
+                    resolve(col("ts").gt_eq(instant.clone())),
+                    col("ts").gt_eq(expected.clone())
+                );
+                assert_eq!(resolve(instant.lt(col("ts"))), col("ts").gt(expected));
+                for s in ["2500-01-01T00:00:00Z", "invalid"] {
+                    let expr = col("ts").eq(datetime(s));
+                    assert_eq!(resolve(expr.clone()), expr);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_boolean_expr_comparison_equal() {

@@ -543,7 +543,11 @@ fn shortest_path_pattern(input: &str) -> IResult<&str, PathPattern> {
         path_pattern,
         tuple((multispace0, char(')'))),
     )(input)?;
-    path.shortest = Some(ShortestPathSpec { all, variable });
+    path.shortest = Some(ShortestPathSpec {
+        all,
+        variable,
+        relationship_condition: None,
+    });
     Ok((input, path))
 }
 

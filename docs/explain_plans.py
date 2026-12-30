@@ -139,6 +139,11 @@ def main() -> None:
         "RETURN b.name, c.name ORDER BY c.id DESC LIMIT 2",
     )
     show(
+        "optimizer.md: ScanFilteredEdges",
+        csr,
+        "MATCH (a:Person)-[k:KNOWS]->(b:Person) WHERE k.since > 2020 RETURN a.id, k.since",
+    )
+    show(
         "operators.md: NodeLookup",
         csr,
         "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH b, count(*) AS n RETURN b.name, n",

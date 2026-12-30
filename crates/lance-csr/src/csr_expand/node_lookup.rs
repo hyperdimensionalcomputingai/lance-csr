@@ -14,8 +14,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch, UInt32Array};
-use arrow::compute::take;
+use arrow::array::{Array, Int64Array, RecordBatch, UInt32Array};
+use arrow::compute::{cast, take};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::common::{DFSchema, DFSchemaRef};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -288,15 +288,14 @@ impl NodeLookupExec {
     ) -> datafusion::common::Result<RecordBatch> {
         let external = |e: GraphError| datafusion::common::DataFusionError::External(Box::new(e));
         let ids = int64_values(batch.column(key_index), "Key column").map_err(external)?;
-        // As in a fused expansion, a known key already is the node id. An
-        // unknown key must still produce a null, even for an id-only lookup.
-        if columns == [rows.id_index] {
-            let valid = ids
+        // The key is the id, so checking that the node exists fetches nothing.
+        if *columns == [rows.id_index] {
+            let known: Int64Array = ids
                 .iter()
-                .map(|id| id.filter(|&v| rows.position(v).is_some()))
-                .collect::<Int64Array>();
+                .map(|id| id.filter(|&id| rows.position(id).is_some()))
+                .collect();
             let mut output = batch.columns().to_vec();
-            output.push(cast(&valid, rows.schema.field(rows.id_index).data_type())?);
+            output.push(cast(&known, schema.field(output.len()).data_type())?);
             return Ok(RecordBatch::try_new(schema.clone(), output)?);
         }
         let mut positions = Vec::with_capacity(ids.len());

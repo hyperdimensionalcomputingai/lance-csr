@@ -333,6 +333,9 @@ impl DataFusionPlanner {
             return self.build_project_with_aggregates(ctx, input_plan, projections, &ordering);
         }
         let input_plan = self.build_operator(ctx, input)?;
+        if let Some(plan) = self.try_sum_optional_degrees(ctx, input, &input_plan, projections)? {
+            return Ok(plan);
+        }
         self.build_project_with_aggregates(ctx, input_plan, projections, &[])
     }
 

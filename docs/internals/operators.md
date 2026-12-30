@@ -82,7 +82,7 @@ the second hop keeps the two hops from reusing one edge without materializing ed
 | Relationship uniqueness exclusion: drops edges already used by an earlier colliding hop of the same relationship type. Uses physical edge row ids (`exclude`) when relationship properties or mixed directions distinguish parallel edges, or endpoint-count skipping (`exclude_endpoints`) when colliding hops are indistinguishable over parallel edges so neither hop unpacks edge row ids | `exclude=[__lance_csr_edge_occ__0]`, `exclude_endpoints=[a__id->b__id]` | `FilterExec` on edge occurrence ids after expansion |
 | [Iterative variable-length traversal](../csr.md#variable-length-traversal): one cursor per hop over typed (label, key) frontiers, with bounded output batches | `iterative hops=1..3` | One join branch per path length, combined with `UNION ALL` |
 | Outer expansion for a one-hop `OPTIONAL MATCH`: an input row with no neighbour keeps one row, with nulls in the columns the hop adds. The optional clause's own `WHERE` moves into the hop when it reads only the optional node and relationship: a neighbour that fails it is skipped, and a row left with none keeps its row of nulls. No later filter moves in, because that would turn rows it drops into rows of nulls, and a `WHERE` that also reads earlier variables keeps the left join | `outer` | Planning the input a second time to start the optional side, then a left join back |
-| Degrees: one row per input node with the number of its neighbours that pass the target filter, and how many of them are the node itself, for the [two-hop count](optimizer.md#two-hop-counts-from-degrees) | `degrees=[__n1, __s1]` | A hash aggregate over one row per edge |
+| Degrees: one row per input node with the number of its neighbours that pass the target filter, and how many of them are the node itself, for the [two-hop count](optimizer.md#two-hop-counts-from-degrees). An [outer degree count](optimizer.md#counting-optional-neighbours) keeps zeros for unmatched inputs | `degrees=[__n1, __s1]` | A hash aggregate over one row per edge |
 
 A hop that uses several of these at once:
 
@@ -262,6 +262,13 @@ not the product of the degrees along every path. A last hop to a bound node read
 `shortestPath` and `allShortestPaths` run as a breadth-first search over the CSR adjacency. Without a CSR, the node
 gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from one pass of that
 scan once per query (building both directions from the same pass for undirected searches), shared by all partitions.
+
+An edge-local `all` or `none` condition on the same match also uses the scan, since the snapshot CSR
+includes rejected edges. The scan filters on relationship properties, checks destination ids against
+the node table with a semi join and sends endpoint pairs to the search. Undirected walks check both ids. This can cost more than a CSR
+lookup when most edges pass. Queries needing full path records or typed identities check the same
+condition in the path inventory before search.
+
 When the query reads only the length, the operator skips constructing the
 list of node ids. For single-path `shortestPath` queries that do not materialize nodes, it takes a distance-only
 path: bidirectional searches track only visited sets and stop on the first meeting edge, and forward searches skip
@@ -347,10 +354,12 @@ Additional planning and schema details:
   `none(r IN relationships(p) WHERE ...)` that read only `r`'s properties, parameters and literals are combined
   with `AND` into each step's relationship predicate to prune failing edges during the walk (while keeping the outer
   `WHERE`). Monotonic ordering between consecutive steps (`all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].col <op> relationships(p)[i].col)`)
-  and an optional span bound between the first and last step (optionally wrapped in `to_epoch_ms(...)`) are also
+  and an optional span bound between the first and last step (optionally wrapped in `to_epoch_ms(...)` or
+  `date_part('epoch', ...)`) are also
   extracted into a `StepOrder` and checked during the CSR walk so failing branches stop before deeper hops. If any
   relationship table lacks the column or uses an unsupported type, `StepOrder` is skipped and the outer `WHERE`
-  filters completed paths as usual. A property missing from a table evaluates to null, and a condition that references none of the table's columns is
+  filters completed paths as usual. An epoch bound on a column that is not a timestamp is left to the outer `WHERE`,
+  while the step ordering still prunes. A property missing from a table evaluates to null, and a condition that references none of the table's columns is
   evaluated once for all of its edges. Only the condition's parameters are logical expressions of the node, since
   DataFusion cannot type its columns against the node's inputs. Each execution starts with fresh table scans that
   can share source batches within that execution.

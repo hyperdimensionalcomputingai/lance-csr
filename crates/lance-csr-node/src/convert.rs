@@ -173,31 +173,30 @@ impl Dataset {
         }
     }
 
-    /// The one-shot `CypherQuery` and `SqlQuery` paths read every table into memory.
-    pub(crate) async fn into_batch(self) -> napi::Result<RecordBatch> {
+    /// The one-shot `CypherQuery` and `SqlQuery` paths read every table into memory
+    /// as zero-copy Arrow batches without concatenating chunks.
+    pub(crate) async fn into_batches(self) -> napi::Result<(SchemaRef, Vec<RecordBatch>)> {
         match self {
-            Self::Arrow {
-                schema,
-                mut batches,
-            } => {
-                if batches.is_empty() {
-                    Ok(RecordBatch::new_empty(schema))
-                } else if batches.len() == 1 {
-                    Ok(batches.pop().expect("len == 1"))
-                } else {
-                    concat(&schema, &batches)
-                }
-            }
+            Self::Arrow { schema, batches } => Ok((schema, batches)),
             Self::Lance {
                 uri,
                 version,
                 storage_options,
             } => {
+                use futures::TryStreamExt;
+
                 let dataset = lance_csr::open_lance_dataset(&uri, version, &storage_options)
                     .await
                     .map_err(graph_error)?;
-                let batch = dataset.scan().try_into_batch().await.map_err(runtime)?;
-                normalize(batch)
+                let schema = normalize_schema(&Arc::new(dataset.schema().into()));
+                let stream = dataset.scan().try_into_stream().await.map_err(runtime)?;
+                let raw: Vec<RecordBatch> = stream.try_collect().await.map_err(runtime)?;
+                let batches = raw
+                    .into_iter()
+                    .map(normalize)
+                    .collect::<napi::Result<Vec<_>>>()?;
+                let schema = batches.first().map_or(schema, RecordBatch::schema);
+                Ok((schema, batches))
             }
         }
     }
@@ -213,14 +212,14 @@ pub(crate) async fn sources(
     Ok(sources)
 }
 
-pub(crate) async fn batches(
+pub(crate) async fn batch_lists(
     datasets: Vec<(String, Dataset)>,
-) -> napi::Result<HashMap<String, RecordBatch>> {
-    let mut batches = HashMap::new();
+) -> napi::Result<HashMap<String, (SchemaRef, Vec<RecordBatch>)>> {
+    let mut tables = HashMap::new();
     for (name, dataset) in datasets {
-        batches.insert(name, dataset.into_batch().await?);
+        tables.insert(name, dataset.into_batches().await?);
     }
-    Ok(batches)
+    Ok(tables)
 }
 
 fn concat(schema: &SchemaRef, batches: &[RecordBatch]) -> napi::Result<RecordBatch> {

@@ -50,7 +50,7 @@ use crate::config::{GraphConfig, RelationshipMapping};
 use crate::csr_expand::{
     edge_changes, edge_changes_since, is_supported_id_type, Adjacency, AdjacencyCatalog,
     AdjacencyScratch, CsrQueryPlanner, EdgeChanges, EdgeRows, NodeRows, PruneCsrTargetColumns,
-    PushCsrTargetFilters,
+    PushCsrTargetFilters, ScanFilteredEdges,
 };
 use crate::csr_store;
 use crate::error::{GraphError, Result};
@@ -960,8 +960,9 @@ pub(crate) async fn open_namespace_table(
 }
 
 /// Build a DataFusion [`SessionContext`] configured with the CSR query planner,
-/// logical optimizer rules (`PushCsrTargetFilters`, `PruneCsrTargetColumns`), and
-/// physical optimizer rules (`CrossJoinBuildRows`, `SpreadExpandInput`).
+/// logical optimizer rules (`PushCsrTargetFilters`, `PruneCsrTargetColumns`,
+/// `ScanFilteredEdges`), and physical optimizer rules (`CrossJoinBuildRows`,
+/// `SpreadExpandInput`).
 pub(crate) fn build_session_context(target_partitions: Option<usize>) -> SessionContext {
     let mut session_config = SessionConfig::new();
     if let Some(partitions) = target_partitions {
@@ -978,6 +979,7 @@ pub(crate) fn build_session_context(target_partitions: Option<usize>) -> Session
                 // the filter columns from the take.
                 .with_optimizer_rule(Arc::new(PushCsrTargetFilters))
                 .with_optimizer_rule(Arc::new(PruneCsrTargetColumns))
+                .with_optimizer_rule(Arc::new(ScanFilteredEdges))
                 .build(),
         ),
     ))
@@ -4229,6 +4231,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(int_column(&subms_batch, "paths"), vec![1]);
+    }
+
+    /// The span pushed into the walk keeps every path that the `WHERE` accepts, at and next to
+    /// the bound, for each column type `date_part('epoch', ...)` reads.
+    #[tokio::test]
+    async fn epoch_seconds_span_pushdown_matches_post_filter_semantics() {
+        use arrow_array::{
+            ArrayRef, Date32Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, TimestampSecondArray,
+        };
+        let day = 86_400i64;
+        // Each pair of values is one two-hop path. A real timestamp makes Float64 round.
+        let start = 1_700_000_000i64;
+        let around = |per_second: i64| {
+            [-1, 0, 1]
+                .iter()
+                .flat_map(|d| [start * per_second + 1, (start + day) * per_second + 1 + d])
+                .chain([start * per_second, (start + 3 * day) * per_second])
+                .collect::<Vec<_>>()
+        };
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampSecondArray::from(around(1))),
+            Arc::new(TimestampMillisecondArray::from(around(1_000))),
+            Arc::new(TimestampMicrosecondArray::from(around(1_000_000))),
+            Arc::new(TimestampNanosecondArray::from(around(1_000_000_000))),
+            Arc::new(Date32Array::from(vec![10, 11, 10, 12, 10, 13, 10, 10])),
+        ];
+        for ts in columns {
+            let data_type = ts.data_type().clone();
+            let accounts = RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..12)) as ArrayRef,
+            )])
+            .unwrap();
+            // Path k runs 3k -> 3k + 1 -> 3k + 2.
+            let src: Vec<i64> = (0..4).flat_map(|k| [3 * k, 3 * k + 1]).collect();
+            let dst: Vec<i64> = src.iter().map(|id| id + 1).collect();
+            let transfers = RecordBatch::try_from_iter([
+                ("src", Arc::new(Int64Array::from(src)) as ArrayRef),
+                ("dst", Arc::new(Int64Array::from(dst)) as ArrayRef),
+                ("ts", ts),
+            ])
+            .unwrap();
+            let config = GraphConfig::builder()
+                .node_table("Account", "id")
+                .rel_table("Transfer", "Account", "Account", "src", "dst")
+                .build()
+                .unwrap();
+            let sources = HashMap::from([
+                (
+                    "Account".to_string(),
+                    EngineSource::from_batches(accounts.schema(), vec![accounts]),
+                ),
+                (
+                    "Transfer".to_string(),
+                    EngineSource::from_batches(transfers.schema(), vec![transfers]),
+                ),
+            ]);
+            let engine = CypherEngine::new(config, sources, true).await.unwrap();
+            for op in ["<", "<="] {
+                let run = |bound: &str| {
+                    let query = format!(
+                        "MATCH p = (a:Account)-[:Transfer*2..2]->(b:Account) \
+                         WHERE all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].ts > relationships(p)[i].ts) \
+                           AND date_part('epoch', last(relationships(p)).ts) - date_part('epoch', head(relationships(p)).ts) {op} {bound} \
+                         RETURN a.id AS id ORDER BY id"
+                    );
+                    let engine = &engine;
+                    async move {
+                        let batch = engine.execute(&query, HashMap::new()).await.unwrap();
+                        int_column(&batch, "id")
+                    }
+                };
+                // A bound that is not an integer literal is never pushed down.
+                let pushed = run("86400").await;
+                assert_eq!(pushed, run("(86400 + 0)").await, "{data_type} {op}");
+                assert!(pushed.contains(&0) || op == "<", "{data_type} {op}");
+                assert!(!pushed.contains(&9), "{data_type} {op}");
+            }
+        }
     }
 
     /// `SqlEngine::execute_stream` streams batches lazily, supports early drop, preserves

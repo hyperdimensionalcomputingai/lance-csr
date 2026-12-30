@@ -169,8 +169,10 @@ RETURN length(p), nodes(p)
   `IN`, `OR`, `IS NULL`); other predicates (`any()`, `single()`, or `all()` under `OR`/`NOT`) run once each path
   is complete. Monotonic step ordering (`all(i IN range(0, length(p) - 2) WHERE relationships(p)[i + 1].t > relationships(p)[i].t)`,
   with `>`, `>=`, `<` or `<=`) and an optional span bound between the first and last relationship
-  (`relationships(p)[length(p) - 1].t - relationships(p)[0].t <= bound` or `<`, optionally wrapped in
-  `to_epoch_ms(...)`) also prune failing branches during the CSR walk; the enclosing `WHERE` still runs afterwards.
+  (`last(relationships(p)).t - head(relationships(p)).t <= bound` or `<`, with an integer literal as the bound) also
+  prune failing branches during the CSR walk; the enclosing `WHERE` still runs afterwards. The ends can also be written
+  `relationships(p)[length(p) - 1].t` and `relationships(p)[0].t`, and both can be wrapped in `to_epoch_ms(...)`
+  (milliseconds) or `date_part('epoch', ...)` (seconds).
 
 ### Alternation and untyped relationships
 
@@ -236,6 +238,12 @@ unbounded unless you specify a maximum. When no path exists, `MATCH` drops the r
 `OPTIONAL MATCH` returns `null`. `shortestPath` returns one minimum-length path; `allShortestPaths` returns all
 of them, including distinct parallel edges. With CSR indexes, single-target lookups search bidirectionally and
 multi-source batches share forward searches (see [ShortestPath](internals/operators.md#shortestpath-breadth-first-search-over-the-adjacency)).
+
+An edge condition in the same `MATCH` or `OPTIONAL MATCH` is applied **before** choosing the shortest
+path. For example, `WHERE all(e IN relationships(p) WHERE e.day > 5)` can select a two-hop path
+even when a direct edge exists on day 4. This applies to top-level `all` and `none` conjuncts
+whose conditions use only the current edge's properties, parameters and literals. Other conditions
+still filter the chosen paths. To test a path after selection, use `WITH p WHERE ...`.
 
 ## Returned nodes and relationships
 
@@ -328,8 +336,8 @@ print(paths.to_pylist())
       compatible properties; conflicting Arrow types fail explicitly. Expanding a graph pattern from a
       mixed-label value is unsupported.
     - Queries reading only shortest-path length, node keys, path null checks or homogeneous node-property
-      comprehensions (including through `WITH` aliases) stay on the fast CSR shortest-path route within a single
-      label. Cross-label shortest paths (including inside `UNION` or when equal-label endpoints pass
+      comprehensions (including through `WITH` aliases) use compact search within a single label,
+      scanning filtered edges when an edge condition applies. Cross-label shortest paths (including inside `UNION` or when equal-label endpoints pass
       through another label) use typed identities so equal numeric keys from different labels never form a false
       zero-hop match.
     - Rich path queries can reuse cached plan templates, bind fresh parameters per execution, and honor snapshot

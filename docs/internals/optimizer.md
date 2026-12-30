@@ -4,9 +4,17 @@ lance-csr changes plans at two levels: graph rewrites before the plan reaches Da
 rules that understand the [custom operators](operators.md). It also gives DataFusion the join statistics it needs for
 the hops that stay relational.
 
+## Timestamp comparisons
+
+When you compare a timestamp column with a `datetime()` string literal, the planner parses the instant in UTC
+and expresses the bound in the column's unit and time zone. This leaves the column available for Lance scan
+filters and CSR edge filters. If the bound falls between two ticks, the planner adjusts the comparison.
+For example, a microsecond timestamp strictly below one nanosecond after the epoch can be at most the epoch.
+Equality cannot match a tick in that case, and a null timestamp still gives null.
+
 ## Logical optimizer rules
 
-DataFusion's own optimizer treats extension nodes as opaque, so two `OptimizerRule`s fill the gaps. They run
+DataFusion's own optimizer treats extension nodes as opaque, so three `OptimizerRule`s fill the gaps. They run
 in the order below.
 
 ### `PushCsrTargetFilters`
@@ -71,6 +79,38 @@ Pruning stops at any operator that doesn't report which input columns it reads (
 everything below it keeps all its columns. Every lance-csr extension node (`CsrExpand`, `NodeLookup`, `PathExists`,
 `TrailWalk`, `ShortestPath` and `PathMatch`) implements `necessary_children_exprs`, so pruning reaches through path
 operators to drop unread properties from hops below them (while keeping `PathMatch`'s inventory table scans intact).
+
+### `ScanFilteredEdges`
+
+A hop that starts from every node of a label visits every relationship. When only the relationship's own properties
+narrow it, and the query reads no node property other than the ids, the relationship table already holds everything
+the query needs. This rule then replaces the `CsrExpand` with a scan of that table, so Lance evaluates the filter:
+
+```text
+MATCH (a:Person)-[k:KNOWS]->(b:Person) WHERE k.since > 2020 RETURN a.id, k.since
+
+ProjectionExec: expr=[a__id@0 as a.id, k__since@1 as k.since]
+  FilterExec: b__id@2 IS NOT NULL, projection=[a__id@1, k__since@0]
+    ProjectionExec: expr=[k__since@1 as k__since, a__id@2 as a__id, b__id@3 as b__id]
+      NodeLookupExec: key=k__dst, take=b[b__id]
+        FilterExec: a__id@2 IS NOT NULL
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+            ProjectionExec: expr=[k__dst@1 as k__dst, k__since@2 as k__since, a__id@3 as a__id]
+              NodeLookupExec: key=k__src, take=a[a__id]
+                ProjectionExec: expr=[src@0 as k__src, dst@1 as k__dst, since@2 as k__since]
+                  FilterExec: since@2 > 2020
+                    KeyStatisticsExec: distinct=[dst=3, src=3]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
+```
+
+A relationship whose source or target row is missing must not match. The two `NodeLookup`s check both ends of each
+relationship that passes the filter against the node indexes, and the `IS NOT NULL` filters drop the ones they
+don't find. A lookup that fetches only the id probes the index and reads nothing from the node table.
+
+The hop stays a `CsrExpand` when it is undirected, optional or has no relationship filter, when a node has a filter or
+another property the query reads, when an endpoint label has no node index, or when a later hop has to exclude its
+edges. The planner builds the scan along with the hop, and the rule decides between them
+once the first two rules have moved the filters and dropped the unread columns.
 
 ### Why the order matters
 
@@ -347,8 +387,8 @@ The two-hop count rewrite also handles plain row counts grouped by direct proper
 - **Eligibility:** requires a node index proving unique integer IDs on the middle node (preventing row
   multiplication from duplicate middle keys), plus the same fan-out gate and hop-local predicate checks as the
   scalar count. An outer grouping node bound by an ID equality keeps its selective walk instead of counting the
-  opposite hop across the graph. Grouped optional matches, distinct counts, counts of nullable properties, mixed
-  aggregates, computed grouping keys and multi-node groupings keep their regular plans.
+  opposite hop across the graph. Grouped optional matches skip this two-hop rewrite. Distinct counts, counts of nullable
+  properties, mixed aggregates, computed grouping keys and multi-node groupings keep their regular plans.
 - **Grouping by the middle node:** retains `n1(b) * n2(b)` minus edge-reuse exclusions as `__paths` per middle ID,
   uses a `NodeLookup` to fetch requested grouping properties, and sums weights by those properties (merging equal
   values across nodes, with null as a group key). Exclusions for identical far ends keep the `(middle, far end)`
@@ -421,6 +461,15 @@ SortPreservingMergeExec: [numfollowers@1 DESC], fetch=1
                       KeyStatisticsExec: distinct=[id=7117]
                         DataSourceExec: partitions=1, partition_sizes=[1]
 ```
+
+### Counting optional neighbours
+
+For `MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) WITH a, count(b) AS d`, the final outer CSR expansion
+counts neighbours on each input row. It keeps a zero when no neighbour passes the optional filter,
+including when an earlier optional hop left the source null. Summing these counts preserves repeated
+input rows and parallel edges. This applies to a single outer hop with no edge lookup when each aggregate
+counts the target or its ID and the grouping keys use earlier bindings. A `count(*)` must count an unmatched row once, so it keeps
+the ordinary expansion.
 
 ## Join statistics for graph workloads
 
