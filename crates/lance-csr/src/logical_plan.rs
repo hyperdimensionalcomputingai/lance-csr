@@ -173,7 +173,7 @@ pub enum LogicalOperator {
         /// Preserve typed node identities for untyped relationship queries.
         node_values: bool,
         /// A condition each relationship of the path must meet, over its properties
-        /// named as variables (`r.day > 5` is `day > 5`); see `all_relationships_condition`.
+        /// named as variables (`r.day > 5` is `day > 5`); see `take_relationships_condition`.
         relationship_condition: Option<BooleanExpression>,
         /// Optional monotonic/span ordering across consecutive relationships (CSR route).
         #[serde(default)]
@@ -1424,8 +1424,12 @@ impl<'a> LogicalPlanner<'a> {
                     }
                 }
                 (GraphPattern::Path(path), PathRoute::InventoryNamed) => {
-                    let condition = filter
-                        .and_then(|f| all_relationships_condition(path.variable.as_deref()?, f));
+                    let condition = filter.and_then(|f| {
+                        take_relationships_condition(
+                            path.variable.as_deref()?,
+                            &mut crate::pattern_order::conjuncts(f),
+                        )
+                    });
                     let reversed = from_end.is_some();
                     let step_order = (!reversed)
                         .then_some(filter)
@@ -4140,9 +4144,6 @@ fn bind_shortest_filters(query: &mut CypherQuery) {
 }
 
 fn bind_match_filter(patterns: &mut [GraphPattern], slot: &mut Option<WhereClause>) {
-    let Some(filter) = slot.as_ref() else {
-        return;
-    };
     for pattern in patterns {
         let GraphPattern::Path(path) = pattern else {
             continue;
@@ -4153,43 +4154,45 @@ fn bind_match_filter(patterns: &mut [GraphPattern], slot: &mut Option<WhereClaus
         let Some(variable) = spec.variable.as_deref() else {
             continue;
         };
-        if let Some(condition) = all_relationships_condition(variable, &filter.expression) {
+        let Some(filter) = slot.as_ref() else { break };
+        let mut terms = crate::pattern_order::conjuncts(&filter.expression);
+        if let Some(condition) = take_relationships_condition(variable, &mut terms) {
             spec.relationship_condition = Some(Box::new(condition));
-            // A single ALL/NONE is fully enforced by the search. Keep
-            // compound predicates intact to check residual conditions.
-            if matches!(filter.expression, BooleanExpression::Comparison { .. }) {
-                *slot = None;
-                break;
-            }
+            // Only the remaining terms can still require path records.
+            *slot = terms
+                .into_iter()
+                .cloned()
+                .reduce(|l, r| BooleanExpression::And(Box::new(l), Box::new(r)))
+                .map(|expression| WhereClause { expression });
         }
     }
 }
 
-/// The condition every relationship of the named path `p` must meet for `filter` to
-/// hold, from its `all(r IN relationships(p) WHERE x)` and `none(... WHERE x)` conjuncts,
+/// Remove and combine the edge-local conditions on the named path `p` from its
+/// `all(r IN relationships(p) WHERE x)` and `none(... WHERE x)` conjuncts,
 /// with `r.key` written as the variable `key`. The path operator checks it on each edge
 /// it reaches, so a failing edge ends its branch instead of being found after the whole
 /// path is built.
 /// Only predicates on `r`'s properties, parameters and literals qualify.
-fn all_relationships_condition(
+fn take_relationships_condition(
     variable: &str,
-    filter: &BooleanExpression,
+    terms: &mut Vec<&BooleanExpression>,
 ) -> Option<BooleanExpression> {
     let mut condition = None;
-    for conjunct in crate::pattern_order::conjuncts(filter) {
+    terms.retain(|conjunct| {
         let BooleanExpression::Comparison {
             left,
             operator: ComparisonOperator::Equal,
             right,
         } = conjunct
         else {
-            continue;
+            return true;
         };
         // all(...) parses as a value compared with true.
         let all = match (left, right) {
             (all, ValueExpression::Literal(PropertyValue::Boolean(true)))
             | (ValueExpression::Literal(PropertyValue::Boolean(true)), all) => all,
-            _ => continue,
+            _ => return true,
         };
         let ValueExpression::ListPredicate {
             kind,
@@ -4198,13 +4201,13 @@ fn all_relationships_condition(
             predicate,
         } = all
         else {
-            continue;
+            return true;
         };
         let over_path = matches!(list.as_ref(), ValueExpression::ScalarFunction { name, args }
             if name.eq_ignore_ascii_case("relationships")
                 && matches!(args.as_slice(), [ValueExpression::Variable(p)] if p.eq_ignore_ascii_case(variable)));
         if !over_path || !matches!(kind.as_str(), "all" | "none") {
-            continue;
+            return true;
         }
         let mut predicate = match predicate.as_ref() {
             ValueExpression::Boolean(predicate) => predicate.as_ref().clone(),
@@ -4223,7 +4226,7 @@ fn all_relationships_condition(
             has_pattern |= matches!(b, BooleanExpression::PatternExists { .. });
         });
         if !outer.is_empty() || has_pattern {
-            continue;
+            return true;
         }
         crate::ast::transform_boolean_values(&mut predicate, &mut |value| {
             if let ValueExpression::Field { base, field } = value {
@@ -4238,16 +4241,17 @@ fn all_relationships_condition(
             local |= matches!(value, ValueExpression::LocalVariable(_));
         });
         if local {
-            continue;
+            return true;
         }
         if kind == "none" {
             predicate = BooleanExpression::Not(Box::new(predicate));
         }
-        condition = Some(match condition {
+        condition = Some(match condition.take() {
             Some(c) => BooleanExpression::And(Box::new(c), Box::new(predicate)),
             None => predicate,
         });
-    }
+        false
+    });
     condition
 }
 
@@ -5871,6 +5875,25 @@ mod tests {
             "MATCH p = shortestPath((a:N {id: 1})-[:R*]->(b:N {id: 3})) WHERE all(e IN relationships(p) WHERE e.day > 5) RETURN relationships(p)",
         );
         assert_eq!(condition.as_deref(), Some("day > Int64(5)"));
+    }
+
+    #[test]
+    fn shortest_path_keeps_only_unbound_conjuncts() {
+        let mut query = parse_cypher_query(
+            "MATCH p = shortestPath((a:N)-[:R*]->(b:N)) \
+             WHERE a.id = 1 AND all(e IN relationships(p) WHERE e.day > 5) \
+             AND b.id = 3 AND none(e IN relationships(p) WHERE e.day > 8) RETURN length(p)",
+        )
+        .unwrap();
+        bind_shortest_filters(&mut query);
+        let remaining = query.where_clause.unwrap();
+        let expected =
+            parse_cypher_query("MATCH (a:N), (b:N) WHERE a.id = 1 AND b.id = 3 RETURN a.id")
+                .unwrap();
+        assert_eq!(
+            remaining.expression,
+            expected.where_clause.unwrap().expression
+        );
     }
 
     #[test]
