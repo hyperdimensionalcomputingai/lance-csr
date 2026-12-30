@@ -132,7 +132,6 @@ struct ResolvedStepOrder {
     strict: bool,
     /// `(bound, strict)` scaled to the common integer unit of `edge_order`.
     max_span: Option<(i64, bool)>,
-    is_epoch_ms: bool,
 }
 
 impl ResolvedStepOrder {
@@ -170,7 +169,6 @@ fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStep
     if spec.edges.is_empty() {
         return None;
     }
-    let is_epoch_ms = order.max_span.is_some_and(|(_, _, is_ms)| is_ms);
     let mut unit: Option<Option<TimeUnit>> = None;
     let mut col_indices = Vec::with_capacity(spec.edges.len());
     for edge in &spec.edges {
@@ -183,11 +181,7 @@ fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStep
             .find(|(_, f)| f.name().eq_ignore_ascii_case(&order.column))?;
         let this_unit = match field.data_type() {
             DataType::Timestamp(u, _) => Some(u),
-            DataType::Int64 | DataType::Int32 | DataType::Date32 | DataType::Date64
-                if !is_epoch_ms =>
-            {
-                None
-            }
+            DataType::Int64 | DataType::Int32 | DataType::Date32 | DataType::Date64 => None,
             _ => return None,
         };
         match unit {
@@ -200,13 +194,15 @@ fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStep
     let max_span = match order.max_span {
         None => None,
         Some((bound, strict, false)) => Some((bound, strict)),
-        Some((bound, strict, true)) => {
+        // A bound that does not convert to the column's unit is left to the enclosing WHERE;
+        // the step order still prunes.
+        Some((bound, strict, true)) => unit.flatten().and_then(|unit| {
             // `to_epoch_ms` truncates toward zero, so two timestamps can differ by up to
             // almost 2 ms more than their truncated difference (e.g. across 0 or sub-ms
             // `<=` boundaries). Keep exact units for monotonicity and add safe slack to
             // the pruning bound; the enclosing WHERE still enforces the exact cutoff.
             let slack = if strict { 1 } else { 2 };
-            let (scaled, kept_strict) = match unit?? {
+            let (scaled, kept_strict) = match unit {
                 TimeUnit::Second if bound % 1_000 == 0 => (bound / 1_000, strict),
                 TimeUnit::Second => return None,
                 TimeUnit::Millisecond => (bound, strict),
@@ -214,18 +210,17 @@ fn resolve_step_order(order: &StepOrder, spec: &PathSpec) -> Option<ResolvedStep
                 TimeUnit::Nanosecond => (bound.checked_add(slack)?.checked_mul(1_000_000)?, true),
             };
             Some((scaled, kept_strict))
-        }
+        }),
     };
     Some(ResolvedStepOrder {
         col_indices,
         ascending: order.ascending,
         strict: order.strict,
         max_span,
-        is_epoch_ms,
     })
 }
 
-fn extract_order_values(array: &ArrayRef, is_epoch_ms: bool) -> Option<Vec<Option<i64>>> {
+fn extract_order_values(array: &ArrayRef) -> Option<Vec<Option<i64>>> {
     use arrow_array::types::*;
     use arrow_schema::{DataType, TimeUnit};
     macro_rules! prim {
@@ -243,8 +238,8 @@ fn extract_order_values(array: &ArrayRef, is_epoch_ms: bool) -> Option<Vec<Optio
         DataType::Timestamp(TimeUnit::Millisecond, _) => prim!(TimestampMillisecondType),
         DataType::Timestamp(TimeUnit::Microsecond, _) => prim!(TimestampMicrosecondType),
         DataType::Timestamp(TimeUnit::Nanosecond, _) => prim!(TimestampNanosecondType),
-        DataType::Int64 if !is_epoch_ms => prim!(Int64Type),
-        DataType::Int32 if !is_epoch_ms => {
+        DataType::Int64 => prim!(Int64Type),
+        DataType::Int32 => {
             let arr = array.as_primitive::<Int32Type>();
             Some(
                 (0..arr.len())
@@ -252,7 +247,7 @@ fn extract_order_values(array: &ArrayRef, is_epoch_ms: bool) -> Option<Vec<Optio
                     .collect(),
             )
         }
-        DataType::Date32 if !is_epoch_ms => {
+        DataType::Date32 => {
             let arr = array.as_primitive::<Date32Type>();
             Some(
                 (0..arr.len())
@@ -260,7 +255,7 @@ fn extract_order_values(array: &ArrayRef, is_epoch_ms: bool) -> Option<Vec<Optio
                     .collect(),
             )
         }
-        DataType::Date64 if !is_epoch_ms => prim!(Date64Type),
+        DataType::Date64 => prim!(Date64Type),
         _ => None,
     }
 }
@@ -1407,7 +1402,7 @@ async fn csr_candidates(
                     order.col_indices[hop.kind],
                     &passing_rows,
                     mask_after(rows, &hop.neighbors),
-                    |arr| extract_order_values(arr, order.is_epoch_ms),
+                    extract_order_values,
                 )
                 .await
                 .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
