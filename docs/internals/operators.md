@@ -262,6 +262,13 @@ not the product of the degrees along every path. A last hop to a bound node read
 `shortestPath` and `allShortestPaths` run as a breadth-first search over the CSR adjacency. Without a CSR, the node
 gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from one pass of that
 scan once per query (building both directions from the same pass for undirected searches), shared by all partitions.
+
+An edge-local `all` or `none` condition on the same match also uses the scan, since the snapshot CSR
+includes rejected edges. The scan filters on relationship properties, checks destination ids against
+the node table with a semi join and sends endpoint pairs to the search. Undirected walks check both ids. This can cost more than a CSR
+lookup when most edges pass. Queries needing full path records or typed identities check the same
+condition in the path inventory before search.
+
 When the query reads only the length, the operator skips constructing the
 list of node ids. For single-path `shortestPath` queries that do not materialize nodes, it takes a distance-only
 path: bidirectional searches track only visited sets and stop on the first meeting edge, and forward searches skip

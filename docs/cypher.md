@@ -237,6 +237,12 @@ unbounded unless you specify a maximum. When no path exists, `MATCH` drops the r
 of them, including distinct parallel edges. With CSR indexes, single-target lookups search bidirectionally and
 multi-source batches share forward searches (see [ShortestPath](internals/operators.md#shortestpath-breadth-first-search-over-the-adjacency)).
 
+An edge condition in the same `MATCH` or `OPTIONAL MATCH` is applied **before** choosing the shortest
+path. For example, `WHERE all(e IN relationships(p) WHERE e.day > 5)` can select a two-hop path
+even when a direct edge exists on day 4. This applies to top-level `all` and `none` conjuncts
+whose conditions use only the current edge's properties, parameters and literals. Other conditions
+still filter the chosen paths. To test a path after selection, use `WITH p WHERE ...`.
+
 ## Returned nodes and relationships
 
 Returning a whole node or relationship gives one flat column per stored field. A node `p` becomes `p.id`, `p.name`
@@ -328,8 +334,8 @@ print(paths.to_pylist())
       compatible properties; conflicting Arrow types fail explicitly. Expanding a graph pattern from a
       mixed-label value is unsupported.
     - Queries reading only shortest-path length, node keys, path null checks or homogeneous node-property
-      comprehensions (including through `WITH` aliases) stay on the fast CSR shortest-path route within a single
-      label. Cross-label shortest paths (including inside `UNION` or when equal-label endpoints pass
+      comprehensions (including through `WITH` aliases) use compact search within a single label,
+      scanning filtered edges when an edge condition applies. Cross-label shortest paths (including inside `UNION` or when equal-label endpoints pass
       through another label) use typed identities so equal numeric keys from different labels never form a false
       zero-hop match.
     - Rich path queries can reuse cached plan templates, bind fresh parameters per execution, and honor snapshot

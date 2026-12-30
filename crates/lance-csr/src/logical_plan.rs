@@ -194,6 +194,9 @@ pub enum LogicalOperator {
         max_hops: u32,
         all: bool,
         path_variable: String,
+        /// A local predicate that every edge must satisfy before shortest-path selection.
+        #[serde(default)]
+        relationship_condition: Option<BooleanExpression>,
     },
 
     /// OPTIONAL MATCH: LEFT JOIN of `input` with `optional` (which is planned on top of
@@ -684,6 +687,7 @@ impl<'a> LogicalPlanner<'a> {
     pub fn plan(&mut self, query: &CypherQuery) -> Result<LogicalOperator> {
         let mut query = query.clone();
         drop_unread_path_variables(&mut query);
+        bind_shortest_filters(&mut query);
         let query = &query;
         let mut untyped = Vec::new();
         let mut named_trail = false;
@@ -1419,7 +1423,8 @@ impl<'a> LogicalPlanner<'a> {
                     }
                 }
                 (GraphPattern::Path(path), PathRoute::InventoryNamed) => {
-                    let condition = filter.and_then(|f| all_relationships_condition(path, f));
+                    let condition = filter
+                        .and_then(|f| all_relationships_condition(path.variable.as_deref()?, f));
                     let reversed = from_end.is_some();
                     let step_order = (!reversed)
                         .then_some(filter)
@@ -1794,13 +1799,14 @@ impl<'a> LogicalPlanner<'a> {
                 let mark = format!("__exists_{}", self.exists_marks);
                 let walk = self.exists_walk(patterns, where_clause.as_deref());
                 let original = walk.is_some().then(|| input.clone());
-                let inner = MatchClause {
+                let mut inner = MatchClause {
                     patterns: patterns.clone(),
                     optional: true,
                     where_clause: where_clause.as_ref().map(|w| WhereClause {
                         expression: (**w).clone(),
                     }),
                 };
+                bind_match_filter(&mut inner.patterns, &mut inner.where_clause);
                 // The pattern's own new variables and relationship bindings are local to the subquery.
                 let before = self.variables.clone();
                 let before_rels = self.relationship_types.clone();
@@ -2349,7 +2355,7 @@ impl<'a> LogicalPlanner<'a> {
                 input: Box::new(plan.ok_or_else(|| GraphError::internal("both ends planned"))?),
                 path: path.clone(),
                 node_values: self.wildcard_relationships,
-                relationship_condition: None,
+                relationship_condition: spec.relationship_condition.as_deref().cloned(),
                 step_order: None,
                 reversed: false,
             });
@@ -2393,6 +2399,7 @@ impl<'a> LogicalPlanner<'a> {
             max_hops,
             all: spec.all,
             path_variable,
+            relationship_condition: spec.relationship_condition.as_deref().cloned(),
         })
     }
 
@@ -4099,21 +4106,74 @@ fn drop_unread_path_variables(query: &mut CypherQuery) {
     }
 }
 
+/// Bind only predicates belonging to the MATCH that defines the path. A later
+/// MATCH or WITH must filter the path already selected. Do this before deciding
+/// whether relationships(p) requires full path records.
+fn bind_shortest_filters(query: &mut CypherQuery) {
+    fn stage(clauses: &mut [ReadingClause], tail: &mut Option<WhereClause>) {
+        let len = clauses.len();
+        for (i, clause) in clauses.iter_mut().enumerate() {
+            let ReadingClause::Match(m) = clause else {
+                continue;
+            };
+            // The parser stores a final, non-optional MATCH's WHERE on the stage.
+            let slot = if i + 1 == len && !m.optional && tail.is_some() {
+                &mut *tail
+            } else {
+                &mut m.where_clause
+            };
+            bind_match_filter(&mut m.patterns, slot);
+        }
+    }
+    stage(&mut query.reading_clauses, &mut query.where_clause);
+    stage(
+        &mut query.post_with_reading_clauses,
+        &mut query.post_with_where_clause,
+    );
+    for next in &mut query.further_with_stages {
+        stage(&mut next.reading_clauses, &mut next.where_clause);
+    }
+    for branch in &mut query.union_branches {
+        bind_shortest_filters(&mut branch.query);
+    }
+}
+
+fn bind_match_filter(patterns: &mut [GraphPattern], slot: &mut Option<WhereClause>) {
+    let Some(filter) = slot.as_ref() else {
+        return;
+    };
+    for pattern in patterns {
+        let GraphPattern::Path(path) = pattern else {
+            continue;
+        };
+        let Some(spec) = &mut path.shortest else {
+            continue;
+        };
+        let Some(variable) = spec.variable.as_deref() else {
+            continue;
+        };
+        if let Some(condition) = all_relationships_condition(variable, &filter.expression) {
+            spec.relationship_condition = Some(Box::new(condition));
+            // A single ALL/NONE is fully enforced by the search. Keep
+            // compound predicates intact to check residual conditions.
+            if matches!(filter.expression, BooleanExpression::Comparison { .. }) {
+                *slot = None;
+                break;
+            }
+        }
+    }
+}
+
 /// The condition every relationship of the named path `p` must meet for `filter` to
 /// hold, from its `all(r IN relationships(p) WHERE x)` and `none(... WHERE x)` conjuncts,
 /// with `r.key` written as the variable `key`. The path operator checks it on each edge
 /// it reaches, so a failing edge ends its branch instead of being found after the whole
-/// path is built. The WHERE still runs, so a predicate left out here only costs time.
-/// Only predicates on `r`'s properties, parameters and literals qualify. Shortest paths
-/// are left alone: pruning edges would change which path is shortest.
+/// path is built.
+/// Only predicates on `r`'s properties, parameters and literals qualify.
 fn all_relationships_condition(
-    path: &PathPattern,
+    variable: &str,
     filter: &BooleanExpression,
 ) -> Option<BooleanExpression> {
-    let variable = path
-        .variable
-        .as_deref()
-        .filter(|_| path.shortest.is_none())?;
     let mut condition = None;
     for conjunct in crate::pattern_order::conjuncts(filter) {
         let BooleanExpression::Comparison {
@@ -5762,6 +5822,14 @@ mod tests {
                  AND NOT w > Int64(1)"
             )
         );
+    }
+
+    #[test]
+    fn shortest_path_filters_before_choosing_the_path() {
+        let condition = path_relationship_condition(
+            "MATCH p = shortestPath((a:N {id: 1})-[:R*]->(b:N {id: 3})) WHERE all(e IN relationships(p) WHERE e.day > 5) RETURN relationships(p)",
+        );
+        assert_eq!(condition.as_deref(), Some("day > Int64(5)"));
     }
 
     #[test]

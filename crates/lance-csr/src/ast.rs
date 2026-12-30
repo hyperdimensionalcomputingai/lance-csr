@@ -548,6 +548,9 @@ pub struct ShortestPathSpec {
     pub all: bool,
     /// The path variable (`p` in `p = shortestPath(...)`), used with `length(p)` and `nodes(p)`.
     pub variable: Option<String>,
+    /// Edge-local part of this MATCH's WHERE, bound before path selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship_condition: Option<Box<BooleanExpression>>,
 }
 
 /// A segment of a path (relationship + end node)

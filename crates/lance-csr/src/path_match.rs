@@ -628,6 +628,19 @@ fn on_fields(condition: &Expr, fields: &arrow_schema::Fields) -> Result<Expr> {
         .data()
 }
 
+/// As [`on_fields`], but a property that no edge of the pattern can have is an error, as
+/// in any other WHERE: read as null, a misspelled name would look like "no path".
+pub(crate) fn on_known_fields(condition: &Expr, fields: &arrow_schema::Fields) -> Result<Expr> {
+    if let Some(c) = condition.column_refs().into_iter().find(|c| {
+        !fields
+            .iter()
+            .any(|f| f.name().eq_ignore_ascii_case(&c.name))
+    }) {
+        return datafusion::common::plan_err!("Relationship property '{}' not found", c.name);
+    }
+    on_fields(condition, fields)
+}
+
 pub(crate) fn has_path_match(plan: &LogicalPlan) -> Result<bool> {
     Ok(plan.apply_with_subqueries(|plan| {
         Ok(match plan {
@@ -755,7 +768,7 @@ pub(crate) fn plan_path_match(
                 (
                     edges,
                     condition
-                        .map(|c| on_fields(c, edges.fields()))
+                        .map(|c| on_known_fields(c, edges.fields()))
                         .transpose()?,
                 )
             };
