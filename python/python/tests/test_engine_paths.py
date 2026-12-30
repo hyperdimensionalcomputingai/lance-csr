@@ -248,6 +248,13 @@ def test_filtered_shortest_path(tmp_path, use_csr, lazy):
         + " } RETURN a.id"
     )
     assert engine.execute(exists, params).column(0).to_pylist() == [1]
+    # A misspelled property is an error on both routes, not a missing path.
+    for value in ["length(p)", "[e IN relationships(p) | e.createTime]"]:
+        with pytest.raises(Exception, match="'creattime' not found"):
+            typo = where.replace("createTime", "creatTime")
+            engine.execute(
+                f"OPTIONAL MATCH p = shortestPath({path}){typo} RETURN {value}", params
+            )
     # A later WITH filter tests the already selected shortest path.
     post = f"MATCH p = shortestPath({path}) WITH p" + where + " RETURN length(p)"
     assert engine.execute(post, params).num_rows == 0

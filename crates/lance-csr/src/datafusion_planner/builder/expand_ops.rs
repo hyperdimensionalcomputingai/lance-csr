@@ -914,7 +914,7 @@ impl DataFusionPlanner {
                 None,
             )?;
             let expr = crate::datafusion_planner::expression::to_df_boolean_expr(condition);
-            let expr = crate::path_match::on_fields(&expr, schema.fields())?;
+            let expr = crate::path_match::on_known_fields(&expr, schema.fields())?;
             let predicate = self.resolve_expr(expr, scan.schema())?;
             scan = scan.filter(predicate)?;
             let endpoints = [src, dst].map(|i| {
