@@ -116,7 +116,12 @@ ProjectionExec: expr=[b__name@1 as b.name]
 ### Performance details
 
 - **Adaptive reads of lazy Lance tables.** A batch of scattered rows from a large Lance table touches most of a
-  column's pages. Once a relationship filter has seen more than 1/256 of the relationship's edges, the operator reads
+  column's pages. For small hops that return a single primitive relationship property such as an
+  amount, the operator fetches it with the filter columns in one Lance take. Wider projections and
+  strings wait until after filtering. A plain `count(r)` directly above the hop can count
+  its neighbour column, which is null for unmatched optional rows. This leaves unused properties
+  out of the read. A distinct count still compares whole relationships.
+  Once a relationship filter has seen more than 1/256 of the relationship's edges, the operator reads
   the filter's columns once, in order, builds a bitset per fragment, and checks edges against it from then on.
   Target-column fetches switch to one sequential read once the fetched target rows pass 1/8 of the node table and
   more than one batch, capped at 256 MiB of scanned column bytes (keeping scanned chunks without concatenating them);

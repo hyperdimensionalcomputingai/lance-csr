@@ -1029,6 +1029,14 @@ async fn relationship_filter_runs_per_chunk_or_as_a_mask() {
     // Rows: 1->2 (since 10), 1->3 (20), 1->2 (30), 2->3 (40).
     let edges = RecordBatch::try_from_iter([
         (
+            "note",
+            Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+        ),
+        (
+            "amount",
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(4)])) as ArrayRef,
+        ),
+        (
             "src",
             Arc::new(Int64Array::from(vec![1, 1, 1, 2])) as ArrayRef,
         ),
@@ -1141,6 +1149,54 @@ async fn relationship_filter_runs_per_chunk_or_as_a_mask() {
     let (first, second) = (0_u64, 1_u64 << 32);
     assert!(!mask.contains(first) && mask.contains(first + 1));
     assert!(mask.contains(second) && mask.contains(second + 1));
+
+    // A pre-mask take spans two fragments. The output precedes the filter in
+    // schema order and includes a null. A string stays on a second take.
+    let rows = Arc::new(lance_rows);
+    for (cols, takes) in [
+        (&["amount"][..], 1),
+        (&["note", "amount"][..], 2),
+        (&["amount", "since"][..], 2),
+    ] {
+        rows.takes.store(0, std::sync::atomic::Ordering::Relaxed);
+        let lookup = EdgeLookup::new("r", rows.clone(), cols, ["src", "dst"]).unwrap();
+        let mut expansion = BatchExpansion::try_new(input.clone(), 0, None).unwrap();
+        expansion.edge_rows = true;
+        let mut chunk = expansion.next_chunk(&adjacency, None, 8192).await;
+        chunk.edge_rows = vec![first + 1, first, second];
+        let mut fields = schema.fields()[..3].to_vec();
+        fields.extend(lookup.fields.iter().cloned().map(Arc::new));
+        let out = materialize(
+            &input,
+            chunk,
+            (Some(0), true, false),
+            None,
+            None,
+            Some(&lookup),
+            (&EdgeScanState::default(), u64::MAX),
+            None,
+            Some(&filter),
+            &Arc::new(Schema::new(fields)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.column_by_name("r__amount")
+                .unwrap()
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![None, Some(3)]
+        );
+        if cols.contains(&"note") {
+            assert_eq!(
+                out.column(3).as_string::<i32>().iter().collect::<Vec<_>>(),
+                vec![Some("b"), Some("c")]
+            );
+        }
+        assert_eq!(rows.takes.load(std::sync::atomic::Ordering::Relaxed), takes);
+    }
 }
 
 #[tokio::test]

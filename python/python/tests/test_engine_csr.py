@@ -257,6 +257,40 @@ def test_undirected_matches_edges_from_both_ends(datasets, use_csr, rel):
     assert sorted(zip(*got.to_pydict().values())) == sorted(want)
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_optional_edge_count_prunes_payload(tmp_path, lazy):
+    edges = pa.table(
+        {
+            "src": [1, 1, 1, 1],
+            "dst": [2, 2, 3, 3],
+            "amount": [4, 4, None, 9],
+            "since": [1, 1, 2, None],
+            "note": ["same", "same", None, "filtered"],
+        }
+    )
+    data = {"Person": PEOPLE, "KNOWS": edges}
+    if lazy:
+        data = {
+            k: lance.write_dataset(t, tmp_path / k, max_rows_per_file=2)
+            for k, t in data.items()
+        }
+    csr = CypherEngine(CONFIG, data, use_csr=True)
+    join = CypherEngine(CONFIG, data)
+    for hop in ("(a)-[r:KNOWS]->(b:Person)", "(a)<-[r:KNOWS]-(b:Person)"):
+        query = (
+            f"MATCH (a:Person {{id: $id}}) OPTIONAL MATCH {hop} WHERE r.since >= 1 "
+            "RETURN count(r) AS n, sum(r.amount) AS total"
+        )
+        for seed in [1, 2, 3]:
+            params = {"id": seed}
+            for value in ("count(r)", "count(DISTINCT r)", "count(r.amount)"):
+                q = query.replace("count(r)", value)
+                assert rows(csr.execute(q, params)) == rows(join.execute(q, params))
+        plan = csr.explain(query, {"id": 1})
+        line = next(s for s in plan.splitlines() if "CsrExpandExec:" in s)
+        assert "edge=r[r__amount]" in line and "r__note" not in line
+
+
 def test_csr_operator_used_only_for_supported_shapes(datasets):
     csr = CypherEngine(CONFIG, datasets, use_csr=True)
     join = CypherEngine(CONFIG, datasets)

@@ -61,9 +61,10 @@ fn split_aggregates(expr: &mut ValueExpression, aggregates: &mut Vec<(String, Va
 fn count_values_without_ids(
     args: &mut [datafusion::logical_expr::Expr],
     distinct: bool,
-    schema: &datafusion::common::DFSchema,
+    input: &LogicalPlan,
 ) {
     use datafusion::logical_expr::{lit, when, Expr};
+    let schema = input.schema();
     for arg in args {
         let Expr::Column(column) = arg else {
             continue;
@@ -77,6 +78,14 @@ fn count_values_without_ids(
         if schema.has_column_with_unqualified_name(variable) {
             *arg = col(datafusion::common::Column::new_unqualified(variable));
             continue;
+        }
+        // Counting a matched edge needs no payload. Let column pruning drop it.
+        if !distinct {
+            if let Some(endpoint) = crate::csr_expand::CsrExpandNode::edge_endpoint(input, variable)
+            {
+                *arg = Expr::Column(endpoint);
+                continue;
+            }
         }
         let prefix = format!("{variable}__");
         let columns: Vec<_> = schema
@@ -362,7 +371,7 @@ impl DataFusionPlanner {
                                     &schema,
                                 );
                             }
-                            count_values_without_ids(&mut f.params.args, distinct, &schema);
+                            count_values_without_ids(&mut f.params.args, distinct, &input_plan);
                         }
                     }
                     agg_exprs.push(aggregate.alias(column));
@@ -519,9 +528,15 @@ mod tests {
             Field::new("p__id", DataType::Int64, true),
         ]))
         .unwrap();
+        let input = datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: std::sync::Arc::new(schema),
+            },
+        );
         let count = |distinct| {
             let mut args = vec![datafusion::logical_expr::col("r__id")];
-            super::count_values_without_ids(&mut args, distinct, &schema);
+            super::count_values_without_ids(&mut args, distinct, &input);
             args[0].to_string()
         };
         let plain = count(false);
