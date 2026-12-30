@@ -14,7 +14,7 @@ Equality cannot match a tick in that case, and a null timestamp still gives null
 
 ## Logical optimizer rules
 
-DataFusion's own optimizer treats extension nodes as opaque, so two `OptimizerRule`s fill the gaps. They run
+DataFusion's own optimizer treats extension nodes as opaque, so three `OptimizerRule`s fill the gaps. They run
 in the order below.
 
 ### `PushCsrTargetFilters`
@@ -79,6 +79,38 @@ Pruning stops at any operator that doesn't report which input columns it reads (
 everything below it keeps all its columns. Every lance-csr extension node (`CsrExpand`, `NodeLookup`, `PathExists`,
 `TrailWalk`, `ShortestPath` and `PathMatch`) implements `necessary_children_exprs`, so pruning reaches through path
 operators to drop unread properties from hops below them (while keeping `PathMatch`'s inventory table scans intact).
+
+### `ScanFilteredEdges`
+
+A hop that starts from every node of a label visits every relationship. When only the relationship's own properties
+narrow it, and the query reads no node property other than the ids, the relationship table already holds everything
+the query needs. This rule then replaces the `CsrExpand` with a scan of that table, so Lance evaluates the filter:
+
+```text
+MATCH (a:Person)-[k:KNOWS]->(b:Person) WHERE k.since > 2020 RETURN a.id, k.since
+
+ProjectionExec: expr=[a__id@0 as a.id, k__since@1 as k.since]
+  FilterExec: b__id@2 IS NOT NULL, projection=[a__id@1, k__since@0]
+    ProjectionExec: expr=[k__since@1 as k__since, a__id@2 as a__id, b__id@3 as b__id]
+      NodeLookupExec: key=k__dst, take=b[b__id]
+        FilterExec: a__id@2 IS NOT NULL
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+            ProjectionExec: expr=[k__dst@1 as k__dst, k__since@2 as k__since, a__id@3 as a__id]
+              NodeLookupExec: key=k__src, take=a[a__id]
+                ProjectionExec: expr=[src@0 as k__src, dst@1 as k__dst, since@2 as k__since]
+                  FilterExec: since@2 > 2020
+                    KeyStatisticsExec: distinct=[dst=3, src=3]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
+```
+
+A relationship whose source or target row is missing must not match. The two `NodeLookup`s check both ends of each
+relationship that passes the filter against the node indexes, and the `IS NOT NULL` filters drop the ones they
+don't find. A lookup that fetches only the id probes the index and reads nothing from the node table.
+
+The hop stays a `CsrExpand` when it is undirected, optional or has no relationship filter, when a node has a filter or
+another property the query reads, when an endpoint label has no node index, or when a later hop has to exclude its
+edges. The planner builds the scan along with the hop, and the rule decides between them
+once the first two rules have moved the filters and dropped the unread columns.
 
 ### Why the order matters
 

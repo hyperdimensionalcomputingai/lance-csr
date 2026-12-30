@@ -98,6 +98,8 @@ pub struct CsrExpandNode {
     /// OPTIONAL MATCH: an input row with no neighbour is kept once, with nulls for the
     /// columns this node adds, or zero counts in degree mode.
     pub(super) outer: bool,
+    /// The same rows read from the relationship table, for [`ScanFilteredEdges`].
+    pub(crate) edge_scan: Option<Arc<LogicalPlan>>,
     pub(super) schema: DFSchemaRef,
 }
 
@@ -154,6 +156,7 @@ impl CsrExpandNode {
             traversal: None,
             degrees: None,
             outer: false,
+            edge_scan: None,
             schema: Arc::new(schema),
         })
     }
@@ -334,6 +337,7 @@ impl CsrExpandNode {
         node.exclude_endpoints = self.exclude_endpoints.clone();
         node.direction = self.direction.clone();
         node.traversal = self.traversal.clone();
+        node.edge_scan = self.edge_scan.clone();
         // An outer degree is zero for a missing match, so the counts stay non-null.
         if self.outer {
             node = node.into_outer()?;

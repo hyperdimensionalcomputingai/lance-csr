@@ -244,6 +244,19 @@ impl DataFusionPlanner {
         } else {
             None
         };
+        let edge_scan = match &target_lookup {
+            Some(target) if relationship_variable.is_some() && edge_occurrence.is_none() => self
+                .build_edge_scan(
+                    input,
+                    &rel_instance,
+                    rel_source.clone(),
+                    rel_map,
+                    direction,
+                    source_variable,
+                    target,
+                )?,
+            _ => None,
+        };
         let csr_plan = if csr_eligible && (edge_occurrence.is_none() || occurrence_source.is_some())
         {
             self.try_build_csr_expand(
@@ -256,6 +269,7 @@ impl DataFusionPlanner {
                 target_lookup,
                 relationship_variable.is_some(),
                 edge_occurrence,
+                edge_scan,
             )?
         } else {
             None
@@ -485,6 +499,68 @@ impl DataFusionPlanner {
             .map_err(|e| self.plan_error("Failed to plan bound relationship", e))
     }
 
+    /// The relationship table's rows whose two ends exist, with the ends' ids: a directed
+    /// hop from every node of a label, read edge by edge. `None` for any other `input`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_edge_scan(
+        &self,
+        input: &LogicalOperator,
+        rel_instance: &crate::datafusion_planner::RelationshipInstance,
+        rel_source: Arc<dyn datafusion::logical_expr::TableSource>,
+        rel_map: &crate::config::RelationshipMapping,
+        direction: &RelationshipDirection,
+        source_variable: &str,
+        target: &crate::csr_expand::TargetLookup,
+    ) -> Result<Option<LogicalPlan>> {
+        let source_rows = match input {
+            LogicalOperator::ScanByLabel {
+                label, properties, ..
+            } if properties.is_empty() && *direction != RelationshipDirection::Undirected => {
+                self.adjacency.as_ref().and_then(|a| a.nodes(label))
+            }
+            _ => None,
+        };
+        let Some(source_rows) = source_rows else {
+            return Ok(None);
+        };
+        let ends = [
+            (source_variable, source_rows),
+            (target.variable.as_str(), &target.rows),
+        ];
+        let keys = [
+            Self::get_source_join_key(direction, rel_map),
+            Self::get_target_join_key(direction, rel_map),
+        ];
+        let mut plan = self.build_relationship_scan(
+            rel_instance,
+            rel_source,
+            &HashMap::new(),
+            rel_map,
+            direction,
+            None,
+        )?;
+        for ((variable, rows), key) in ends.into_iter().zip(keys) {
+            let id = rows.id_name();
+            let id_column = qualify_column(variable, id);
+            let lookup = crate::csr_expand::NodeLookupNode::try_new(
+                plan,
+                qualify_column(&rel_instance.alias, key),
+                variable.to_string(),
+                rows.clone(),
+                &[(id_column.clone(), id.to_string())],
+            )?;
+            plan = LogicalPlanBuilder::from(LogicalPlan::Extension(
+                datafusion::logical_expr::Extension {
+                    node: Arc::new(lookup),
+                },
+            ))
+            .filter(col(id_column).is_not_null())
+            .and_then(|b| b.build())
+            .map_err(|e| self.plan_error("Failed to build relationship scan", e))?;
+        }
+        Ok(Some(plan))
+    }
+
     /// Replace "relationship scan + source join" with a CSR lookup, if an adjacency
     /// exists for this relationship and direction and every id column is an integer.
     ///
@@ -503,6 +579,7 @@ impl DataFusionPlanner {
         target: Option<crate::csr_expand::TargetLookup>,
         named: bool,
         edge_row: Option<&str>,
+        edge_scan: Option<LogicalPlan>,
     ) -> Result<Option<LogicalPlan>> {
         use crate::csr_expand::{is_supported_id_type, CsrExpandNode, EdgeLookup};
         use datafusion::logical_expr::Extension;
@@ -569,7 +646,7 @@ impl DataFusionPlanner {
                 .with_name(qualify_column(rel_alias, f.name()))
                 .with_nullable(true)
         };
-        let node = CsrExpandNode::with_endpoints(
+        let mut node = CsrExpandNode::with_endpoints(
             left_plan.clone(),
             key_column.to_string(),
             [
@@ -584,6 +661,7 @@ impl DataFusionPlanner {
             edge,
         )?
         .with_direction(direction.clone());
+        node.edge_scan = edge_scan.map(Arc::new);
         Ok(Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         })))
