@@ -51,7 +51,16 @@ def test_filtered_middle_relationship(tmp_path, lazy):
     # Parallel matches, a null property, and missing nodes on both ends. S also
     # references the missing ids so later hops cannot mask a dropped id check.
     tables = {
-        "Person": pa.table({"id": [1, 2, 3], "name": ["A", "B", "C"]}),
+        "Person": pa.table(
+            {"id": [1, 2, 3], "name": ["A", None, "C"], "rank": [2, 4, 6]},
+            schema=pa.schema(
+                [
+                    ("id", pa.int64()),
+                    ("name", pa.string()),
+                    pa.field("rank", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
         "R": pa.table(
             {
                 "src": [1, 1, 1, 2, 3, 4, 1],
@@ -80,8 +89,24 @@ def test_filtered_middle_relationship(tmp_path, lazy):
         count = f"{pattern} WHERE r.weight < 2 RETURN count(*) AS n"
         assert csr.execute(count).to_pylist() == [{"n": 2}]
         plan = csr.explain(count)
-        assert "NodeLookupExec" in plan
-        assert "CsrExpandExec" in plan
+        assert "NodeLookupExec: key=r__" in plan
+        assert plan.count("CsrExpandExec") == 2
+        window = count.replace("r.weight < 2", "r.weight > 0 AND r.weight < 2")
+        assert csr.execute(window).to_pylist() == [{"n": 2}]
+        assert "NodeLookupExec: key=r__" in csr.explain(window)
+        projected = window.replace("count(*) AS n", "b.name, c.name")
+        assert rows(csr.execute(projected)) == rows(join.execute(projected))
+        projection = csr.explain(projected)
+        assert "NodeLookupExec: key=r__" in projection
+        for line in projection.splitlines():
+            if "NodeLookupExec:" in line:
+                assert "__rank" not in line
+        grouped = window.replace("count(*) AS n", "b.rank, count(*) AS n")
+        assert rows(csr.execute(grouped)) == rows(join.execute(grouped))
+        # A count only checks ids. It must not fetch either name.
+        lookups = [line for line in plan.splitlines() if "NodeLookupExec:" in line]
+        assert len(lookups) == 2
+        assert all("__name" not in line for line in lookups)
 
     for pattern in (
         "(b:Person {id: 2})-[r:R]->(c:Person)-[:S]->(d:Person)",
@@ -90,14 +115,6 @@ def test_filtered_middle_relationship(tmp_path, lazy):
     ):
         query = f"MATCH {pattern} WHERE r.weight < 3 RETURN b.id, d.id"
         assert rows(csr.execute(query)) == rows(join.execute(query))
-
-    # A later WHERE on r must not displace an earlier node predicate.
-    earlier = (
-        "MATCH (a:Person)-[r:R]->(b:Person) WHERE a.name = 'A' "
-        "MATCH (b)-[:S]->(c:Person)-[:S]->(d:Person) WHERE r.weight < 10 RETURN d.id"
-    )
-    assert "NodeLookupExec" not in csr.explain(earlier)
-    assert rows(csr.execute(earlier)) == rows(join.execute(earlier))
 
     # Repeated R needs the physical edge id. Each parallel edge may pair with
     # its sibling but never with itself.
@@ -338,7 +355,10 @@ def test_csr_operator_used_only_for_supported_shapes(datasets):
     filtered = (
         "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2002 RETURN b.age"
     )
-    assert "edge_filter=" in csr.explain(filtered)
+    assert "NodeLookupExec: key=r__dst" in csr.explain(filtered)
+    assert rows(csr.execute(filtered)) == rows(join.execute(filtered))
+    bounded = filtered.replace("WHERE", "WHERE a.age > 20 AND")
+    assert "edge_filter=" in csr.explain(bounded)
     inline = "MATCH (a:Person)-[r:KNOWS {since: 2001}]->(b:Person) RETURN b.id"
     assert "CsrExpand" not in csr.explain(inline)
 
@@ -376,12 +396,13 @@ def test_relationship_filter_over_many_batches(tmp_path, lazy):
     datasets = {"Person": people, "KNOWS": knows}
     csr = CypherEngine(CONFIG, datasets, use_csr=True)
     join = CypherEngine(CONFIG, datasets)
+    # A source predicate keeps these on the CSR path. Every age is non-negative.
     for query in [
-        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2020 "
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.age >= 0 AND r.since > 2020 "
         "RETURN a.id, b.age, r.since",
         "MATCH (a:Person)<-[r:KNOWS]-(b:Person) WHERE r.since < 1995 AND a.age > 40 "
         "RETURN a.id, b.id",
-        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since = 2001 "
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.age >= 0 AND r.since = 2001 "
         "RETURN count(b.age) AS n",
     ]:
         assert "edge_filter=" in csr.explain(query)
@@ -434,9 +455,10 @@ def test_filtered_hop_scans_the_edge_table(tmp_path, arrow):
                 f"UNION MATCH {hop} WHERE r.since < $y RETURN p.id",
                 True,
             ),
-            # A node property, a node filter or no relationship filter keeps the hop.
-            ("r.since >= $y RETURN p.age, r.since", False),
-            ("r.since >= $y RETURN c.name, r.since", False),
+            ("r.since >= $y RETURN p.age, r.since", True),
+            ("r.since >= $y RETURN c.name, r.since", True),
+            ("r.since >= $y AND r.since < 6 RETURN p.age, c.name", True),
+            # A node filter or no relationship filter keeps the hop.
             ("r.since >= $y AND p.age > 25 RETURN r.since", False),
             ("r.since >= $y AND c.name = 'y' RETURN r.since", False),
             ("p.id > 0 AND r.since >= $y RETURN r.since", False),

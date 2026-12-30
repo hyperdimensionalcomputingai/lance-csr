@@ -72,28 +72,6 @@ fn property_var(expr: &ValueExpression) -> Option<&str> {
     }
 }
 
-/// A direct comparison with a constant can run on the table before any expansion.
-pub(crate) fn filtered_variable(filter: &BooleanExpression) -> Option<&str> {
-    let BooleanExpression::Comparison {
-        left,
-        operator,
-        right,
-    } = filter
-    else {
-        return None;
-    };
-    if *operator == ComparisonOperator::NotEqual {
-        return None;
-    }
-    if is_constant(right) {
-        property_var(left)
-    } else if is_constant(left) {
-        property_var(right)
-    } else {
-        None
-    }
-}
-
 /// The patterns rewritten to start at their most selective node, with hops in the order
 /// [`PatternGraph::next_edge`] picks (or the lowest-cost order when every node is unfiltered
 /// and full table statistics are available), or `None` to keep them.
@@ -737,7 +715,30 @@ impl PatternGraph {
                 (r > 0).then_some((name(n), r as f64))
             })
             .collect::<Option<_>>()?;
-        let edge_stats: Vec<(f64, f64, f64, f64)> = self
+        let terms = filter.map(conjuncts).unwrap_or_default();
+        let can_filter = |rel: &RelationshipPattern| {
+            let (Some(var), [kind]) = (&rel.variable, rel.types.as_slice()) else {
+                return false;
+            };
+            // A repeated type needs edge identity, which rules out ScanFilteredEdges.
+            rel.direction != RelationshipDirection::Undirected
+                && rel.properties.is_empty()
+                && terms.iter().any(|term| {
+                    score_conjunct(term, var, None).is_some_and(|s| s > Selectivity::Weak)
+                })
+                && self
+                    .edges
+                    .iter()
+                    .filter(|e| {
+                        e.relationship
+                            .types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(kind))
+                    })
+                    .count()
+                    == 1
+        };
+        let edge_stats: Vec<(f64, f64, f64, f64, bool)> = self
             .edges
             .iter()
             .map(|e| {
@@ -746,6 +747,7 @@ impl PatternGraph {
                     hop_fan_out(fan_out, &e.relationship, false)?,
                     hop_effective_fan_out(fan_out, Some(coverage), &e.relationship, true)?,
                     hop_effective_fan_out(fan_out, Some(coverage), &e.relationship, false)?,
+                    can_filter(&e.relationship),
                 ))
             })
             .collect::<Option<_>>()?;
@@ -754,9 +756,8 @@ impl PatternGraph {
         struct Search<'g, 's, 'f> {
             graph: &'g PatternGraph,
             rows_by_var: &'s HashMap<&'g str, f64>,
-            edge_stats: &'s [(f64, f64, f64, f64)],
+            edge_stats: &'s [(f64, f64, f64, f64, bool)],
             ord_pairs: &'f [(&'f str, &'f str)],
-            filtered: Option<usize>,
             best_cost: f64,
             best_start: &'g str,
             best_order: Vec<usize>,
@@ -806,7 +807,7 @@ impl PatternGraph {
                     let e = &self.graph.edges[i];
                     let from_bound = bound.contains(e.from.as_str());
                     let to_bound = bound.contains(e.to.as_str());
-                    let (fan_t, fan_f, eff_t, eff_f) = self.edge_stats[i];
+                    let (fan_t, fan_f, eff_t, eff_f, filtered) = self.edge_stats[i];
                     used[i] = true;
                     order.push(i);
                     if from_bound && to_bound {
@@ -838,12 +839,6 @@ impl PatternGraph {
                             )
                         };
                         let mut new_rows = rows * mult;
-                        // A relationship scan can filter before producing any endpoint pairs.
-                        // Credit it like the comparisons below. A later expansion still visits
-                        // every matching adjacency entry before testing the property.
-                        if order.len() == 1 && self.filtered == Some(i) {
-                            new_rows *= 0.5;
-                        }
                         bound.insert(dst);
                         let mut new_applied = applied_ord;
                         for (k, (a, b)) in self.ord_pairs.iter().enumerate() {
@@ -855,6 +850,11 @@ impl PatternGraph {
                                 new_rows *= 0.5;
                                 new_applied |= 1u64 << k;
                             }
+                        }
+                        // Credit a filtered scan only at the start. Later CSR hops
+                        // still visit each neighbour and build a full edge mask.
+                        if order.len() == 1 && filtered {
+                            new_rows *= 0.5;
                         }
                         self.dfs(
                             start,
@@ -878,14 +878,6 @@ impl PatternGraph {
             rows_by_var: &rows_by_var,
             edge_stats: &edge_stats,
             ord_pairs: &ord_pairs,
-            filtered: filter.and_then(filtered_variable).and_then(|v| {
-                self.edges.iter().position(|e| {
-                    e.relationship.variable.as_deref() == Some(v)
-                        && e.relationship.properties.is_empty()
-                        && e.relationship.types.len() == 1
-                        && e.relationship.direction != RelationshipDirection::Undirected
-                })
-            }),
             best_cost: f64::INFINITY,
             best_start: name(&self.nodes[0]),
             best_order: Vec::with_capacity(self.edges.len()),
@@ -1300,6 +1292,10 @@ mod tests {
             .map(|v| (v.to_string(), 1000))
             .into();
         let mut coverage: FanOut = fan.keys().map(|k| (k.clone(), 1.0)).collect();
+        // A reverse hop can have higher conditional fan-out even with one
+        // edge per node overall, as on the sparse benchmark graph.
+        fan.insert(("hasmember".into(), true), 1.6);
+        coverage.insert(("hasmember".into(), true), 1.0 / 1.6);
         let filter = ast.where_clause.as_ref().map(|w| &w.expression);
         let order = |predicate, coverage: &FanOut| {
             graph
@@ -1309,6 +1305,16 @@ mod tests {
         };
         assert_ne!(order(None, &coverage)[0], 1);
         assert_eq!(order(filter, &coverage)[0], 1);
+        // Reusing the type requires edge identity, so the scan cannot replace the hop.
+        let mut repeated = PatternGraph::from_patterns(&clause.patterns).unwrap();
+        repeated.edges[2].relationship.types = vec!["forumHasTag".into()];
+        assert_eq!(
+            repeated
+                .cost_based_order(filter, &fan, &coverage, &rows)
+                .unwrap()
+                .1[0],
+            0
+        );
         // An even sparser first hop still wins.
         for forward in [true, false] {
             coverage.insert(("hasmember".into(), forward), 0.01);

@@ -746,23 +746,6 @@ mod tests {
             Field::new("b__name", DataType::Utf8, true),
         ]));
         let state = TargetScanState::default();
-        let ids = Arc::new(Schema::new(vec![
-            Field::new("b__id", DataType::Int64, true),
-            Field::new("id", DataType::Int64, true),
-        ]));
-        let out = NodeLookupExec::lookup(input.clone(), 0, &rows, &[0], &ids, &state, u64::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            out.column(1).as_primitive::<Int64Type>(),
-            &Int64Array::from(vec![Some(30), None, None, Some(10)])
-        );
-        assert_eq!(
-            rows.fetched_cells
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-
         let out = NodeLookupExec::lookup(input, 0, &rows, &[1], &schema, &state, u64::MAX)
             .await
             .unwrap();

@@ -277,11 +277,13 @@ impl DataFusionPlanner {
             .map_err(|e| self.plan_error("Failed to build query UNION", e))
     }
 
-    pub(super) fn build_filter(
+    pub(crate) fn build_filter(
         &self,
-        input_plan: LogicalPlan,
+        ctx: &mut PlanningContext,
+        input: &LogicalOperator,
         predicate: &crate::ast::BooleanExpression,
     ) -> Result<LogicalPlan> {
+        let input_plan = self.build_operator(ctx, input)?;
         let expr = self.boolean_expr(predicate, input_plan.schema())?;
         LogicalPlanBuilder::from(input_plan)
             .filter(expr)

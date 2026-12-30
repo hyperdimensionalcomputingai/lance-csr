@@ -218,7 +218,6 @@ impl DataFusionPlanner {
             ctx,
             input,
             left.clone(),
-            None,
             source_variable,
             target_variable,
             target_label,
