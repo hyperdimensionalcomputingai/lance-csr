@@ -232,12 +232,43 @@ def test_filtered_shortest_path(tmp_path, use_csr, lazy):
         assert engine.execute(backwards + none + " RETURN length(p)").column(
             0
         ).to_pylist() == [2]
-    conjunction = match + " AND a.id = 1 RETURN length(p)"
-    assert engine.execute(conjunction, params).column(0).to_pylist() == [2]
+    # Endpoint predicates and multiple independent edge conditions need no path records.
+    plain = "MATCH p = shortestPath((a:Person)-[:KNOWS*]->(b:Person))"
+    ids = " WHERE a.id = $a AND b.id = $b"
+    lower = "all(e IN relationships(p) WHERE $lo < e.createTime)"
+    upper = "all(e IN relationships(p) WHERE e.createTime < $hi)"
+    bindings = dict(params, a=1, b=3)
+    for clause in (
+        match + " AND a.id = 1",
+        plain + ids + " AND " + where.removeprefix(" WHERE "),
+        f"{plain}{ids} AND {lower} AND {upper}",
+        f"MATCH p = shortestPath({path}) WHERE {upper} AND {lower}",
+    ):
+        compact = clause + " RETURN length(p)"
+        assert engine.execute(compact, bindings).column(0).to_pylist() == [2]
+        assert "ShortestPathExec" in engine.explain(compact, bindings)
+        assert engine.execute(compact, dict(bindings, hi=3)).num_rows == 0
+    # Keep the node predicate, including when it rejects an otherwise valid path.
+    assert (
+        engine.execute(match + " AND a.id = 2 RETURN length(p)", params).num_rows == 0
+    )
+    # A predicate comparing an edge with a node must still see the chosen path.
+    residual = match + " AND all(e IN relationships(p) WHERE e.createTime < b.id)"
+    assert engine.execute(residual + " RETURN length(p)", params).num_rows == 0
+    assert "PathMatchExec" in engine.explain(residual + " RETURN length(p)", params)
     pair = f"MATCH p = shortestPath({path}), q = shortestPath((a)-[:KNOWS*]->(b))"
     assert engine.execute(
         pair + where + " RETURN length(p) AS x, length(q) AS y", params
     ).to_pylist() == [{"x": 2, "y": 1}]
+    both = (
+        pair
+        + where
+        + " AND all(e IN relationships(q) WHERE $lo < e.createTime)"
+        + " RETURN length(p) AS x, length(q) AS y"
+    )
+    assert engine.execute(both, params).to_pylist() == [{"x": 2, "y": 2}]
+    assert "ShortestPathExec" in engine.explain(both, params)
+    assert "PathMatchExec" not in engine.explain(both, params)
     later = f"MATCH p = shortestPath({path}) MATCH (a)" + where + " RETURN length(p)"
     assert engine.execute(later, params).num_rows == 0
     batched = "UNWIND [1] AS x " + match.replace("id: 1", "id: x") + " RETURN length(p)"

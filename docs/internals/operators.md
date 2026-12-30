@@ -263,6 +263,10 @@ not the product of the degrees along every path. A last hop to a bound node read
 gets a second input, a scan of the relationship's two endpoint columns, and builds an adjacency from one pass of that
 scan once per query (building both directions from the same pass for undirected searches), shared by all partitions.
 
+For a conjunction, the planner removes only the terms that the shortest-path search enforces.
+Endpoint filters and multiple edge conditions can therefore use the compact search together.
+If a remaining condition reads relationship records, the planner still builds them to test the chosen path.
+
 An edge-local `all` or `none` condition on the same match also uses the scan, since the snapshot CSR
 includes rejected edges. The scan filters on relationship properties, checks destination ids against
 the node table with a semi join and sends endpoint pairs to the search. Undirected walks check both ids. This can cost more than a CSR
