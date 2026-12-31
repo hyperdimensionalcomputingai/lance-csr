@@ -82,9 +82,9 @@ operators to drop unread properties from hops below them (while keeping `PathMat
 
 ### `ScanFilteredEdges`
 
-A hop that starts from every node of a label visits every relationship. When only the relationship's own properties
-narrow it, and the query reads no node property other than the ids, the relationship table already holds everything
-the query needs. This rule then replaces the `CsrExpand` with a scan of that table, so Lance evaluates the filter:
+A hop that starts from every node of a label visits every relationship. When only the relationship's own
+properties narrow it, this rule replaces the `CsrExpand` with a scan of the relationship table so Lance
+can evaluate the filter before looking up either endpoint.
 
 ```text
 MATCH (a:Person)-[k:KNOWS]->(b:Person) WHERE k.since > 2020 RETURN a.id, k.since
@@ -105,11 +105,15 @@ ProjectionExec: expr=[a__id@0 as a.id, k__since@1 as k.since]
 
 A relationship whose source or target row is missing must not match. The two `NodeLookup`s check both ends of each
 relationship that passes the filter against the node indexes, and the `IS NOT NULL` filters drop the ones they
-don't find. A lookup that fetches only the id probes the index and reads nothing from the node table.
+don't find. Column pruning keeps the ids for those checks and only the node properties the query reads.
+An id-only lookup probes the index and reads nothing from the node table. For a single hop, the scan
+offers only the endpoint ids, so reading any other node property keeps the expansion. This avoids
+scattered lookups on lazy tables. In a query with multiple relationships the scan can also fetch
+properties, avoiding a full node scan and expansion of the first hop. This can cost more for very
+selective lazy reads, and fetching properties for many pairs can increase peak memory.
 
-The hop stays a `CsrExpand` when it is undirected, optional or has no relationship filter, when a node has a filter or
-another property the query reads, when an endpoint label has no node index, or when a later hop has to exclude its
-edges. The planner builds the scan along with the hop, and the rule decides between them
+The hop stays a `CsrExpand` when it is undirected, optional or has no relationship filter, when a node has a
+filter, when an endpoint label has no node index, or when a later hop has to exclude its edges. The planner builds the scan along with the hop, and the rule decides between them
 once the first two rules have moved the filters and dropped the unread columns.
 
 ### Why the order matters
@@ -180,6 +184,13 @@ hop order and keeps the one with the fewest estimated intermediate rows, using e
 above, and about half the rows for each `<`/`>` comparison between two variables' properties once both are bound. A closing edge keeps a row
 with probability `fan_out / target_rows`. A single unfiltered hop keeps its written direction, so its start table is
 still read sequentially.
+
+An edge filter such as `WHERE r.amount < $limit` can make a directed relationship the first hop.
+When no node has a filter, the search credits a first hop on a filtered relationship with the same
+half-row estimate as a comparison if its type occurs only once. Later expansions still visit all
+their neighbours, so the estimate gives them no discount. A first hop can use
+[`ScanFilteredEdges`](#scanfilterededges) to filter before producing endpoint pairs. Multiple bounds on the
+same relationship count once. The estimate does not model property lookup costs or the actual fraction of rows that pass.
 
 Two related rewrites run first. A `WHERE` conjunct `v.id = <literal or $parameter>` on a node of a non-optional
 `MATCH` moves into `v`'s inline properties, so `WHERE v.id = $id` and `{id: $id}` plan the same way. Consecutive

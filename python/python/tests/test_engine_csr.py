@@ -40,6 +40,93 @@ def test_hop_returns_requested_relationship_endpoint(pattern, field, expected):
 
 
 @pytest.mark.parametrize("lazy", [False, True])
+def test_filtered_middle_relationship(tmp_path, lazy):
+    config = (
+        GraphConfig.builder()
+        .node_table("Person", "id")
+        .rel_table("R", "Person", "Person", "src", "dst")
+        .rel_table("S", "Person", "Person", "src", "dst")
+        .build()
+    )
+    # Parallel matches, a null property, and missing nodes on both ends. S also
+    # references the missing ids so later hops cannot mask a dropped id check.
+    tables = {
+        "Person": pa.table(
+            {"id": [1, 2, 3], "name": ["A", None, "C"], "rank": [2, 4, 6]},
+            schema=pa.schema(
+                [
+                    ("id", pa.int64()),
+                    ("name", pa.string()),
+                    pa.field("rank", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        "R": pa.table(
+            {
+                "src": [1, 1, 1, 2, 3, 4, 1],
+                "dst": [2, 2, 3, 1, 1, 2, 4],
+                "weight": [1, 1, 3, 2, None, 1, 1],
+            }
+        ),
+        "S": pa.table({"src": [1, 2, 3, 4, 2, 3], "dst": [2, 3, 1, 1, 4, 2]}),
+    }
+    if lazy:
+        tables = {k: lance.write_dataset(v, tmp_path / k) for k, v in tables.items()}
+    csr = CypherEngine(config, tables, use_csr=True)
+    join = CypherEngine(config, tables)
+    for hop in ("-[r:R]->", "<-[r:R]-"):
+        pattern = f"MATCH (a:Person)-[:S]->(b:Person){hop}(c:Person)-[:S]->(d:Person)"
+        query = (
+            f"{pattern} WHERE r.weight < $limit "
+            "RETURN a.id, b.name, r.src, r.dst, r.weight, c.name, d.id"
+        )
+        for limit in (2, 4, 0):
+            params = {"limit": limit}
+            result = csr.execute(query, params)
+            assert rows(result) == rows(join.execute(query, params))
+            if limit == 2:
+                assert result.num_rows == 2
+        count = f"{pattern} WHERE r.weight < 2 RETURN count(*) AS n"
+        assert csr.execute(count).to_pylist() == [{"n": 2}]
+        plan = csr.explain(count)
+        assert "NodeLookupExec: key=r__" in plan
+        assert plan.count("CsrExpandExec") == 2
+        window = count.replace("r.weight < 2", "r.weight > 0 AND r.weight < 2")
+        assert csr.execute(window).to_pylist() == [{"n": 2}]
+        assert "NodeLookupExec: key=r__" in csr.explain(window)
+        projected = window.replace("count(*) AS n", "b.name, c.name")
+        assert rows(csr.execute(projected)) == rows(join.execute(projected))
+        projection = csr.explain(projected)
+        assert "NodeLookupExec: key=r__" in projection
+        for line in projection.splitlines():
+            if "NodeLookupExec:" in line:
+                assert "__rank" not in line
+        grouped = window.replace("count(*) AS n", "b.rank, count(*) AS n")
+        assert rows(csr.execute(grouped)) == rows(join.execute(grouped))
+        # A count only checks ids. It must not fetch either name.
+        lookups = [line for line in plan.splitlines() if "NodeLookupExec:" in line]
+        assert len(lookups) == 2
+        assert all("__name" not in line for line in lookups)
+
+    for pattern in (
+        "(b:Person {id: 2})-[r:R]->(c:Person)-[:S]->(d:Person)",
+        "(b:Person)-[r:R]-(c:Person)-[:S]->(d:Person)",
+        "(b:Person)-[r:R]->(b)-[:S]->(d:Person)",
+    ):
+        query = f"MATCH {pattern} WHERE r.weight < 3 RETURN b.id, d.id"
+        assert rows(csr.execute(query)) == rows(join.execute(query))
+
+    # Repeated R needs the physical edge id. Each parallel edge may pair with
+    # its sibling but never with itself.
+    repeated = (
+        "MATCH (a:Person)-[r:R]->(b:Person)<-[:R]-(a) "
+        "WHERE r.weight < 2 RETURN count(*) AS n"
+    )
+    assert csr.execute(repeated).to_pylist() == [{"n": 2}]
+    assert rows(csr.execute(repeated)) == rows(join.execute(repeated))
+
+
+@pytest.mark.parametrize("lazy", [False, True])
 def test_grouped_two_hop_counts(tmp_path, lazy):
     config = (
         GraphConfig.builder()
@@ -268,7 +355,14 @@ def test_csr_operator_used_only_for_supported_shapes(datasets):
     filtered = (
         "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2002 RETURN b.age"
     )
-    assert "edge_filter=" in csr.explain(filtered)
+    for projection in ("a.name", "b.age", "a.name, b.name"):
+        query = filtered.replace("b.age", projection)
+        assert "edge_filter=" in csr.explain(query)
+        assert rows(csr.execute(query)) == rows(join.execute(query))
+    ids = filtered.replace("b.age", "a.id, b.id")
+    assert "NodeLookupExec: key=r__dst" in csr.explain(ids)
+    bounded = ids.replace("WHERE", "WHERE a.age > 20 AND")
+    assert "edge_filter=" in csr.explain(bounded)
     inline = "MATCH (a:Person)-[r:KNOWS {since: 2001}]->(b:Person) RETURN b.id"
     assert "CsrExpand" not in csr.explain(inline)
 
@@ -306,12 +400,13 @@ def test_relationship_filter_over_many_batches(tmp_path, lazy):
     datasets = {"Person": people, "KNOWS": knows}
     csr = CypherEngine(CONFIG, datasets, use_csr=True)
     join = CypherEngine(CONFIG, datasets)
+    # A source predicate keeps these on the CSR path. Every age is non-negative.
     for query in [
-        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since > 2020 "
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.age >= 0 AND r.since > 2020 "
         "RETURN a.id, b.age, r.since",
         "MATCH (a:Person)<-[r:KNOWS]-(b:Person) WHERE r.since < 1995 AND a.age > 40 "
         "RETURN a.id, b.id",
-        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since = 2001 "
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.age >= 0 AND r.since = 2001 "
         "RETURN count(b.age) AS n",
     ]:
         assert "edge_filter=" in csr.explain(query)
@@ -364,9 +459,10 @@ def test_filtered_hop_scans_the_edge_table(tmp_path, arrow):
                 f"UNION MATCH {hop} WHERE r.since < $y RETURN p.id",
                 True,
             ),
-            # A node property, a node filter or no relationship filter keeps the hop.
+            # Reading a node property or filtering on a node keeps the single hop.
             ("r.since >= $y RETURN p.age, r.since", False),
             ("r.since >= $y RETURN c.name, r.since", False),
+            ("r.since >= $y AND r.since < 6 RETURN p.age, c.name", False),
             ("r.since >= $y AND p.age > 25 RETURN r.since", False),
             ("r.since >= $y AND c.name = 'y' RETURN r.since", False),
             ("p.id > 0 AND r.since >= $y RETURN r.since", False),

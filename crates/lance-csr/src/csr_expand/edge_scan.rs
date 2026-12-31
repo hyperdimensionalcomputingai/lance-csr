@@ -10,7 +10,7 @@ use super::*;
 
 /// Optimizer rule: replace such a [`CsrExpandNode`] with the filtered relationship scan
 /// it carries. Runs after [`PruneCsrTargetColumns`], when the hop's output holds only the
-/// columns the query reads: a node property among them is not in the scan, so the hop stays.
+/// columns the query reads. The next pruning pass trims the scan's endpoint lookups.
 #[derive(Debug, Default)]
 pub struct ScanFilteredEdges;
 

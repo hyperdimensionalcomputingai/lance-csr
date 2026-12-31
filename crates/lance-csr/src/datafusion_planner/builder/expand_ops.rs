@@ -254,6 +254,7 @@ impl DataFusionPlanner {
                     direction,
                     source_variable,
                     target,
+                    ctx.analysis.relationship_instances.len() > 1,
                 )?,
             _ => None,
         };
@@ -499,7 +500,7 @@ impl DataFusionPlanner {
             .map_err(|e| self.plan_error("Failed to plan bound relationship", e))
     }
 
-    /// The relationship table's rows whose two ends exist, with the ends' ids: a directed
+    /// The relationship table's rows whose two ends exist, with their node properties: a directed
     /// hop from every node of a label, read edge by edge. `None` for any other `input`.
     #[allow(clippy::too_many_arguments)]
     fn build_edge_scan(
@@ -511,6 +512,7 @@ impl DataFusionPlanner {
         direction: &RelationshipDirection,
         source_variable: &str,
         target: &crate::csr_expand::TargetLookup,
+        multi_hop: bool,
     ) -> Result<Option<LogicalPlan>> {
         let source_rows = match input {
             LogicalOperator::ScanByLabel {
@@ -540,14 +542,22 @@ impl DataFusionPlanner {
             None,
         )?;
         for ((variable, rows), key) in ends.into_iter().zip(keys) {
-            let id = rows.id_name();
-            let id_column = qualify_column(variable, id);
+            let id_column = qualify_column(variable, rows.id_name());
+            // On a single hop, keep the sequential node read for properties.
+            // ScanFilteredEdges only picks this plan if it covers every output.
+            let wanted = rows
+                .schema()
+                .fields()
+                .iter()
+                .filter(|f| multi_hop || f.name() == rows.id_name())
+                .map(|f| (qualify_column(variable, f.name()), f.name().clone()))
+                .collect::<Vec<_>>();
             let lookup = crate::csr_expand::NodeLookupNode::try_new(
                 plan,
                 qualify_column(&rel_instance.alias, key),
                 variable.to_string(),
                 rows.clone(),
-                &[(id_column.clone(), id.to_string())],
+                &wanted,
             )?;
             plan = LogicalPlanBuilder::from(LogicalPlan::Extension(
                 datafusion::logical_expr::Extension {

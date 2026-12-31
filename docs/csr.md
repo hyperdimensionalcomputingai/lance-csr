@@ -211,8 +211,8 @@ state scales with the hop limit, though branching graphs can still produce many 
 
 ### Relationship variables { #relationship-variables }
 
-A single hop that binds a relationship variable, such as
-`MATCH (a)-[k:KNOWS]->(b) WHERE k.since > 2020 RETURN b.name`, stays on the CSR. Each adjacency entry stores its
+A relationship variable lets you read edge properties during a CSR expansion. For example,
+`MATCH (a:Person {id: 1})-[k:KNOWS]->(b) WHERE k.since > 2020 RETURN b.name` expands from person 1. Each adjacency entry stores its
 edge row address, so the expansion fetches only the columns of `k` that the query uses (`edge=k[k__since]` in
 `explain()`), keeping parallel edges distinct.
 
@@ -222,9 +222,11 @@ scattered row takes to a sequential read for fixed-width columns (up to 256 MiB)
 (strings, lists, embeddings) and in-memory PyArrow tables always gather by position. See
 [Performance details](internals/operators.md#performance-details) for exact thresholds.
 
-When a hop starts from every node of a label, filters only on `k` and reads no node property except the ids, as in
-`MATCH (a)-[k:KNOWS]->(b) WHERE k.since > 2020 RETURN a.id, count(*)`, the engine scans the relationship table with
-that filter instead of expanding (see [`ScanFilteredEdges`](internals/optimizer.md#scanfilterededges)).
+When a directed hop starts from every node of a label and filters only on `k`, the engine can scan the
+relationship table first. For example, `MATCH (a)-[k:KNOWS]->(b) WHERE k.since > 2020 RETURN a.id, b.id`
+only needs the node indexes. Returning `b.name` instead keeps this single hop on the CSR.
+For a longer pattern, the first hop can also fetch node properties after filtering the relationships
+(see [`ScanFilteredEdges`](internals/optimizer.md#scanfilterededges)).
 
 !!! note "Large hops on lazily read tables"
 
