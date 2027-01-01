@@ -108,12 +108,27 @@ def public_api(
     assert_type(sql.sql(), str)
     assert_type(sql.execute(datasets), Table)
     assert_type(sql.explain(datasets), str)
-    assert_type(SqlEngine(datasets).execute(sql.sql()), Table)
+    sql_engine = SqlEngine(datasets)
+    assert_type(sql_engine.execute(sql.sql()), Table)
+    from lance_csr import CancellationToken
+
+    token = CancellationToken()
+    assert_type(token.is_cancelled, bool)
+    assert_type(token.cancel(), None)
+    assert_type(
+        engine.execute_batches(query, timeout=10.0, cancel=token), RecordBatchReader
+    )
+    assert_type(
+        sql_engine.execute_batches(sql.sql(), timeout=10.0, cancel=token),
+        RecordBatchReader,
+    )
 
     # Rejected calls are checked too: removing a type restriction makes these unused.
     CypherEngine(config, datasets, target_partitions="1")  # pyright: ignore[reportArgumentType]
     CypherEngine(config, datasets, False, 1)  # pyright: ignore[reportCallIssue]
     engine.execute(query, {"id": object()})  # pyright: ignore[reportArgumentType]
+    engine.execute_batches(query, None, None, token)  # pyright: ignore[reportCallIssue]
     vector.top_k("5")  # pyright: ignore[reportArgumentType]
     one.with_parameter("ids", {1, 2})  # pyright: ignore[reportArgumentType]
     namespace.base_uri = "elsewhere"  # pyright: ignore[reportAttributeAccessIssue]
+    token.is_cancelled = True  # pyright: ignore[reportAttributeAccessIssue]
