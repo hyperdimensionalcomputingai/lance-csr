@@ -198,6 +198,57 @@ hops (filters, aggregates, sorts) is still planned by DataFusion.
 
     Store such IDs as integers, or map them to integers when writing the tables, to get the CSR for that type.
 
+### Keeping string business IDs { #keeping-string-business-ids }
+
+Applications often expose string IDs in query parameters and returned rows. You can keep those strings in your
+public API while using integer CSR keys internally by maintaining separate derived tables:
+
+- Assign each unique string ID a monotonic `int64` key in an explicit mapping table stored alongside your data.
+  Avoid physical row positions (which shift after rewrites, compaction, or reordering) and unchecked hashes (which
+  can collide silently).
+- Validate node IDs and relationship endpoints explicitly during ingestion: reject nulls, duplicate node keys, and
+  missing endpoints. On append, keep existing keys intact and assign higher keys only to new IDs.
+- Keep the original string ID column on each node table so queries filter by string parameters and return string
+  values directly. Store only the integer keys on the derived relationship table.
+
+See `examples/string_id_csr.py` for a runnable walkthrough using Unicode IDs, repeat edges, stability checks across
+reordered inputs and appends, error cases, and `explain()` verification (run it with
+`uv run --with lance-csr python examples/string_id_csr.py`).
+
+To measure the tradeoff on a larger synthetic fixture (50,000 documents, 20,000 entities, and 500,000 mentions with
+Unicode IDs and repeat edges), run `python/benchmarks/string_id_csr.py`. In one run on this repository's Linux
+benchmark machine (`lance-csr` 0.21.0, `pylance` 15.0.0, `pyarrow` 27.0.0, fresh subprocess per mode, 9 warm
+repeats, exact multiset equality verified across all four modes):
+
+- **Preparation cost:** 1.22 s to validate IDs, build the explicit maps, and materialize derived Arrow tables;
+  0.14 s to write the derived Lance datasets and mapping tables.
+- **Storage:** original string-key tables take 25.5 MiB in Arrow (10.6 MiB on disk in Lance). Derived tables take
+  12.7 MiB in Arrow (3.8 MiB in Lance), plus 2.0 MiB in Arrow (0.75 MiB in Lance) for the mapping tables. Keeping
+  both copies adds 14.7 MiB in Arrow and 4.6 MiB in Lance, though the derived `MENTIONS` edge table itself shrinks
+  from 24.0 MB to 10.0 MB in Arrow (9.9 MB to 2.6 MB in Lance).
+
+| Mode | Startup | Startup RSS (`VmRSS`) | Anchored lookup (15 rows) | 2-hop co-occurrence (285 rows) | Broad aggregation (20,000 rows) |
+| --- | --- | --- | --- | --- | --- |
+| Arrow, string-key joins | 16.6 ms | 280.8 MiB | 6.8 ms | 17.4 ms | 98.4 ms |
+| Arrow, integer-key CSR | 263.5 ms | 277.7 MiB | 1.5 ms | 2.8 ms | 17.0 ms |
+| Lance (lazy), string-key joins | 9.3 ms | 219.4 MiB | 77.4 ms | 96.5 ms | 121.3 ms |
+| Lance (lazy), integer-key CSR | 91.7 ms | 249.3 MiB | 5.0 ms | 6.0 ms | 18.7 ms |
+
+All three queries use `HashJoinExec` on the string-key tables and `CsrExpandExec` on the derived integer-key tables.
+On this fixture, CSR cuts anchored lookup latency by 4.4x in Arrow and 15.4x in lazy Lance, and two-hop
+co-occurrence latency by 6.2x in Arrow and 16.2x in lazy Lance.
+
+**When original string-key joins are simpler or faster:**
+
+- **One-shot or infrequent queries:** if you run only a handful of queries per dataset snapshot, the preparation and
+  CSR build time (1.22 s + ~0.1–0.26 s startup) outweighs the per-query savings.
+- **High write churn:** constantly appending or rewriting tables requires maintaining the durable mapping table and
+  derived edge table in sync with every write batch.
+- **Pure node lookups or broad property scans:** queries without hops do not use the CSR, and whole-graph scans
+  that fetch many node or edge properties on lazy Lance can favor sequential scans over scattered row takes.
+- **Tight memory limits:** keeping the CSR and node indexes resident in memory adds ~30 MiB on top of the lazy Lance
+  baseline in this fixture (and grows with edge count).
+
 ### Variable-length traversal { #variable-length-traversal }
 
 Eligible variable-length paths run as one `CsrExpandExec` (`iterative hops=...`) instead of unrolling a separate

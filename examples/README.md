@@ -41,6 +41,13 @@ uv run --with lance-csr python examples/kg_traversal.py
 uv run --with lance-csr python examples/lance_snapshots.py
 ```
 
+- `string_id_csr.py`: keep string business IDs in queries and results while building stable integer keys for
+  CSR traversal, with Unicode IDs, repeat edges, validation errors, and `explain()` checks.
+
+```bash
+uv run --with lance-csr python examples/string_id_csr.py
+```
+
 - `graph_algorithms.py`: export the graph as CSR arrays, run PageRank and connected components with
   [icebug](https://github.com/Ladybug-Memory/icebug) (on macOS, `brew install libomp` first), and write the
   results back to the Lance node table as columns.
