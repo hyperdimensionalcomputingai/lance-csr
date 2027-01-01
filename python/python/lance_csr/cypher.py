@@ -116,10 +116,10 @@ class CypherEngine:
     ------
     ValueError
         If `datasets` is empty, a configured key or endpoint column is missing, a Lance
-        dataset was opened through a namespace client and can't be reopened by URI,
-        `target_partitions` is outside 1 to 1024, `persist_csr` isn't `True`, `False`
-        or `"load"`, or it is set without `use_csr`, or a `DirNamespace` dataset
-        can't be opened (the message names the table and its URI).
+        dataset was opened with unsupported `_base_store_params` or a namespace client
+        without a valid `_table_id`, `target_partitions` is outside 1 to 1024,
+        `persist_csr` isn't `True`, `False` or `"load"`, or it is set without `use_csr`,
+        or a namespace dataset can't be opened (the error names the table).
     TypeError
         If `config` isn't a `GraphConfig`, `datasets` isn't a dict or a
         `DirNamespace`, a dataset has an unsupported type, or

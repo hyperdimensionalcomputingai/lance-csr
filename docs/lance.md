@@ -168,10 +168,21 @@ engine.checkout_latest()      # the engine sees the new version
 !!! failure "Not supported"
 
     - **LanceDB Cloud**: remote tables have no `to_lance()`.
-    - **Tables opened through a namespace connection**, whose credentials are vended at runtime. The engine
-      can only reopen a dataset by URI and storage options, so it raises `ValueError` rather than read with
-      the wrong identity.
+    - **Datasets opened with `_base_store_params`**: `pylance` does not expose runtime-only per-base
+      `ObjectStoreParams` or a Rust `Dataset` / DataFusion table-provider capsule across the Python/Rust
+      boundary, so the engine raises `ValueError` rather than reopen by URI and lose those parameters.
     - Object-store tables (S3 and similar) have not been tested.
+
+!!! note "Namespace-opened `lance.dataset(...)` handles"
+
+    Tables opened with `lance.dataset(namespace_client=..., table_id=...)` are read **lazily** in both
+    `CypherEngine` and `SqlEngine`, without calling `to_table()`. Because `pylance` does not expose the
+    underlying Rust `Dataset` handle to other extensions, the engine bridges the Python `namespace_client`
+    into Rust, pins to the dataset's version, attaches a `LanceNamespaceStorageOptionsProvider` so
+    expiring credentials refresh during scans, and re-describes the table on `checkout_latest()`. Each
+    wrapper uses an isolated namespace ID so separate callers never share a cached object store. Access
+    denials and failed credential refreshes fail closed with an error instead of falling back to ambient
+    credentials or in-memory materialization. Keep `persist_csr=False` with read-only credentials.
 
 ## Compaction and old versions
 

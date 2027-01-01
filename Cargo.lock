@@ -3965,6 +3965,7 @@ dependencies = [
  "lance",
  "lance-arrow",
  "lance-datafusion",
+ "lance-io",
  "lance-linalg",
  "lance-namespace",
  "lance-table",

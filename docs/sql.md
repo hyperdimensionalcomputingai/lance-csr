@@ -73,9 +73,13 @@ print(friends.to_pylist())
 same rules as [`CypherEngine`](running-queries.md#repeated-queries). Only read queries run: `CREATE`, `INSERT`,
 `COPY` and `SET` raise `ValueError`, as does a `$name` with no value.
 
-A Lance dataset opened through a namespace cannot be reopened by URI. Without a `config`, `SqlEngine` reads it
-into memory (just as `SqlQuery` does for every dataset); with a `config`, it raises `ValueError`, matching
-`CypherEngine`. The SQL dialect is DataFusion's; see the
+A Lance dataset opened through `lance.dataset(namespace_client=..., table_id=...)` is scanned lazily,
+pinned to its version, with credentials refreshed through the namespace client during scans and on
+`checkout_latest()`, whether or not a `config` is passed. Access denials, expired credentials, and
+unsupported `_base_store_params` raise an error instead of silently calling `to_table()` or falling back
+to ambient credentials. Existing Arrow inputs (`pyarrow.Table`, `RecordBatch`, `RecordBatchReader`, and
+objects implementing `to_table()` that are not `lance.LanceDataset`) continue to be read into memory as
+before. The SQL dialect is DataFusion's; see the
 [DataFusion SQL reference](https://datafusion.apache.org/user-guide/sql/index.html) for what it supports.
 
 ### Token matching with `contains_tokens`
