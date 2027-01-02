@@ -31,6 +31,111 @@ static NEXT_SCOPED_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 const EXPIRES_AT_MILLIS_KEY: &str = "expires_at_millis";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloudScheme {
+    Aws,
+    Azure,
+    Gcp,
+}
+
+fn cloud_scheme(uri: &str) -> Option<CloudScheme> {
+    let (scheme, _) = uri.split_once("://")?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "s3" | "s3a" | "s3n" | "s3+ddb" => Some(CloudScheme::Aws),
+        "az" | "abfs" | "abfss" => Some(CloudScheme::Azure),
+        "gs" | "gcs" => Some(CloudScheme::Gcp),
+        _ => None,
+    }
+}
+
+fn has_non_empty(opts: &HashMap<String, String>, keys: &[&str]) -> bool {
+    opts.iter().any(|(k, v)| {
+        !v.trim().is_empty() && keys.iter().any(|wanted| k.eq_ignore_ascii_case(wanted))
+    })
+}
+
+fn has_explicit_non_vended_auth(scheme: CloudScheme, opts: &HashMap<String, String>) -> bool {
+    let is_true = |keys: &[&str]| {
+        opts.iter().any(|(k, v)| {
+            keys.iter().any(|wanted| k.eq_ignore_ascii_case(wanted))
+                && v.trim().eq_ignore_ascii_case("true")
+        })
+    };
+    match scheme {
+        CloudScheme::Aws => {
+            is_true(&["aws_skip_signature", "skip_signature"])
+                || opts.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("aws_provider_scheme")
+                        && matches!(v.trim().to_ascii_lowercase().as_str(), "ecs" | "irsa")
+                })
+        }
+        CloudScheme::Azure => is_true(&["azure_skip_signature", "skip_signature"]),
+        CloudScheme::Gcp => is_true(&["google_skip_signature", "skip_signature"]),
+    }
+}
+
+/// Match Lance 15's dynamic cloud credential requirements so a remote namespace response
+/// without usable credentials fails closed instead of falling back to ambient credentials.
+fn has_usable_cloud_credentials(scheme: CloudScheme, opts: &HashMap<String, String>) -> bool {
+    match scheme {
+        CloudScheme::Aws => {
+            has_non_empty(opts, &["aws_access_key_id", "access_key_id"])
+                && has_non_empty(opts, &["aws_secret_access_key", "secret_access_key"])
+        }
+        CloudScheme::Azure => has_non_empty(
+            opts,
+            &[
+                "azure_storage_sas_token",
+                "azure_storage_sas_key",
+                "sas_token",
+                "sas_key",
+                "azure_storage_token",
+                "bearer_token",
+                "token",
+                "azure_storage_account_key",
+                "azure_storage_access_key",
+                "azure_storage_master_key",
+                "access_key",
+                "master_key",
+                "account_key",
+                "azure_client_secret",
+            ],
+        ),
+        CloudScheme::Gcp => has_non_empty(
+            opts,
+            &[
+                "google_storage_token",
+                "google_service_account",
+                "google_service_account_key",
+                "google_service_account_path",
+                "service_account",
+                "service_account_key",
+                "google_application_credentials",
+            ],
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonVendingKind {
+    None,
+    /// `lance_csr::DirNamespace`: always static/non-vending (may hold static region/endpoint).
+    Dir,
+    /// Lance's `DirectoryNamespace`: non-vending only when unmanaged and returning `storage_options = None`.
+    Directory,
+}
+
+fn non_vending_kind(namespace: &dyn LanceNamespace) -> NonVendingKind {
+    let id = namespace.namespace_id();
+    if id.starts_with("DirNamespace { ") {
+        NonVendingKind::Dir
+    } else if id.starts_with("DirectoryNamespace { ") {
+        NonVendingKind::Directory
+    } else {
+        NonVendingKind::None
+    }
+}
+
 #[derive(Clone)]
 struct CapturedDescribe {
     location: String,
@@ -39,14 +144,17 @@ struct CapturedDescribe {
 }
 
 /// Per-open namespace wrapper that gives each dataset open a unique opaque `namespace_id()`
-/// (preventing cross-caller `ObjectStore` cache sharing in Lance) and lets
+/// (preventing cross-caller `ObjectStore` cache sharing in Lance), lets
 /// `DatasetBuilder::from_namespace` perform a single `describe_table` call while still
-/// capturing `location`, `version` and `storage_options` for version pinning and refresh.
+/// capturing `location`, `version` and `storage_options`, and refuses silent fallback to
+/// ambient cloud credentials on initial open and renewal.
 struct ScopedNamespace {
     inner: Arc<dyn LanceNamespace>,
     scoped_id: String,
+    non_vending: NonVendingKind,
     initial_version: Option<i64>,
     initial_done: AtomicBool,
+    expected_cloud_scheme: Mutex<Option<CloudScheme>>,
     captured: Mutex<Option<CapturedDescribe>>,
 }
 
@@ -61,11 +169,14 @@ impl fmt::Debug for ScopedNamespace {
 impl ScopedNamespace {
     fn new(inner: Arc<dyn LanceNamespace>, initial_version: Option<i64>) -> Self {
         let id = NEXT_SCOPED_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed);
+        let non_vending = non_vending_kind(inner.as_ref());
         Self {
             inner,
             scoped_id: format!("lance-csr-open-{id:x}"),
+            non_vending,
             initial_version,
             initial_done: AtomicBool::new(false),
+            expected_cloud_scheme: Mutex::new(None),
             captured: Mutex::new(None),
         }
     }
@@ -93,15 +204,82 @@ impl LanceNamespace for ScopedNamespace {
         if is_initial && request.version.is_none() {
             request.version = self.initial_version;
         }
-        let response = self.inner.describe_table(request).await?;
+        let mut response = self.inner.describe_table(request).await?;
         if is_initial {
             if let Some(location) = response.location.clone() {
+                let raw_storage_options = response.storage_options.clone().unwrap_or_default();
+                if let Some(scheme) = cloud_scheme(&location) {
+                    let managed = response.managed_versioning == Some(true);
+                    let allow_ambient = !managed
+                        && match self.non_vending {
+                            NonVendingKind::Dir => true,
+                            NonVendingKind::Directory => response.storage_options.is_none(),
+                            NonVendingKind::None => false,
+                        };
+                    if !allow_ambient {
+                        let opts = response.storage_options.as_mut();
+                        let explicit_non_vended = opts
+                            .as_deref()
+                            .is_some_and(|o| has_explicit_non_vended_auth(scheme, o));
+                        if !explicit_non_vended {
+                            let usable = opts
+                                .as_deref()
+                                .is_some_and(|o| has_usable_cloud_credentials(scheme, o));
+                            if !usable {
+                                return Err(lance_namespace::NamespaceError::Unauthenticated {
+                                    message: "Namespace did not vend usable credentials for \
+                                              remote table location; refusing ambient fallback"
+                                        .to_string(),
+                                }
+                                .into());
+                            }
+                            *self
+                                .expected_cloud_scheme
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(scheme);
+                            // Defense in depth: pin AWS to token credentials so Lance cannot
+                            // fall through to DefaultCredentialsChain.
+                            if scheme == CloudScheme::Aws {
+                                if let Some(opts_mut) = response.storage_options.as_mut() {
+                                    if !opts_mut
+                                        .keys()
+                                        .any(|k| k.eq_ignore_ascii_case("aws_provider_scheme"))
+                                    {
+                                        opts_mut.insert(
+                                            "aws_provider_scheme".to_string(),
+                                            "token".to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let captured = CapturedDescribe {
                     location,
                     version: response.version,
-                    storage_options: response.storage_options.clone().unwrap_or_default(),
+                    storage_options: raw_storage_options,
                 };
                 *self.captured.lock().unwrap_or_else(PoisonError::into_inner) = Some(captured);
+            }
+        } else {
+            let expected_scheme = *self
+                .expected_cloud_scheme
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(scheme) = expected_scheme {
+                let valid_renewal = response.storage_options.as_ref().is_some_and(|opts| {
+                    has_usable_cloud_credentials(scheme, opts)
+                        || has_explicit_non_vended_auth(scheme, opts)
+                });
+                if !valid_renewal {
+                    return Err(lance_namespace::NamespaceError::Unauthenticated {
+                        message: "Namespace credential renewal did not return usable credentials; \
+                                  refusing stale or ambient fallback"
+                            .to_string(),
+                    }
+                    .into());
+                }
             }
         }
         Ok(response)

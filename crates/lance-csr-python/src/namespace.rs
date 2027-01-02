@@ -73,7 +73,18 @@ impl PyLanceNamespace {
             ));
         }
         let instance = NEXT_NAMESPACE_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let namespace_id = format!("python-namespace-{instance:x}");
+        // Preserve recognition of Lance's built-in non-vending DirectoryNamespace while
+        // keeping every open isolated via Rust's ScopedNamespace wrapper.
+        let is_builtin_dir = namespace
+            .get_type()
+            .name()
+            .ok()
+            .is_some_and(|n| n == "DirectoryNamespace");
+        let namespace_id = if is_builtin_dir {
+            format!("DirectoryNamespace {{ python-{instance:x} }}")
+        } else {
+            format!("python-namespace-{instance:x}")
+        };
         Ok(Self {
             inner: Arc::new(namespace.clone().unbind()),
             namespace_id,

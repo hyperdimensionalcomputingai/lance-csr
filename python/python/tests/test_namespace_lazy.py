@@ -333,7 +333,6 @@ class InstrumentedS3Server:
             "aws_access_key_id": access_key,
             "aws_secret_access_key": secret_key,
             "aws_session_token": token,
-            "aws_provider_scheme": "token",
         }
         if expires_at_ms is not None:
             opts["expires_at_millis"] = str(expires_at_ms)
@@ -714,7 +713,7 @@ def test_construction_is_lazy_and_matches_uri_results(wide_graph, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_s3_grant_renewal_isolation_and_redaction(tmp_path):
+def test_s3_grant_renewal_isolation_and_redaction(tmp_path, monkeypatch):
     person_path = tmp_path / "person.lance"
     payload = "p" * 256
     for frag in range(6):
@@ -874,6 +873,93 @@ def test_s3_grant_renewal_isolation_and_redaction(tmp_path):
         assert secret_tok not in err_msg
         assert "X-Amz-Signature" not in err_msg
         assert raw_body not in err_msg
+
+        # Ambient credential fallback regression (no forced aws_provider_scheme=token):
+        # Set valid synthetic ambient AWS credentials accepted by the loopback S3.
+        s3.add_grant("AKIA_AMBIENT", "tok-ambient")
+        endpoint_only = {
+            "aws_endpoint": s3.endpoint,
+            "aws_allow_http": "true",
+            "aws_region": "us-east-1",
+            "aws_virtual_hosted_style_request": "false",
+        }
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA_AMBIENT")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-ambient")
+        monkeypatch.setenv("AWS_SESSION_TOKEN", "tok-ambient")
+        monkeypatch.setenv("AWS_ENDPOINT", s3.endpoint)
+        monkeypatch.setenv("AWS_ALLOW_HTTP", "true")
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "false")
+
+        # Control: URI-based open still works with ambient credentials.
+        s3.reset_reads()
+        uri_ds = lance.dataset(s3.s3_uri("person.lance"), storage_options=endpoint_only)
+        uri_sql = SqlEngine({"person": uri_ds})
+        assert (
+            uri_sql.execute("SELECT sum(age) AS total FROM person").to_pylist()[0][
+                "total"
+            ]
+            > 0
+        )
+        assert "tok-ambient" in s3.tokens_seen()
+
+        # Initial open: vending namespace returning successful DescribeTable without
+        # usable credentials (both endpoint_only and None) fails closed without ambient.
+        for no_cred_opts in (endpoint_only, None):
+            s3.reset_reads()
+            ns_no_creds = ManagedCatalogNamespace(
+                {
+                    ("person",): {
+                        "location": s3.s3_uri("person.lance"),
+                        "storage_options": no_cred_opts,
+                    }
+                },
+                ns_id="vending-no-creds",
+            )
+            ds_no_creds = lance.dataset(
+                namespace_client=ns_no_creds, table_id=["person"]
+            )
+            s3.reset_reads()
+            with pytest.raises((ValueError, RuntimeError)):
+                SqlEngine({"person": ds_no_creds})
+            assert "tok-ambient" not in s3.tokens_seen()
+
+        # Renewal: returning a successful DescribeTable without usable credentials
+        # (endpoint_only and None) fails closed without using ambient or stale creds.
+        for label, empty_renewal_opts in (
+            ("endpoint_only", endpoint_only),
+            ("none", None),
+        ):
+            exp_r = int(time.time() * 1000) + 400
+            tok_name = f"tok-py-renew-empty-{label}"
+            s3.add_grant("AKIA_PY_R", tok_name, expires_at_ms=exp_r)
+            renew_opts: list[dict[str, str] | None] = [
+                s3.storage_options(
+                    "AKIA_PY_R",
+                    "sec-py-r",
+                    tok_name,
+                    expires_at_ms=exp_r,
+                    refresh_offset_ms=200,
+                )
+            ]
+            ns_r = ManagedCatalogNamespace(
+                {
+                    ("person",): {
+                        "location": s3.s3_uri("person.lance"),
+                        "options_fn": lambda _opts=renew_opts: _opts[0],
+                    }
+                },
+                ns_id="vending-renew-empty",
+            )
+            ds_r = lance.dataset(namespace_client=ns_r, table_id=["person"])
+            sql_r = SqlEngine({"person": ds_r})
+            renew_opts[0] = empty_renewal_opts
+            time.sleep(0.5)
+            s3.revoke_token(tok_name)
+            s3.reset_reads()
+            with pytest.raises((ValueError, RuntimeError)):
+                sql_r.execute("SELECT sum(age) AS total FROM person")
+            assert "tok-ambient" not in s3.tokens_seen()
 
 
 # ---------------------------------------------------------------------------

@@ -458,7 +458,6 @@ impl TestS3Server {
             ("aws_access_key_id".to_string(), access_key.to_string()),
             ("aws_secret_access_key".to_string(), secret_key.to_string()),
             ("aws_session_token".to_string(), token.to_string()),
-            ("aws_provider_scheme".to_string(), "token".to_string()),
         ]);
         if let Some(exp) = expires_at_ms {
             opts.insert("expires_at_millis".to_string(), exp.to_string());
@@ -1361,29 +1360,172 @@ async fn s3_grant_renewal_during_stream_caller_isolation_and_redaction() {
     assert!(server.rejected_count() > 0);
     assert!(!err_b.to_string().contains("secret-b"));
 
-    // Absent credentials with token scheme fails closed without falling back to ambient access.
-    let ns_absent = Arc::new(RotatingGrantNamespace {
+    // Ambient credential fallback regression (no forced aws_provider_scheme=token):
+    // Configure valid synthetic ambient AWS credentials accepted by the loopback S3 server.
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(k, v)| {
+                    let prev = std::env::var(k).ok();
+                    std::env::set_var(k, v);
+                    (*k, prev)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    server.add_grant("AKIA_AMBIENT", "tok-ambient", None);
+    let endpoint_only = HashMap::from([
+        ("aws_endpoint".to_string(), server.endpoint.clone()),
+        ("aws_allow_http".to_string(), "true".to_string()),
+        ("aws_region".to_string(), "us-east-1".to_string()),
+        (
+            "aws_virtual_hosted_style_request".to_string(),
+            "false".to_string(),
+        ),
+    ]);
+    let _ambient_env = EnvGuard::set(&[
+        ("AWS_ACCESS_KEY_ID", "AKIA_AMBIENT"),
+        ("AWS_SECRET_ACCESS_KEY", "secret-ambient"),
+        ("AWS_SESSION_TOKEN", "tok-ambient"),
+        ("AWS_ENDPOINT", &server.endpoint),
+        ("AWS_ALLOW_HTTP", "true"),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "false"),
+    ]);
+
+    // Control 1: URI-based open still works with ambient credentials.
+    server.reset_reads();
+    let uri_ambient =
+        EngineSource::open_lance(server.s3_uri("person.lance"), None, endpoint_only.clone())
+            .await
+            .expect("URI open must keep working with ambient AWS credentials");
+    let uri_sql = SqlEngine::new(HashMap::from([("person".to_string(), uri_ambient)]))
+        .await
+        .unwrap();
+    let _ = uri_sql
+        .execute("SELECT sum(age) AS total FROM person", HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        server.tokens_seen().iter().any(|t| t == "tok-ambient"),
+        "URI open should have exercised synthetic ambient credentials"
+    );
+
+    // Control 2: Legitimate non-vending DirNamespace still works with ambient credentials.
+    server.reset_reads();
+    let dir_cfg = GraphConfig::builder()
+        .node_table("person", "id")
+        .build()
+        .unwrap();
+    let dir_ns = Arc::new(
+        lance_csr::DirNamespace::new(server.s3_uri("")).with_storage_options(endpoint_only.clone()),
+    );
+    let dir_sources = EngineSource::open_namespace_arc(dir_ns, &dir_cfg)
+        .await
+        .expect("non-vending DirNamespace must keep working with ambient credentials");
+    let dir_engine = CypherEngine::new(dir_cfg, dir_sources, false)
+        .await
+        .unwrap();
+    let _ = dir_engine
+        .execute(
+            "MATCH (p:person) RETURN sum(p.age) AS total",
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(server.tokens_seen().iter().any(|t| t == "tok-ambient"));
+
+    // Initial open without usable credentials (NO aws_provider_scheme=token):
+    // Both Some(endpoint_only) and None must fail closed without touching ambient credentials.
+    server.reset_reads();
+    let ns_no_keys = Arc::new(RotatingGrantNamespace {
         id: "shared-catalog-id".to_string(),
         location: server.s3_uri("person.lance"),
-        endpoint_opts: Mutex::new(Some(HashMap::from([
-            ("aws_endpoint".to_string(), server.endpoint.clone()),
-            ("aws_allow_http".to_string(), "true".to_string()),
-            ("aws_region".to_string(), "us-east-1".to_string()),
-            (
-                "aws_virtual_hosted_style_request".to_string(),
-                "false".to_string(),
-            ),
-            ("aws_provider_scheme".to_string(), "token".to_string()),
-        ]))),
+        endpoint_opts: Mutex::new(Some(endpoint_only.clone())),
         next_opts: Mutex::new(None),
         fail_with: Mutex::new(None),
         describe_calls: Mutex::new(0),
     });
     assert!(
-        EngineSource::open_namespace_table(ns_absent, vec!["person".into()], None)
+        EngineSource::open_namespace_table(ns_no_keys, vec!["person".into()], None)
             .await
-            .is_err()
+            .is_err(),
+        "vending namespace returning storage_options without credentials must fail closed"
     );
+    let ns_none_opts = Arc::new(RotatingGrantNamespace {
+        id: "shared-catalog-id".to_string(),
+        location: server.s3_uri("person.lance"),
+        endpoint_opts: Mutex::new(None),
+        next_opts: Mutex::new(None),
+        fail_with: Mutex::new(None),
+        describe_calls: Mutex::new(0),
+    });
+    assert!(
+        EngineSource::open_namespace_table(ns_none_opts, vec!["person".into()], None)
+            .await
+            .is_err(),
+        "vending namespace returning storage_options=None on S3 must fail closed"
+    );
+    assert!(
+        !server.tokens_seen().iter().any(|t| t == "tok-ambient"),
+        "initial open must never fall back to ambient credentials"
+    );
+
+    // Renewal returning a successful DescribeTableResponse without usable credentials
+    // (both Some(endpoint_only) and None) must fail closed without using ambient or stale creds.
+    for (label, empty_renewal_opts) in [
+        ("endpoint_only", Some(endpoint_only.clone())),
+        ("none", None),
+    ] {
+        let exp_r = now_millis() + 400;
+        let tok_name = format!("tok-renew-empty-{label}");
+        server.add_grant("AKIA_RENEW", &tok_name, Some(exp_r));
+        let init_opts =
+            server.storage_options_for("AKIA_RENEW", "secret-r", &tok_name, Some(exp_r), Some(200));
+        let ns_empty_renew = Arc::new(RotatingGrantNamespace {
+            id: "shared-catalog-id".to_string(),
+            location: server.s3_uri("person.lance"),
+            endpoint_opts: Mutex::new(Some(init_opts)),
+            next_opts: Mutex::new(None),
+            fail_with: Mutex::new(None),
+            describe_calls: Mutex::new(0),
+        });
+        let src_r =
+            EngineSource::open_namespace_table(ns_empty_renew.clone(), vec!["person".into()], None)
+                .await
+                .unwrap();
+        let sql_r = SqlEngine::new(HashMap::from([("person".to_string(), src_r)]))
+            .await
+            .unwrap();
+        // Switch namespace to return a successful DescribeTableResponse without credentials.
+        *ns_empty_renew.endpoint_opts.lock().unwrap() = empty_renewal_opts;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server.revoke_token(&tok_name);
+        server.reset_reads();
+        let err = sql_r
+            .execute("SELECT sum(age) AS total FROM person", HashMap::new())
+            .await
+            .expect_err("renewal without usable credentials must fail closed");
+        assert!(!err.to_string().contains("secret-ambient"));
+        assert!(
+            !server.tokens_seen().iter().any(|t| t == "tok-ambient"),
+            "renewal ({label}) must never fall back to ambient credentials"
+        );
+    }
 
     // Failed renewal fails closed and redacts secrets & signed URLs in errors.
     let signed_secret = "X-Amz-Signature=super-secret-sig-999";
