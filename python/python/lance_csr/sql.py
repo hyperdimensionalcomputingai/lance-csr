@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Self, final
 
 from ._internal import graph as _graph
 from ._types import inner
+from .cancel import CancellationToken
 from .config import GraphConfig
 from .cypher import CypherEngine
 from .dialect import SqlDialect
@@ -17,7 +18,6 @@ if TYPE_CHECKING:
     from pyarrow import RecordBatchReader, Table
 
     from ._types import Dataset, Parameter
-    from .cancel import CancellationToken
 
 
 @final
@@ -296,7 +296,11 @@ class SqlEngine:
             sql,
             params,
             timeout=timeout,
-            cancel=cancel._inner if cancel is not None else None,
+            cancel=(
+                inner(cancel, CancellationToken, "cancel")
+                if cancel is not None
+                else None
+            ),
         )
 
     def explain[ParameterT: Parameter](

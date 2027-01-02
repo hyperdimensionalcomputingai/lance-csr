@@ -987,7 +987,7 @@ enum StreamStop {
 struct DeadlineBatchReader {
     schema: arrow_schema::SchemaRef,
     state: Arc<tokio::sync::Mutex<TimedBatchState>>,
-    deadline: Option<tokio::time::Instant>,
+    deadline: QueryDeadline,
     cancel: Option<CancelHandle>,
     watchdog: tokio::task::JoinHandle<()>,
     finished: bool,
@@ -1011,13 +1011,6 @@ fn stream_cancelled_error() -> arrow_schema::ArrowError {
     )))
 }
 
-async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(instant) => tokio::time::sleep_until(instant).await,
-        None => std::future::pending::<()>().await,
-    }
-}
-
 impl Iterator for DeadlineBatchReader {
     type Item = Result<RecordBatch, arrow_schema::ArrowError>;
 
@@ -1030,10 +1023,7 @@ impl Iterator for DeadlineBatchReader {
         }
         let result = RT.runtime.block_on(async {
             let mut state = self.state.lock().await;
-            let deadline_expired = self
-                .deadline
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
-            if state.expired || (!state.cancelled && deadline_expired) {
+            if state.expired || (!state.cancelled && self.deadline.is_expired()) {
                 state.stream.take();
                 state.expired = true;
                 return Some(Err(stream_timeout_error()));
@@ -1047,7 +1037,7 @@ impl Iterator for DeadlineBatchReader {
             let stream = state.stream.as_mut()?;
             let result = tokio::select! {
                 biased;
-                _ = sleep_until_opt(self.deadline) => StreamStop::TimedOut,
+                _ = self.deadline.expired() => StreamStop::TimedOut,
                 _ = wait_cancelled(self.cancel.as_ref()) => StreamStop::Cancelled,
                 result = stream.next() => StreamStop::Item(result),
             };
@@ -1063,10 +1053,7 @@ impl Iterator for DeadlineBatchReader {
                     Some(Err(stream_cancelled_error()))
                 }
                 StreamStop::Item(result) => {
-                    if self
-                        .deadline
-                        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-                    {
+                    if self.deadline.is_expired() {
                         state.stream.take();
                         state.expired = true;
                         return Some(Err(stream_timeout_error()));
@@ -1122,8 +1109,7 @@ fn reader_with_controls(
     cancel: Option<CancelHandle>,
 ) -> Box<dyn RecordBatchReader + Send> {
     let schema = stream.schema();
-    let deadline_instant = deadline.instant();
-    if deadline_instant.is_none() && cancel.is_none() {
+    if deadline.instant().is_none() && cancel.is_none() {
         return Box::new(BlockingBatchReader { schema, stream });
     }
     let state = Arc::new(tokio::sync::Mutex::new(TimedBatchState {
@@ -1136,7 +1122,7 @@ fn reader_with_controls(
     let watchdog = RT.runtime.spawn(async move {
         let stop_timed_out = tokio::select! {
             biased;
-            _ = sleep_until_opt(deadline_instant) => true,
+            _ = deadline.expired() => true,
             _ = wait_cancelled(watched_cancel.as_ref()) => false,
         };
         let mut state = watched.lock().await;
@@ -1151,7 +1137,7 @@ fn reader_with_controls(
     Box::new(DeadlineBatchReader {
         schema,
         state,
-        deadline: deadline_instant,
+        deadline,
         cancel,
         watchdog,
         finished: false,

@@ -176,11 +176,21 @@ def test_concurrent_unrelated_query_finishes_successfully(cypher_engine):
     assert cypher_engine.execute("RETURN 42 AS n").to_pylist() == [{"n": 42}]
 
 
+@pytest.mark.parametrize("engine_kind", ["cypher", "sql"])
+@pytest.mark.parametrize("bad_cancel", [True, "token"])
+def test_invalid_cancel_type_raises_type_error(
+    cypher_engine, sql_engine, engine_kind, bad_cancel
+):
+    engine = cypher_engine if engine_kind == "cypher" else sql_engine
+    query = CYPHER_SCAN if engine_kind == "cypher" else SQL_SCAN
+    with pytest.raises(TypeError, match="cancel must be CancellationToken"):
+        engine.execute_batches(query, cancel=bad_cancel)
+
+
 def test_guarded_subprocess_large_scan_and_blocking_aggregation(tmp_path):
     script = textwrap.dedent(
         """
         import json
-        import resource
         import sys
         import threading
         import time
@@ -206,34 +216,35 @@ def test_guarded_subprocess_large_scan_and_blocking_aggregation(tmp_path):
 
         # 1. Synthetic large scan cancelled between batches from a second thread.
         scan_token = CancellationToken()
-        reader = sql.execute_batches(
-            "SELECT id, grp FROM Item ORDER BY id", cancel=scan_token
-        )
-        # Cancel after a short delay while waiting for first output of blocking sort.
+        reader = sql.execute_batches("SELECT id, grp FROM Item", cancel=scan_token)
         t0 = time.monotonic()
-        timer = threading.Timer(0.02, scan_token.cancel)
-        timer.start()
         try:
+            first = reader.read_next_batch()
+            assert 0 < first.num_rows < n_rows
+            signaler = threading.Thread(target=scan_token.cancel)
+            signaler.start()
+            signaler.join()
             try:
                 reader.read_all()
                 results["scan_outcome"] = "completed"
             except pa.ArrowInvalid as exc:
                 results["scan_outcome"] = str(exc)
         finally:
-            timer.cancel()
             reader.close()
         results["scan_elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
 
         # 2. Blocking aggregation cancelled before first output from a second thread.
         agg_token = CancellationToken()
         reader = cypher.execute_batches(
-            "MATCH (i:Item) RETURN i.grp AS grp, count(*) AS cnt ORDER BY cnt DESC",
+            "MATCH (a:Item), (b:Item) "
+            "WHERE a.id < 20000 AND b.id < 20000 AND a.id + b.id > 0 "
+            "RETURN count(*) AS cnt",
             cancel=agg_token,
             timeout=10.0,
         )
         t1 = time.monotonic()
-        timer2 = threading.Timer(0.02, agg_token.cancel)
-        timer2.start()
+        timer = threading.Timer(0.02, agg_token.cancel)
+        timer.start()
         try:
             try:
                 reader.read_all()
@@ -241,7 +252,7 @@ def test_guarded_subprocess_large_scan_and_blocking_aggregation(tmp_path):
             except pa.ArrowInvalid as exc:
                 results["agg_outcome"] = str(exc)
         finally:
-            timer2.cancel()
+            timer.cancel()
             reader.close()
         results["agg_elapsed_ms"] = round((time.monotonic() - t1) * 1000.0, 2)
 
@@ -250,7 +261,6 @@ def test_guarded_subprocess_large_scan_and_blocking_aggregation(tmp_path):
         results["reuse_sql"] = (
             sql.execute("SELECT count(*) AS c FROM Item").to_pylist()[0]["c"]
         )
-        results["max_rss_kb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         print(json.dumps(results))
         """
     )
@@ -263,12 +273,8 @@ def test_guarded_subprocess_large_scan_and_blocking_aggregation(tmp_path):
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert (
-        "Query cancelled" in data["scan_outcome"] or data["scan_outcome"] == "completed"
-    )
-    assert (
-        "Query cancelled" in data["agg_outcome"] or data["agg_outcome"] == "completed"
-    )
+    assert "Query cancelled" in data["scan_outcome"]
+    assert "Query cancelled" in data["agg_outcome"]
     assert data["reuse_cypher"] == 9
     assert data["reuse_sql"] == 200_000
     assert data["scan_elapsed_ms"] < 10_000

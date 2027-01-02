@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, final
 
 from ._internal import graph as _graph
 from ._types import inner
+from .cancel import CancellationToken
 from .config import GraphConfig
 from .dialect import SqlDialect
 from .export import GraphExport
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
         Parameter,
         Scalar,
     )
-    from .cancel import CancellationToken
 
 
 class ExecutionStrategy(IntEnum):
@@ -288,7 +288,11 @@ class CypherEngine:
             query,
             params,
             timeout=timeout,
-            cancel=cancel._inner if cancel is not None else None,
+            cancel=(
+                inner(cancel, CancellationToken, "cancel")
+                if cancel is not None
+                else None
+            ),
         )
 
     def explain[ParameterT: Parameter](

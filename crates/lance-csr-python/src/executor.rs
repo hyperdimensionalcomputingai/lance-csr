@@ -55,11 +55,13 @@ impl QueryDeadline {
         self.0
     }
 
-    pub(crate) fn check(self) -> PyResult<()> {
-        if self
-            .0
+    pub(crate) fn is_expired(self) -> bool {
+        self.0
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
+    }
+
+    pub(crate) fn check(self) -> PyResult<()> {
+        if self.is_expired() {
             Err(PyTimeoutError::new_err(QUERY_TIMEOUT_MESSAGE))
         } else {
             Ok(())
