@@ -961,15 +961,15 @@ pub(crate) async fn open_namespace_table(
 
 /// Build a DataFusion [`SessionContext`] configured with the CSR query planner,
 /// logical optimizer rules (`PushCsrTargetFilters`, `PruneCsrTargetColumns`,
-/// `ScanFilteredEdges`), and physical optimizer rules (`CrossJoinBuildRows`,
-/// `SpreadExpandInput`).
+/// `ScanFilteredEdges`), physical optimizer rules (`CrossJoinBuildRows`,
+/// `SpreadExpandInput`), and Lance's `contains_tokens` scalar UDF.
 pub(crate) fn build_session_context(target_partitions: Option<usize>) -> SessionContext {
     let mut session_config = SessionConfig::new();
     if let Some(partitions) = target_partitions {
         session_config = session_config.with_target_partitions(partitions);
     }
     // The CSR planner only changes plans that contain CSR nodes, so install it always.
-    SessionContext::new_with_state(crate::spread_expand_input::install(
+    let ctx = SessionContext::new_with_state(crate::spread_expand_input::install(
         crate::cross_join_order::install(
             SessionStateBuilder::new()
                 .with_default_features()
@@ -982,7 +982,9 @@ pub(crate) fn build_session_context(target_partitions: Option<usize>) -> Session
                 .with_optimizer_rule(Arc::new(ScanFilteredEdges))
                 .build(),
         ),
-    ))
+    ));
+    ctx.register_udf(lance_datafusion::udf::CONTAINS_TOKENS_UDF.clone());
+    ctx
 }
 
 /// Validate sources and register them in a fresh catalog and session context.
@@ -4627,5 +4629,94 @@ mod tests {
                 "mismatch for {query}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sql_engine_supports_contains_tokens() {
+        use arrow_array::StringArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7])),
+                Arc::new(StringArray::from(vec![
+                    Some("archive"),
+                    Some("the archive room"),
+                    Some("archived"),
+                    Some("Archive"),
+                    Some("archive,archive!"),
+                    Some("café archive"),
+                    Some(""),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+        let engine = SqlEngine::new(HashMap::from([(
+            "documents".to_string(),
+            EngineSource::Arrow(batch),
+        )]))
+        .await
+        .unwrap();
+
+        let got = engine
+            .execute(
+                "SELECT id FROM documents WHERE contains_tokens(text, 'archive') ORDER BY id",
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_column(&got, "id"), vec![0, 1, 4, 5]);
+
+        let sql = "SELECT id FROM documents WHERE contains_tokens(text, $q) ORDER BY id";
+        let expected_cases = [
+            ("archive", vec![0, 1, 4, 5]),
+            ("Archive", vec![3]),
+            ("café", vec![5]),
+            ("archive archive", vec![0, 1, 4, 5]),
+            ("", vec![0, 1, 2, 3, 4, 5, 6]),
+        ];
+        for (term, expected) in expected_cases {
+            let params = HashMap::from([("q".to_string(), JsonValue::String(term.to_string()))]);
+            let res = engine.execute(sql, params.clone()).await.unwrap();
+            assert_eq!(int_column(&res, "id"), expected, "term={term:?}");
+
+            let batches: Vec<RecordBatch> = engine
+                .execute_stream(sql, params)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let stream_ids: Vec<i64> = batches.iter().flat_map(|b| int_column(b, "id")).collect();
+            assert_eq!(stream_ids, expected, "stream term={term:?}");
+        }
+
+        let null_res = engine
+            .execute(sql, HashMap::from([("q".to_string(), JsonValue::Null)]))
+            .await
+            .unwrap();
+        assert!(int_column(&null_res, "id").is_empty());
+
+        let plan = engine
+            .explain(
+                "SELECT count(*) FROM documents WHERE contains_tokens(text, 'archive')",
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(plan.contains("contains_tokens"), "unexpected plan:\n{plan}");
+
+        let err = engine
+            .execute(
+                "CREATE TABLE t AS SELECT * FROM documents WHERE contains_tokens(text, 'archive')",
+                HashMap::new(),
+            )
+            .await;
+        assert!(err.is_err());
     }
 }

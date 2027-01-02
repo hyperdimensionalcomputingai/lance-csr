@@ -78,6 +78,36 @@ into memory (just as `SqlQuery` does for every dataset); with a `config`, it rai
 `CypherEngine`. The SQL dialect is DataFusion's; see the
 [DataFusion SQL reference](https://datafusion.apache.org/user-guide/sql/index.html) for what it supports.
 
+### Token matching with `contains_tokens`
+
+`SqlEngine` also registers Lance's `contains_tokens(column, query)` scalar predicate, which returns `true` when
+`column` contains every token in `query` (case-sensitive exact tokens split on non-alphanumeric Unicode
+characters, not substrings):
+
+```python
+docs = pa.table({"id": [1, 2, 3], "text": ["the archive room", "archived", None]})
+docs_engine = SqlEngine({"documents": docs})
+print(docs_engine.execute(
+    "SELECT id FROM documents WHERE contains_tokens(text, $q) ORDER BY id",
+    {"q": "archive"},
+).to_pylist())  # [{'id': 1}]
+```
+
+??? note "`contains_tokens` edge cases and Lance index behaviour"
+
+    - A `NULL` text or `NULL` query evaluates to `NULL` (no match in `WHERE`).
+    - An empty, whitespace-only, or punctuation-only query has no tokens, so it matches every non-null row.
+    - Repeated tokens in the query or text do not change membership.
+    - On Arrow tables, DataFusion evaluates `contains_tokens` in a `FilterExec`.
+    - On Lance datasets, `LanceTableProvider` pushes the predicate down into `LanceRead`. When the column has
+      a suitable `INVERTED` scalar index (`stem=False`, `max_token_length=None`) and the query produces at
+      least one index token, Lance uses `ScalarIndexQuery` to narrow candidates and rechecks them with
+      `contains_tokens` (because an index tokenizer may lowercase, fold, or drop stop words). Without a
+      suitable index (including default `INVERTED` index settings), or for queries reduced to no index tokens
+      (for example, stop words only), Lance scans and evaluates `contains_tokens` directly.
+    - `SqlEngine` uses the same read-only checks and `$name` parameter binding; `SqlQuery` does not register
+      `contains_tokens`.
+
 ## Graph patterns in SQL
 
 Plain SQL doesn't know the graph, so every hop is a join you write. Given a `GraphConfig`, `SqlEngine` adds a

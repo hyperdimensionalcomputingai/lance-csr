@@ -226,3 +226,159 @@ def test_execute_batches_with_graph_table_params_and_timeout(datasets):
             for _ in timed:
                 pass
     assert time.monotonic() - started < 5
+
+
+TOKEN_DOCS = pa.table(
+    {
+        "id": list(range(16)),
+        "text": pa.array(
+            [
+                "archive",
+                "the archive room",
+                "archived",
+                "rearchive",
+                "Archive",
+                "ARCHIVE",
+                "archive,archive!",
+                "foo/archive-bar",
+                "café archive naïve",
+                "café",
+                "日本語 archive",
+                "日本語",
+                "",
+                "   ",
+                ".,;:",
+                None,
+            ],
+            type=pa.string(),
+        ),
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def token_sources(tmp_path_factory):
+    root = tmp_path_factory.mktemp("contains_tokens")
+    unindexed = lance.write_dataset(TOKEN_DOCS, root / "unindexed.lance")
+    indexed = lance.write_dataset(TOKEN_DOCS, root / "indexed.lance")
+    indexed.create_scalar_index(
+        "text", index_type="INVERTED", max_token_length=None, stem=False
+    )
+    return {
+        "arrow": TOKEN_DOCS,
+        "lance_unindexed": unindexed,
+        "lance_indexed": indexed,
+    }
+
+
+@pytest.mark.parametrize(
+    "query_term",
+    [
+        "archive",
+        "Archive",
+        "café",
+        "日本語",
+        "archive café",
+        "archive archive",
+        "the",
+        "",
+        "   ",
+        None,
+    ],
+)
+def test_contains_tokens_matches_lance_sql_reference(token_sources, query_term):
+    ref_ds = token_sources["lance_unindexed"]
+    if query_term is None:
+        ref_sql = "SELECT id FROM dataset WHERE contains_tokens(text, NULL) ORDER BY id"
+        sql_literal = (
+            "SELECT id FROM documents WHERE contains_tokens(text, NULL) ORDER BY id"
+        )
+        cnt_literal = (
+            "SELECT count(*) AS cnt FROM documents WHERE contains_tokens(text, NULL)"
+        )
+    else:
+        escaped = query_term.replace("'", "''")
+        ref_sql = (
+            "SELECT id FROM dataset "
+            f"WHERE contains_tokens(text, '{escaped}') ORDER BY id"
+        )
+        sql_literal = (
+            "SELECT id FROM documents "
+            f"WHERE contains_tokens(text, '{escaped}') ORDER BY id"
+        )
+        cnt_literal = (
+            "SELECT count(*) AS cnt FROM documents "
+            f"WHERE contains_tokens(text, '{escaped}')"
+        )
+
+    expected_ids = (
+        ref_ds.sql(ref_sql)
+        .build()
+        .to_stream_reader()
+        .read_all()
+        .column("id")
+        .to_pylist()
+    )
+    param_sql = "SELECT id FROM documents WHERE contains_tokens(text, $q) ORDER BY id"
+
+    for mode, source in token_sources.items():
+        engine = SqlEngine({"documents": source})
+        got_literal = engine.execute(sql_literal).column("id").to_pylist()
+        assert got_literal == expected_ids, f"mode={mode} literal term={query_term!r}"
+
+        got_count = engine.execute(cnt_literal).column("cnt").to_pylist()
+        assert got_count == [len(expected_ids)], (
+            f"mode={mode} count term={query_term!r}"
+        )
+
+        got_param = (
+            engine.execute(param_sql, {"q": query_term}).column("id").to_pylist()
+        )
+        assert got_param == expected_ids, f"mode={mode} param term={query_term!r}"
+
+        with engine.execute_batches(param_sql, {"q": query_term}) as reader:
+            got_stream = reader.read_all().column("id").to_pylist()
+        assert got_stream == expected_ids, f"mode={mode} stream term={query_term!r}"
+
+
+def test_contains_tokens_repeated_params_explain_and_read_only(token_sources):
+    param_sql = "SELECT id FROM documents WHERE contains_tokens(text, $q) ORDER BY id"
+    for mode, source in token_sources.items():
+        engine = SqlEngine({"documents": source})
+        # Repeated calls reuse the cached plan template with different bound values.
+        assert engine.execute(param_sql, {"q": "archive"}).column("id").to_pylist() == [
+            0,
+            1,
+            6,
+            7,
+            8,
+            10,
+        ]
+        assert engine.execute(param_sql, {"q": "Archive"}).column("id").to_pylist() == [
+            4
+        ]
+        assert engine.execute(param_sql, {"q": "café"}).column("id").to_pylist() == [
+            8,
+            9,
+        ]
+        assert engine.execute(param_sql, {"q": None}).column("id").to_pylist() == []
+
+        plan = engine.explain(
+            "SELECT count(*) FROM documents WHERE contains_tokens(text, 'archive')"
+        )
+        assert "contains_tokens" in plan, f"mode={mode} plan:\n{plan}"
+        if mode != "arrow":
+            assert "LanceRead" in plan, f"mode={mode} plan:\n{plan}"
+            assert "full_filter=contains_tokens" in plan, f"mode={mode} plan:\n{plan}"
+        if mode == "lance_indexed":
+            assert "ScalarIndexQuery" in plan, f"mode={mode} plan:\n{plan}"
+
+        # Read-only restriction still rejects DDL/DML containing contains_tokens.
+        ddl = (
+            "CREATE TABLE t AS SELECT * FROM documents "
+            "WHERE contains_tokens(text, 'archive')"
+        )
+        with pytest.raises(ValueError):
+            engine.execute(ddl)
+        with pytest.raises(ValueError):
+            engine.execute_batches(ddl)
