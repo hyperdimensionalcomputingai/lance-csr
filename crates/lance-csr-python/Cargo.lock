@@ -3848,6 +3848,7 @@ dependencies = [
  "datafusion-sql",
  "futures",
  "lance",
+ "lance-datafusion",
  "lance-linalg",
  "lance-namespace",
  "lance-table",
