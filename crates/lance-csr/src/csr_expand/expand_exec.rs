@@ -299,6 +299,24 @@ impl CsrExpandNode {
         self
     }
 
+    /// A matched relationship has a neighbour, even if every property is null.
+    /// The unmatched row of an optional hop has a null neighbour.
+    pub(crate) fn edge_endpoint(input: &LogicalPlan, variable: &str) -> Option<Column> {
+        let mut plan = input;
+        while let LogicalPlan::Filter(filter) = plan {
+            plan = &filter.input;
+        }
+        let LogicalPlan::Extension(ext) = plan else {
+            return None;
+        };
+        let hop = ext.node.as_any().downcast_ref::<Self>()?;
+        let edge = hop.edge.as_ref()?;
+        if !edge.variable.eq_ignore_ascii_case(variable) {
+            return None;
+        }
+        Some(Column::new_unqualified(hop.endpoints[1].as_ref()?.name()))
+    }
+
     /// Output column holding this hop's target (neighbor) node id.
     pub(super) fn target_id_column(&self) -> Option<&str> {
         self.target
@@ -1952,15 +1970,31 @@ pub(super) async fn materialize(
     let mut expanded = expanded;
     let mut reused_edge: Vec<(usize, ArrayRef)> = Vec::new();
     if let (Some(edge), Some(filter)) = (edge, edge_filter) {
-        // Fetch only the relationship filter's columns and drop failing edges first.
+        // Fold a single primitive output into the filter take. Wider projections
+        // can read many pages for rows that the filter will discard.
+        let mut fetch = filter.columns.clone();
+        if let &[c] = edge.columns.as_slice() {
+            let field = edge.rows.schema().field(c);
+            if !edge.rows.in_memory() && field.data_type().primitive_width().is_some() {
+                if let Err(index) = fetch.binary_search(&c) {
+                    fetch.insert(index, c);
+                }
+            }
+        }
         let columns = edge
             .rows
-            .take(&expanded.edge_rows, &filter.columns)
+            .take(&expanded.edge_rows, &fetch)
             .await
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-        let keep = filter.keep(columns.clone())?;
+        let inputs = fetch
+            .iter()
+            .zip(&columns)
+            .filter(|(c, _)| filter.columns.contains(c))
+            .map(|(_, array)| array.clone())
+            .collect();
+        let keep = filter.keep(inputs)?;
         let mask = arrow::array::BooleanArray::from(keep.clone());
-        for (array, &column) in columns.into_iter().zip(&filter.columns) {
+        for (array, column) in columns.into_iter().zip(fetch) {
             if edge.columns.contains(&column) {
                 reused_edge.push((column, filter_array(array.as_ref(), &mask)?));
             }

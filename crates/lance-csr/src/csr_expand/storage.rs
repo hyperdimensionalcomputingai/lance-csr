@@ -1000,12 +1000,16 @@ fn insert_unique(
 pub struct EdgeRows {
     data: TableData,
     schema: SchemaRef,
+    #[cfg(test)]
+    pub(super) takes: std::sync::atomic::AtomicUsize,
 }
 
 impl EdgeRows {
     /// Rows of a pinned Lance dataset, by row address.
     pub fn from_lance(dataset: Arc<Dataset>) -> Self {
         Self {
+            #[cfg(test)]
+            takes: Default::default(),
             schema: Arc::new(Schema::from(dataset.schema())),
             data: TableData::Lance(dataset),
         }
@@ -1014,6 +1018,8 @@ impl EdgeRows {
     /// Rows of an in-memory table, by row index.
     pub fn from_batch(batch: RecordBatch) -> Self {
         Self {
+            #[cfg(test)]
+            takes: Default::default(),
             schema: batch.schema(),
             data: TableData::Memory(MemoryTable::from_batch(batch)),
         }
@@ -1022,6 +1028,8 @@ impl EdgeRows {
     /// Rows of an in-memory table split across batches without concatenating them.
     pub fn from_batches(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
         Self {
+            #[cfg(test)]
+            takes: Default::default(),
             schema,
             data: TableData::Memory(MemoryTable::from_batches(batches)),
         }
@@ -1106,6 +1114,11 @@ impl EdgeRows {
     }
 
     pub(crate) async fn take(&self, rows: &[u64], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        #[cfg(test)]
+        if !rows.is_empty() && !columns.is_empty() {
+            self.takes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.data.take(&self.schema, rows, columns, true).await
     }
 
