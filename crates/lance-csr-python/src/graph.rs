@@ -39,7 +39,10 @@ use pyo3::{
 };
 use serde_json::Value as JsonValue;
 
-use crate::executor::{QueryDeadline, FORKED_MESSAGE, QUERY_TIMEOUT_MESSAGE};
+use crate::executor::{
+    wait_cancelled, CancelHandle, QueryDeadline, FORKED_MESSAGE, QUERY_CANCELLED_MESSAGE,
+    QUERY_TIMEOUT_MESSAGE,
+};
 use crate::namespace::PyDirNamespace;
 use crate::RT;
 
@@ -932,16 +935,60 @@ impl RecordBatchReader for BlockingBatchReader {
     }
 }
 
-/// A timed reader owns its stream independently of calls into Arrow's C interface.
+/// A thread-safe cancellation signal passed to `execute_batches(..., cancel=token)`.
+#[pyclass(name = "CancellationToken", module = "lance_csr.graph", frozen)]
+pub struct CancellationToken {
+    inner: CancelHandle,
+}
+
+#[pymethods]
+impl CancellationToken {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: CancelHandle::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    #[getter]
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CancellationToken(cancelled={})",
+            if self.inner.is_cancelled() {
+                "True"
+            } else {
+                "False"
+            }
+        )
+    }
+}
+
+/// A controlled reader owns its stream independently of calls into Arrow's C interface.
 struct TimedBatchState {
     stream: Option<datafusion::physical_plan::SendableRecordBatchStream>,
     expired: bool,
+    cancelled: bool,
+}
+
+enum StreamStop {
+    TimedOut,
+    Cancelled,
+    Item(Option<datafusion::common::Result<RecordBatch>>),
 }
 
 struct DeadlineBatchReader {
     schema: arrow_schema::SchemaRef,
     state: Arc<tokio::sync::Mutex<TimedBatchState>>,
-    deadline: tokio::time::Instant,
+    deadline: QueryDeadline,
+    cancel: Option<CancelHandle>,
     watchdog: tokio::task::JoinHandle<()>,
     finished: bool,
 }
@@ -957,6 +1004,13 @@ fn stream_timeout_error() -> arrow_schema::ArrowError {
     )))
 }
 
+fn stream_cancelled_error() -> arrow_schema::ArrowError {
+    arrow_schema::ArrowError::ExternalError(Box::new(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        QUERY_CANCELLED_MESSAGE,
+    )))
+}
+
 impl Iterator for DeadlineBatchReader {
     type Item = Result<RecordBatch, arrow_schema::ArrowError>;
 
@@ -969,28 +1023,45 @@ impl Iterator for DeadlineBatchReader {
         }
         let result = RT.runtime.block_on(async {
             let mut state = self.state.lock().await;
-            if state.expired || tokio::time::Instant::now() >= self.deadline {
+            if state.expired || (!state.cancelled && self.deadline.is_expired()) {
                 state.stream.take();
                 state.expired = true;
                 return Some(Err(stream_timeout_error()));
             }
+            let is_cancelled = self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled);
+            if state.cancelled || is_cancelled {
+                state.stream.take();
+                state.cancelled = true;
+                return Some(Err(stream_cancelled_error()));
+            }
             let stream = state.stream.as_mut()?;
             let result = tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(self.deadline) => None,
-                result = stream.next() => Some(result),
+                _ = self.deadline.expired() => StreamStop::TimedOut,
+                _ = wait_cancelled(self.cancel.as_ref()) => StreamStop::Cancelled,
+                result = stream.next() => StreamStop::Item(result),
             };
             match result {
-                None => {
+                StreamStop::TimedOut => {
                     state.stream.take();
                     state.expired = true;
                     Some(Err(stream_timeout_error()))
                 }
-                Some(result) => {
-                    if tokio::time::Instant::now() >= self.deadline {
+                StreamStop::Cancelled => {
+                    state.stream.take();
+                    state.cancelled = true;
+                    Some(Err(stream_cancelled_error()))
+                }
+                StreamStop::Item(result) => {
+                    if self.deadline.is_expired() {
                         state.stream.take();
                         state.expired = true;
                         return Some(Err(stream_timeout_error()));
+                    }
+                    if self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                        state.stream.take();
+                        state.cancelled = true;
+                        return Some(Err(stream_cancelled_error()));
                     }
                     if result.as_ref().is_none_or(|result| result.is_err()) {
                         state.stream.take();
@@ -1024,30 +1095,50 @@ impl Drop for DeadlineBatchReader {
     }
 }
 
+#[cfg(test)]
 fn reader_with_deadline(
     stream: datafusion::physical_plan::SendableRecordBatchStream,
     deadline: QueryDeadline,
 ) -> Box<dyn RecordBatchReader + Send> {
+    reader_with_controls(stream, deadline, None)
+}
+
+fn reader_with_controls(
+    stream: datafusion::physical_plan::SendableRecordBatchStream,
+    deadline: QueryDeadline,
+    cancel: Option<CancelHandle>,
+) -> Box<dyn RecordBatchReader + Send> {
     let schema = stream.schema();
-    let Some(deadline) = deadline.instant() else {
+    if deadline.instant().is_none() && cancel.is_none() {
         return Box::new(BlockingBatchReader { schema, stream });
-    };
+    }
     let state = Arc::new(tokio::sync::Mutex::new(TimedBatchState {
         stream: Some(stream),
         expired: false,
+        cancelled: false,
     }));
     let watched = state.clone();
+    let watched_cancel = cancel.clone();
     let watchdog = RT.runtime.spawn(async move {
-        tokio::time::sleep_until(deadline).await;
+        let stop_timed_out = tokio::select! {
+            biased;
+            _ = deadline.expired() => true,
+            _ = wait_cancelled(watched_cancel.as_ref()) => false,
+        };
         let mut state = watched.lock().await;
         if state.stream.take().is_some() {
-            state.expired = true;
+            if stop_timed_out {
+                state.expired = true;
+            } else {
+                state.cancelled = true;
+            }
         }
     });
     Box::new(DeadlineBatchReader {
         schema,
         state,
         deadline,
+        cancel,
         watchdog,
         finished: false,
     })
@@ -1270,24 +1361,37 @@ impl CypherEngine {
         record_batch_to_python_table(py, &result_batch)
     }
 
-    #[pyo3(signature = (query, params = None, *, timeout = None))]
+    #[pyo3(signature = (query, params = None, *, timeout = None, cancel = None))]
     fn execute_batches(
         &self,
         py: Python,
         query: &str,
         params: Option<&Bound<'_, PyDict>>,
         timeout: Option<f64>,
+        cancel: Option<&CancellationToken>,
     ) -> PyResult<Py<PyAny>> {
         use arrow::pyarrow::IntoPyArrow;
 
         let deadline = QueryDeadline::new(timeout)?;
+        let cancel = cancel.map(|token| token.inner.clone());
         deadline.check()?;
+        if let Some(handle) = cancel.as_ref() {
+            handle.check()?;
+        }
         let params = python_params(params)?;
         let stream = RT
-            .block_on_until(Some(py), deadline, self.inner.execute_stream(query, params))?
+            .block_on_until_or_cancel(
+                Some(py),
+                deadline,
+                cancel.clone(),
+                self.inner.execute_stream(query, params),
+            )?
             .map_err(graph_error_to_pyerr)?;
         deadline.check()?;
-        let reader = reader_with_deadline(stream, deadline);
+        if let Some(handle) = cancel.as_ref() {
+            handle.check()?;
+        }
+        let reader = reader_with_controls(stream, deadline, cancel);
         Ok(reader.into_pyarrow(py)?.unbind())
     }
 
@@ -1656,24 +1760,37 @@ impl SqlEngine {
         record_batch_to_python_table(py, &result_batch)
     }
 
-    #[pyo3(signature = (sql, params = None, *, timeout = None))]
+    #[pyo3(signature = (sql, params = None, *, timeout = None, cancel = None))]
     fn execute_batches(
         &self,
         py: Python,
         sql: &str,
         params: Option<&Bound<'_, PyDict>>,
         timeout: Option<f64>,
+        cancel: Option<&CancellationToken>,
     ) -> PyResult<Py<PyAny>> {
         use arrow::pyarrow::IntoPyArrow;
 
         let deadline = QueryDeadline::new(timeout)?;
+        let cancel = cancel.map(|token| token.inner.clone());
         deadline.check()?;
+        if let Some(handle) = cancel.as_ref() {
+            handle.check()?;
+        }
         let params = python_params(params)?;
         let stream = RT
-            .block_on_until(Some(py), deadline, self.inner.execute_stream(sql, params))?
+            .block_on_until_or_cancel(
+                Some(py),
+                deadline,
+                cancel.clone(),
+                self.inner.execute_stream(sql, params),
+            )?
             .map_err(graph_error_to_pyerr)?;
         deadline.check()?;
-        let reader = reader_with_deadline(stream, deadline);
+        if let Some(handle) = cancel.as_ref() {
+            handle.check()?;
+        }
+        let reader = reader_with_controls(stream, deadline, cancel);
         Ok(reader.into_pyarrow(py)?.unbind())
     }
 
@@ -1726,6 +1843,7 @@ pub fn register_graph_module(py: Python, parent_module: &Bound<'_, PyModule>) ->
     graph_module.add_class::<SqlEngine>()?;
     graph_module.add_class::<VectorSearch>()?;
     graph_module.add_class::<PyDirNamespace>()?;
+    graph_module.add_class::<CancellationToken>()?;
 
     parent_module.add_submodule(&graph_module)?;
     Ok(())
@@ -1825,6 +1943,101 @@ mod tests {
             retained.upgrade().is_none(),
             "error must release the owned stream"
         );
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn cancelled_reader_releases_unconsumed_stream() {
+        let (stream, retained) = retained_stream();
+        let cancel = CancelHandle::new();
+        let mut reader = reader_with_controls(
+            stream,
+            QueryDeadline::new(None).unwrap(),
+            Some(cancel.clone()),
+        );
+        assert!(retained.upgrade().is_some());
+        cancel.cancel();
+        cancel.cancel(); // idempotent
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while retained.upgrade().is_some() && std::time::Instant::now() < stop {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            retained.upgrade().is_none(),
+            "cancellation must drop the owned idle stream"
+        );
+        let error = reader.next().unwrap().unwrap_err().to_string();
+        assert!(error.contains(QUERY_CANCELLED_MESSAGE), "{error}");
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn cancel_wakes_pending_read_and_releases_stream() {
+        let values = Arc::new(arrow_array::Int64Array::from(vec![1_i64]));
+        let retained = Arc::downgrade(&values);
+        let schema = Arc::new(Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let pending = futures::stream::unfold(values, |_retained| async move {
+            std::future::pending::<()>().await;
+            None
+        });
+        let stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, pending),
+        );
+        let cancel = CancelHandle::new();
+        let mut reader = reader_with_controls(
+            stream,
+            QueryDeadline::new(None).unwrap(),
+            Some(cancel.clone()),
+        );
+        let signaler = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = reader.next().unwrap().unwrap_err().to_string();
+        signaler.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(error.contains(QUERY_CANCELLED_MESSAGE), "{error}");
+        assert!(retained.upgrade().is_none());
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn expired_deadline_takes_precedence_over_cancel() {
+        let (stream, retained) = retained_stream();
+        let cancel = CancelHandle::new();
+        let mut reader = reader_with_controls(
+            stream,
+            QueryDeadline::new(Some(0.0)).unwrap(),
+            Some(cancel.clone()),
+        );
+        cancel.cancel();
+        let error = reader.next().unwrap().unwrap_err().to_string();
+        assert!(error.contains(QUERY_TIMEOUT_MESSAGE), "{error}");
+        assert!(!error.contains(QUERY_CANCELLED_MESSAGE), "{error}");
+        assert!(retained.upgrade().is_none());
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn repeat_cancel_after_completion_is_noop() {
+        let (stream, retained) = retained_stream();
+        let cancel = CancelHandle::new();
+        let mut reader = reader_with_controls(
+            stream,
+            QueryDeadline::new(Some(10.0)).unwrap(),
+            Some(cancel.clone()),
+        );
+        assert!(reader.next().unwrap().is_ok());
+        assert!(reader.next().is_none());
+        assert!(retained.upgrade().is_none());
+        cancel.cancel();
+        cancel.cancel();
+        assert!(cancel.is_cancelled());
         assert!(reader.next().is_none());
     }
 

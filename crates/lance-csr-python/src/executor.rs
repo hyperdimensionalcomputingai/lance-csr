@@ -17,9 +17,15 @@ use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     PyResult, Python,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 pub(crate) const QUERY_TIMEOUT_MESSAGE: &str = "Query timeout exceeded";
+pub(crate) const QUERY_CANCELLED_MESSAGE: &str = "Query cancelled";
 
 /// A forked child inherits the runtime but none of its worker threads, so a query there would
 /// wait forever on work no thread runs.
@@ -49,22 +55,82 @@ impl QueryDeadline {
         self.0
     }
 
-    pub(crate) fn check(self) -> PyResult<()> {
-        if self
-            .0
+    pub(crate) fn is_expired(self) -> bool {
+        self.0
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
+    }
+
+    pub(crate) fn check(self) -> PyResult<()> {
+        if self.is_expired() {
             Err(PyTimeoutError::new_err(QUERY_TIMEOUT_MESSAGE))
         } else {
             Ok(())
         }
     }
 
-    async fn expired(self) {
+    pub(crate) async fn expired(self) {
         match self.0 {
             Some(deadline) => tokio::time::sleep_until(deadline).await,
             None => std::future::pending::<()>().await,
         }
+    }
+}
+
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+/// Thread-safe cooperative cancellation signal shared between a caller thread and a stream.
+///
+/// Calling [`cancel`](Self::cancel) only sets the flag and wakes pending waiters; it never
+/// closes or touches the owning reader from another thread.
+#[derive(Clone)]
+pub(crate) struct CancelHandle(Arc<CancelState>);
+
+impl CancelHandle {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(CancelState {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }))
+    }
+
+    /// Signal cancellation. Safe to call repeatedly from any thread.
+    pub(crate) fn cancel(&self) {
+        if !self.0.cancelled.swap(true, Ordering::AcqRel) {
+            self.0.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn check(&self) -> PyResult<()> {
+        if self.is_cancelled() {
+            Err(PyRuntimeError::new_err(QUERY_CANCELLED_MESSAGE))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Wait until [`cancel`](Self::cancel) is called. Safe against missed wakeups.
+    pub(crate) async fn cancelled(&self) {
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) async fn wait_cancelled(cancel: Option<&CancelHandle>) {
+    match cancel {
+        Some(handle) => handle.cancelled().await,
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -132,12 +198,29 @@ impl BackgroundExecutor {
     where
         F::Output: Send,
     {
+        self.block_on_until_or_cancel(py, deadline, None, future)
+    }
+
+    /// Apply a query deadline and an optional cooperative cancellation handle.
+    pub(crate) fn block_on_until_or_cancel<F: Future + Send>(
+        &self,
+        py: Option<Python<'_>>,
+        deadline: QueryDeadline,
+        cancel: Option<CancelHandle>,
+        future: F,
+    ) -> PyResult<F::Output>
+    where
+        F::Output: Send,
+    {
         if self.forked() {
             return Err(PyRuntimeError::new_err(FORKED_MESSAGE));
         }
         deadline.check()?;
+        if let Some(handle) = cancel.as_ref() {
+            handle.check()?;
+        }
         let future = lance_csr::query::with_execution_deadline(deadline.instant(), future);
-        let future = Self::result_or_interrupt(future, deadline);
+        let future = Self::result_or_interrupt(future, deadline, cancel);
         if let Some(py) = py {
             py.detach(move || self.runtime.block_on(future))
         } else {
@@ -146,7 +229,11 @@ impl BackgroundExecutor {
         }
     }
 
-    async fn result_or_interrupt<F>(future: F, deadline: QueryDeadline) -> PyResult<F::Output>
+    async fn result_or_interrupt<F>(
+        future: F,
+        deadline: QueryDeadline,
+        cancel: Option<CancelHandle>,
+    ) -> PyResult<F::Output>
     where
         F: Future + Send,
         F::Output: Send,
@@ -167,7 +254,14 @@ impl BackgroundExecutor {
         tokio::select! {
             biased;
             _ = deadline.expired() => Err(PyTimeoutError::new_err(QUERY_TIMEOUT_MESSAGE)),
-            result = future => { deadline.check()?; Ok(result) },
+            _ = wait_cancelled(cancel.as_ref()) => Err(PyRuntimeError::new_err(QUERY_CANCELLED_MESSAGE)),
+            result = future => {
+                deadline.check()?;
+                if let Some(handle) = cancel.as_ref() {
+                    handle.check()?;
+                }
+                Ok(result)
+            }
             err = interrupt_future => err,
         }
     }

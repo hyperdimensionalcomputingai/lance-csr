@@ -151,6 +151,7 @@ class CypherEngine:
         params: dict[str, _ParameterT] | None = None,
         *,
         timeout: float | None = None,
+        cancel: CancellationToken | None = None,
     ) -> RecordBatchReader: ...
     def explain(
         self,
@@ -231,6 +232,7 @@ class SqlEngine:
         params: dict[str, _ParameterT] | None = None,
         *,
         timeout: float | None = None,
+        cancel: CancellationToken | None = None,
     ) -> RecordBatchReader: ...
     def explain(
         self,
@@ -289,3 +291,10 @@ class DirNamespace:
     def base_uri(self) -> str: ...
     @property
     def storage_options(self) -> dict[str, str]: ...
+
+@final
+class CancellationToken:
+    def __init__(self) -> None: ...
+    def cancel(self) -> None: ...
+    @property
+    def is_cancelled(self) -> bool: ...

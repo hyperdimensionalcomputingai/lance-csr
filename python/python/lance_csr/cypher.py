@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, final
 
 from ._internal import graph as _graph
 from ._types import inner
+from .cancel import CancellationToken
 from .config import GraphConfig
 from .dialect import SqlDialect
 from .export import GraphExport
@@ -241,6 +242,7 @@ class CypherEngine:
         params: dict[str, ParameterT] | None = None,
         *,
         timeout: float | None = None,
+        cancel: CancellationToken | None = None,
     ) -> RecordBatchReader:
         """Run a Cypher query and stream the result.
 
@@ -260,6 +262,10 @@ class CypherEngine:
         timeout : float or None
             Keyword-only. Seconds for the whole query, including pauses between reads;
             `None` means no deadline. See [Timeouts](#timeouts).
+        cancel : CancellationToken or None
+            Keyword-only. Optional thread-safe token to cancel this stream from another
+            thread without closing the reader cross-thread. See
+            [`CancellationToken`][lance_csr.CancellationToken].
 
         Returns
         -------
@@ -274,9 +280,20 @@ class CypherEngine:
             If the deadline passes before the reader is returned. Reading after it
             passes raises `pyarrow.ArrowInvalid` containing `Query timeout exceeded`.
         RuntimeError
-            If planning fails.
+            If planning fails, or if `cancel` is triggered before the reader is
+            returned (`Query cancelled`). Reading after `cancel` is triggered raises
+            `pyarrow.ArrowInvalid` containing `Query cancelled`.
         """
-        return self._inner.execute_batches(query, params, timeout=timeout)
+        return self._inner.execute_batches(
+            query,
+            params,
+            timeout=timeout,
+            cancel=(
+                inner(cancel, CancellationToken, "cancel")
+                if cancel is not None
+                else None
+            ),
+        )
 
     def explain[ParameterT: Parameter](
         self,

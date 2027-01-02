@@ -181,6 +181,44 @@ Cancellation is cooperative: traversal loops, cross joins and nested-loop joins 
 (even when no rows match). See [Timeouts](api-reference.md#timeouts) in the API reference for validation rules
 and limits, and [Timeouts](rust.md#timeouts) for the Rust equivalent (`with_execution_deadline`).
 
+### Cancelling streams with `CancellationToken` { #cancellation }
+
+For user-driven cancellation (for example, when a client disconnects), create a `CancellationToken` and pass it as
+`cancel=token` to `CypherEngine.execute_batches()` or `SqlEngine.execute_batches()`. A second thread calls only
+`token.cancel()`; it never touches or closes the `pyarrow.RecordBatchReader` from another thread:
+
+```python
+import threading
+import pyarrow as pa
+from lance_csr import CancellationToken
+
+token = CancellationToken()
+timer = threading.Timer(0.1, token.cancel)
+timer.start()
+try:
+    reader = engine.execute_batches("MATCH (p:Person) RETURN p.id AS id", cancel=token)
+    for batch in reader:
+        _ = batch.num_rows
+except RuntimeError as exc:
+    # Raised if cancelled before execute_batches() returned the reader.
+    print(exc)
+except pa.ArrowInvalid as exc:
+    # Raised while iterating if cancelled after the reader was created.
+    print(exc)
+finally:
+    timer.cancel()
+```
+
+- **Error semantics:** cancelling before the reader is returned raises `RuntimeError("Query cancelled")`.
+  Cancelling an active or idle reader causes the next read to raise `pyarrow.ArrowInvalid` containing
+  `Query cancelled`, releases the underlying stream, and leaves subsequent reads raising `StopIteration`.
+- **Concurrent timeout and repeat cancellation:** `token.cancel()` is idempotent and leaves unrelated queries on
+  the same engine running. If both `timeout` and `cancel` fire, an expired `timeout` takes precedence
+  (`TimeoutError` / `Query timeout exceeded`). Calling `cancel()` after a stream has already finished is a no-op.
+- **Cooperative limits:** waiting on async I/O or between yielding operators wakes promptly on `cancel()`.
+  Tight CPU-bound loops inside a single non-yielding operator finish their current unit of work before observing
+  cancellation. Always close or drop the reader on its owning thread when finished.
+
 ### Inspecting plans with `explain()` { #explain }
 
 `explain(query, params=None, *, analyze=False)` prints the graph logical plan, DataFusion's logical plan and the
