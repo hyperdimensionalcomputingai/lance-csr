@@ -13,6 +13,7 @@ guides link here for exact signatures and link back for examples.
 | [`SqlEngine`][lance_csr.SqlEngine], [`SqlQuery`][lance_csr.SqlQuery] | Run SQL through DataFusion |
 | [`VectorSearch`][lance_csr.VectorSearch], [`DistanceMetric`][lance_csr.DistanceMetric] | Vector similarity search and reranking |
 | [`DirNamespace`][lance_csr.DirNamespace] | Resolve table names to Lance datasets in a directory |
+| [`CancellationToken`][lance_csr.CancellationToken] | Cooperatively cancel a streaming query from another thread |
 | [`ExecutionStrategy`][lance_csr.ExecutionStrategy], [`SqlDialect`][lance_csr.SqlDialect] | Enums |
 
 `lance_csr.__version__` is the package version.
@@ -112,6 +113,8 @@ the stored endpoint node records. Their occurrence identities are query-local. S
       members: false
 
 ::: lance_csr.DirNamespace
+
+::: lance_csr.CancellationToken
 
 ::: lance_csr.ExecutionStrategy
     options:
