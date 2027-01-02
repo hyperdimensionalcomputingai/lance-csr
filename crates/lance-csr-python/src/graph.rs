@@ -43,7 +43,7 @@ use crate::executor::{
     wait_cancelled, CancelHandle, QueryDeadline, FORKED_MESSAGE, QUERY_CANCELLED_MESSAGE,
     QUERY_TIMEOUT_MESSAGE,
 };
-use crate::namespace::PyDirNamespace;
+use crate::namespace::{PyDirNamespace, PyLanceNamespace};
 use crate::RT;
 
 #[pyclass(name = "ExecutionStrategy", module = "lance_csr.graph", from_py_object)]
@@ -872,19 +872,54 @@ fn python_value_to_source(
         let (schema, batches) = python_dataset_to_batches(value)?;
         return Ok(EngineSource::from_batches(schema, batches));
     }
-    // Datasets opened through a namespace client get credentials vended at runtime;
-    // reopening by URI would lose them, so refuse rather than read with the wrong identity.
-    for attr in ["_namespace_client", "_base_store_params"] {
-        if value.getattr(attr).map(|v| !v.is_none()).unwrap_or(false) {
+    // Runtime-only per-base ObjectStoreParams have no FFI transfer in pylance, so
+    // reopening by URI would lose them; refuse rather than read with the wrong identity.
+    if value
+        .getattr("_base_store_params")
+        .map(|v| !v.is_none())
+        .unwrap_or(false)
+    {
+        return Err(PyValueError::new_err(format!(
+            "Dataset '{}' was opened with _base_store_params; lance-csr cannot preserve \
+             runtime-only base store parameters across the Python/Rust boundary",
+            name
+        )));
+    }
+    let version: u64 = value.getattr("version")?.extract()?;
+    let ns_client = value
+        .getattr("_namespace_client")
+        .ok()
+        .filter(|v| !v.is_none());
+    let raw_table_id = value.getattr("_table_id").ok().filter(|v| !v.is_none());
+    if let Some(ns_client) = ns_client {
+        let table_id: Option<Vec<String>> = raw_table_id.and_then(|v| v.extract().ok());
+        let Some(table_id) =
+            table_id.filter(|id| !id.is_empty() && id.iter().all(|s| !s.is_empty()))
+        else {
             return Err(PyValueError::new_err(format!(
-                "Dataset '{}' was opened with {}; CypherEngine can only reopen Lance datasets by URI \
-                 and storage options",
-                name, attr
+                "Dataset '{}' was opened with _namespace_client without a valid _table_id; \
+                 cannot preserve namespace identity",
+                name
             )));
-        }
+        };
+        let namespace = Arc::new(PyLanceNamespace::new(&ns_client)?);
+        // Open lazily through the caller's namespace client, pinned to the exact version,
+        // with native managed-versioning and credential renewal support.
+        return RT
+            .block_on(
+                Some(py),
+                EngineSource::open_namespace_table(namespace, table_id, Some(version)),
+            )?
+            .map_err(graph_error_to_pyerr);
+    }
+    if raw_table_id.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "Dataset '{}' has _table_id without _namespace_client; \
+             cannot preserve namespace identity",
+            name
+        )));
     }
     let uri: String = value.getattr("uri")?.extract()?;
-    let version: u64 = value.getattr("version")?.extract()?;
     let storage_options: HashMap<String, String> = value
         .getattr("initial_storage_options")?
         .extract::<Option<HashMap<String, String>>>()?
@@ -1310,7 +1345,7 @@ impl CypherEngine {
             let namespace = namespace.borrow().inner.clone();
             RT.block_on(
                 Some(py),
-                EngineSource::open_namespace(namespace.as_ref(), &config.inner),
+                EngineSource::open_namespace_arc(namespace, &config.inner),
             )?
             .map_err(graph_error_to_pyerr)?
         } else {
@@ -1711,15 +1746,7 @@ impl SqlEngine {
         let mut sources = HashMap::new();
         for (key, value) in datasets.iter() {
             let name: String = key.extract()?;
-            // A Lance dataset opened through a namespace can't be reopened by URI, so
-            // without a graph it is read into memory, as SqlEngine always did.
-            let source = match python_value_to_source(py, &name, &value) {
-                Err(_) if config.is_none() && is_lance_dataset(&value)? => {
-                    let (schema, batches) = python_dataset_to_batches(&value)?;
-                    EngineSource::from_batches(schema, batches)
-                }
-                source => source?,
-            };
+            let source = python_value_to_source(py, &name, &value)?;
             sources.insert(name, source);
         }
         let config = config.map(|c| c.inner.clone()).unwrap_or_default();

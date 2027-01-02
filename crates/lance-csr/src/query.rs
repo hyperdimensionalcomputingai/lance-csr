@@ -1439,8 +1439,12 @@ impl CypherQuery {
         let mut providers = HashMap::new();
 
         for table_name in required_tables {
-            let (_, _, dataset) =
-                crate::engine::open_namespace_table(namespace.as_ref(), &table_name).await?;
+            let (_, _, dataset) = crate::namespace::open_namespace_dataset(
+                namespace.clone(),
+                std::slice::from_ref(&table_name),
+                None,
+            )
+            .await?;
 
             let dataset = Arc::new(dataset);
             let provider: Arc<dyn TableProvider> =

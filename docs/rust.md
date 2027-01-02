@@ -68,6 +68,16 @@ Each input is an `EngineSource`:
     queries need it, and `storage_options` are kept so `checkout_latest()` can reopen it with the same credentials.
     See [Lance datasets](lance.md).
 
+`EngineSource::open_namespace_table(namespace, table_id, version)`
+:   Opens one table (including multi-component hierarchical `table_id`s) through an `Arc<dyn LanceNamespace>`,
+    preserving catalogue-managed versioning (`managed_versioning = true`), version pinning, automatic renewal
+    of expiring vended credentials, and per-open caller isolation. Retains the namespace client so
+    `checkout_latest()` re-describes the table. Use `EngineSource::open_namespace_arc(namespace, &config)`
+    to open every table in a `GraphConfig` the same way. The older borrowed `EngineSource::open_namespace`
+    remains for static, unmanaged namespaces such as `DirNamespace`, and rejects `managed_versioning = true`
+    or expiring credentials (`expires_at_millis`) with a `ConfigError`. See
+    `cargo run -p lance-csr --example namespace_lazy_lance`.
+
 `EngineSource::Arrow(batch)`
 :   An in-memory Arrow `RecordBatch`. It never changes; build a new engine to replace it.
 

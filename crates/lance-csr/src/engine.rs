@@ -60,6 +60,14 @@ use crate::logical_plan::FanOut;
 use crate::query::CypherQuery;
 use crate::{GraphSourceCatalog, InMemoryCatalog};
 
+/// Reference to a table inside a Lance namespace, kept so `checkout_latest()` re-resolves
+/// the table location and credentials instead of reusing stale URI/storage options.
+#[derive(Clone)]
+pub struct NamespaceTableRef {
+    pub namespace: Arc<dyn lance_namespace::LanceNamespace>,
+    pub table_id: Vec<String>,
+}
+
 /// One input dataset as registered with a [`CypherEngine`].
 #[derive(Clone)]
 pub enum EngineSource {
@@ -67,11 +75,13 @@ pub enum EngineSource {
     ///
     /// `dataset` is pinned to one version; only `checkout_latest()` replaces it. `uri` and
     /// `storage_options` are kept so `checkout_latest()` can reopen the same location with the
-    /// same credentials.
+    /// same credentials. When `namespace` is set, `checkout_latest()` re-describes the table
+    /// through the namespace to pick up refreshed credentials and location.
     Lance {
         uri: String,
         storage_options: HashMap<String, String>,
         dataset: Arc<Dataset>,
+        namespace: Option<NamespaceTableRef>,
     },
     /// In-memory Arrow data supplied by the caller. Treated as immutable: replacing
     /// it requires a new engine.
@@ -108,16 +118,87 @@ impl EngineSource {
             uri,
             storage_options,
             dataset: Arc::new(dataset),
+            namespace: None,
         })
     }
 
-    /// Open every node label and relationship table of `config` through `namespace`, keyed by
-    /// the name as written in the config, at the version and with the storage options
-    /// `describe_table` returns (the latest version when it returns none).
+    /// Open a single table `table_id` through `namespace`, pinned to `version` (`None` uses
+    /// the version returned by `describe_table`, or the latest version when it returns none).
+    ///
+    /// Uses Lance's native namespace builder so expiring vended credentials refresh through
+    /// `namespace` during scans and `managed_versioning = true` resolves manifests through the
+    /// catalogue. Each open uses an isolated `namespace_id()` so distinct callers never share a
+    /// cached `ObjectStore`, and retains the namespace reference so
+    /// [`CypherEngine::checkout_latest`] re-describes the table.
     ///
     /// # Errors
-    /// [`GraphError::ConfigError`] if the namespace can't resolve a table or its dataset
-    /// can't be opened.
+    /// [`GraphError::ConfigError`] if the namespace denies access, fails to resolve the
+    /// table, or the dataset can't be opened.
+    pub async fn open_namespace_table(
+        namespace: Arc<dyn lance_namespace::LanceNamespace>,
+        table_id: Vec<String>,
+        version: Option<u64>,
+    ) -> Result<Self> {
+        let (uri, storage_options, dataset) =
+            crate::namespace::open_namespace_dataset(namespace.clone(), &table_id, version).await?;
+        Ok(Self::Lance {
+            uri,
+            storage_options,
+            dataset: Arc::new(dataset),
+            namespace: Some(NamespaceTableRef {
+                namespace,
+                table_id,
+            }),
+        })
+    }
+
+    /// Open every node label and relationship table of `config` through an owned `namespace`,
+    /// keyed by the name as written in the config.
+    ///
+    /// Unlike [`Self::open_namespace`], this retains `namespace` on every returned source so
+    /// `managed_versioning = true`, expiring vended credentials, caller isolation and
+    /// [`CypherEngine::checkout_latest`] work end to end.
+    ///
+    /// # Errors
+    /// [`GraphError::ConfigError`] if the namespace denies access, can't resolve a table, or
+    /// its dataset can't be opened.
+    pub async fn open_namespace_arc(
+        namespace: Arc<dyn lance_namespace::LanceNamespace>,
+        config: &GraphConfig,
+    ) -> Result<HashMap<String, Self>> {
+        let names: HashSet<String> = config
+            .iter_node_mappings()
+            .map(|(_, mapping)| mapping.label.clone())
+            .chain(
+                config
+                    .iter_relationship_mappings()
+                    .map(|(_, mapping)| mapping.table_name().to_string()),
+            )
+            .collect();
+        futures::future::try_join_all(names.into_iter().map(|name| {
+            let namespace = namespace.clone();
+            async move {
+                let source =
+                    Self::open_namespace_table(namespace, vec![name.clone()], None).await?;
+                Ok((name, source))
+            }
+        }))
+        .await
+        .map(|sources| sources.into_iter().collect())
+    }
+
+    /// Open every node label and relationship table of `config` through a borrowed `namespace`,
+    /// keyed by the name as written in the config, at the version and with the storage options
+    /// `describe_table` returns (the latest version when it returns none).
+    ///
+    /// Because a borrowed reference cannot be retained for catalogue-managed versioning or
+    /// credential renewal, this returns [`GraphError::ConfigError`] if a table uses
+    /// `managed_versioning = true` or expiring vended credentials (`expires_at_millis`). Use
+    /// [`Self::open_namespace_arc`] or [`Self::open_namespace_table`] for those namespaces.
+    ///
+    /// # Errors
+    /// [`GraphError::ConfigError`] if the namespace can't resolve a table, requires retained
+    /// namespace ownership, or its dataset can't be opened.
     pub async fn open_namespace(
         namespace: &dyn lance_namespace::LanceNamespace,
         config: &GraphConfig,
@@ -133,16 +214,29 @@ impl EngineSource {
             .collect();
         // Opened concurrently: each open is a few object-store round trips.
         futures::future::try_join_all(names.into_iter().map(|name| async move {
-            let (uri, storage_options, dataset) = open_namespace_table(namespace, name).await?;
+            let (uri, storage_options, dataset) =
+                crate::namespace::open_borrowed_namespace_table(namespace, name).await?;
             let source = Self::Lance {
                 uri,
                 storage_options,
                 dataset: Arc::new(dataset),
+                namespace: None,
             };
             Ok((name.to_string(), source))
         }))
         .await
         .map(|sources| sources.into_iter().collect())
+    }
+
+    /// True when this source was opened through a retained Lance namespace client.
+    pub(crate) fn is_namespace_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::Lance {
+                namespace: Some(_),
+                ..
+            }
+        )
     }
 
     /// A DataFusion table over this source. Lance is scanned lazily, with projection and
@@ -781,19 +875,43 @@ pub async fn open_lance_dataset(
     if let Some(version) = version {
         builder = builder.with_version(version);
     }
-    builder
-        .load()
-        .await
-        .map_err(|e| exec_error(format!("Failed to open Lance dataset {}: {}", uri, e)))
+    let safe_uri = crate::namespace::redact_uri(uri);
+    builder.load().await.map_err(|e| {
+        exec_error(format!(
+            "Failed to open Lance dataset {safe_uri}: {}",
+            crate::namespace::redact_error_message(&e.to_string())
+        ))
+    })
 }
 
-/// Same version number and manifest commit time means the same snapshot.
+/// Same location, version, commit identity and fragments means the same snapshot.
 ///
-/// The timestamp distinguishes a table deleted and recreated at the same location,
-/// which restarts version numbering at 1.
+/// Checking location, commit timestamp, transaction file, manifest path and fragment layout
+/// distinguishes a moved location with the same version or a table deleted and recreated at
+/// the same location (which restarts version numbering at 1).
 fn same_lance_snapshot(a: &Dataset, b: &Dataset) -> bool {
-    a.manifest().version == b.manifest().version
-        && a.manifest().timestamp_nanos == b.manifest().timestamp_nanos
+    let ma = a.manifest();
+    let mb = b.manifest();
+    a.uri() == b.uri()
+        && ma.version == mb.version
+        && ma.timestamp_nanos == mb.timestamp_nanos
+        && ma.branch == mb.branch
+        && ma.transaction_file == mb.transaction_file
+        && a.manifest_location().path == b.manifest_location().path
+        && ma.fragments.len() == mb.fragments.len()
+        && ma
+            .fragments
+            .iter()
+            .zip(mb.fragments.iter())
+            .all(|(fa, fb)| {
+                fa.id == fb.id
+                    && fa.files.len() == fb.files.len()
+                    && fa
+                        .files
+                        .iter()
+                        .zip(fb.files.iter())
+                        .all(|(da, db)| da.path == db.path)
+            })
 }
 
 /// Check that every configured id/endpoint column exists in its dataset, and that the
@@ -921,42 +1039,24 @@ fn check_same_properties(
     )))
 }
 
-/// Resolve `table_name` through `namespace` and open its dataset; returns the location, the
-/// storage options and the dataset.
-pub(crate) async fn open_namespace_table(
-    namespace: &dyn lance_namespace::LanceNamespace,
-    table_name: &str,
-) -> Result<(String, HashMap<String, String>, Dataset)> {
-    let mut request = lance_namespace::models::DescribeTableRequest::new();
-    request.id = Some(vec![table_name.to_string()]);
-    let response = namespace.describe_table(request).await.map_err(|e| {
-        config_error(format!(
-            "Namespace failed to resolve table '{table_name}': {e}"
-        ))
-    })?;
-    let location = response.location.ok_or_else(|| {
-        config_error(format!(
-            "Namespace did not provide a location for table '{table_name}'"
-        ))
-    })?;
-    let version = response
-        .version
-        .map(u64::try_from)
-        .transpose()
-        .map_err(|_| {
-            config_error(format!(
-                "Namespace returned a negative version for table '{table_name}'"
-            ))
-        })?;
-    let storage_options = response.storage_options.unwrap_or_default();
-    let dataset = open_lance_dataset(&location, version, &storage_options)
-        .await
-        .map_err(|e| {
-            config_error(format!(
-                "Failed to open dataset for table '{table_name}' at {location}: {e}"
-            ))
-        })?;
-    Ok((location, storage_options, dataset))
+async fn reopen_latest_lance(
+    uri: &mut String,
+    storage_options: &mut HashMap<String, String>,
+    namespace: Option<&NamespaceTableRef>,
+) -> Result<Dataset> {
+    if let Some(ns_ref) = namespace {
+        let (new_uri, new_options, dataset) = crate::namespace::open_namespace_dataset(
+            ns_ref.namespace.clone(),
+            &ns_ref.table_id,
+            None,
+        )
+        .await?;
+        *uri = new_uri;
+        *storage_options = new_options;
+        Ok(dataset)
+    } else {
+        open_lance_dataset(uri, None, storage_options).await
+    }
 }
 
 /// Build a DataFusion [`SessionContext`] configured with the CSR query planner,
@@ -1304,12 +1404,15 @@ async fn build_key_statistics(
                     distinct.insert(src.name().clone(), entry.outgoing.num_sources());
                     distinct.insert(dst.name().clone(), entry.incoming.num_sources());
                 }
-                None => to_count.extend(
+                // Namespace-backed lazy sources skip the full endpoint scan when CSR is off so
+                // engine construction reads zero data rows; local URI and Arrow keep exact stats.
+                None if !source.is_namespace_backed() => to_count.extend(
                     [src, dst]
                         .into_iter()
                         .filter(|f| is_supported_id_type(f.data_type()))
                         .map(|f| f.name().clone()),
                 ),
+                None => {}
             }
         }
         to_count.retain(|c| !distinct.contains_key(c));
@@ -2015,10 +2118,13 @@ impl CypherEngine {
                 uri,
                 storage_options,
                 dataset,
+                namespace,
             } = source
             {
-                let latest = open_lance_dataset(uri, None, storage_options).await?;
-                if !same_lance_snapshot(&latest, dataset) {
+                let prev_options = storage_options.clone();
+                let latest = reopen_latest_lance(uri, storage_options, namespace.as_ref()).await?;
+                let credentials_rotated = namespace.is_some() && *storage_options != prev_options;
+                if !same_lance_snapshot(&latest, dataset) || credentials_rotated {
                     *dataset = Arc::new(latest);
                 }
             }
@@ -2305,11 +2411,13 @@ impl CypherEngine {
                 uri,
                 storage_options,
                 dataset,
+                namespace,
             } = source
             else {
                 continue;
             };
-            let mut latest = open_lance_dataset(uri, None, storage_options).await?;
+            let prev_options = storage_options.clone();
+            let mut latest = reopen_latest_lance(uri, storage_options, namespace.as_ref()).await?;
             let metrics = lance::dataset::optimize::compact_files(
                 &mut latest,
                 lance::dataset::optimize::CompactionOptions::default(),
@@ -2325,7 +2433,8 @@ impl CypherEngine {
                     ..Default::default()
                 },
             );
-            if !same_lance_snapshot(&latest, dataset) {
+            let credentials_rotated = namespace.is_some() && *storage_options != prev_options;
+            if !same_lance_snapshot(&latest, dataset) || credentials_rotated {
                 *dataset = Arc::new(latest);
             }
         }

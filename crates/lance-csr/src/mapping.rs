@@ -383,6 +383,7 @@ impl GraphSnapshot {
                     uri: pinned.path.clone(),
                     storage_options: storage_options.clone(),
                     dataset: std::sync::Arc::new(dataset),
+                    namespace: None,
                 },
             );
         }

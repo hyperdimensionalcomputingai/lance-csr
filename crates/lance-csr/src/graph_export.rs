@@ -917,6 +917,7 @@ pub(crate) async fn write_node_column(
             uri,
             storage_options,
             dataset,
+            namespace,
         } = source
         else {
             return Err(config_error(format!(
@@ -953,6 +954,7 @@ pub(crate) async fn write_node_column(
             name.clone(),
             uri.clone(),
             storage_options.clone(),
+            namespace.clone(),
             (**dataset).clone(),
             key.clone(),
             existing,
@@ -961,7 +963,7 @@ pub(crate) async fn write_node_column(
     }
 
     let mut updated = Vec::with_capacity(targets.len());
-    for (name, uri, storage_options, mut dataset, key, existing, range) in targets {
+    for (name, uri, storage_options, namespace, mut dataset, key, existing, range) in targets {
         let keys: ArrayRef = std::sync::Arc::new(export.node_keys.slice(range.start, range.len()));
         let keys = cast(&keys, key.data_type())
             .map_err(|e| exec_error(format!("Can't convert keys of '{name}': {e}")))?;
@@ -991,6 +993,7 @@ pub(crate) async fn write_node_column(
                 uri,
                 storage_options,
                 dataset: std::sync::Arc::new(dataset),
+                namespace,
             },
         ));
     }
