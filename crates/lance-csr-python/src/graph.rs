@@ -886,32 +886,38 @@ fn python_value_to_source(
         )));
     }
     let version: u64 = value.getattr("version")?.extract()?;
-    if let Ok(ns_client) = value.getattr("_namespace_client") {
-        if !ns_client.is_none() {
-            let table_id: Option<Vec<String>> = value.getattr("_table_id").ok().and_then(|v| {
-                if v.is_none() {
-                    None
-                } else {
-                    v.extract().ok()
-                }
-            });
-            let Some(table_id) = table_id.filter(|id| !id.is_empty()) else {
-                return Err(PyValueError::new_err(format!(
-                    "Dataset '{}' was opened with _namespace_client without a valid _table_id; \
-                     cannot preserve namespace identity",
-                    name
-                )));
-            };
-            let namespace = Arc::new(PyLanceNamespace::new(&ns_client)?);
-            // Open lazily through the caller's namespace client, pinned to the exact version,
-            // with a StorageOptionsProvider so expiring credentials refresh through it.
-            return RT
-                .block_on(
-                    Some(py),
-                    EngineSource::open_namespace_table(namespace, table_id, Some(version)),
-                )?
-                .map_err(graph_error_to_pyerr);
-        }
+    let ns_client = value
+        .getattr("_namespace_client")
+        .ok()
+        .filter(|v| !v.is_none());
+    let raw_table_id = value.getattr("_table_id").ok().filter(|v| !v.is_none());
+    if let Some(ns_client) = ns_client {
+        let table_id: Option<Vec<String>> = raw_table_id.and_then(|v| v.extract().ok());
+        let Some(table_id) =
+            table_id.filter(|id| !id.is_empty() && id.iter().all(|s| !s.is_empty()))
+        else {
+            return Err(PyValueError::new_err(format!(
+                "Dataset '{}' was opened with _namespace_client without a valid _table_id; \
+                 cannot preserve namespace identity",
+                name
+            )));
+        };
+        let namespace = Arc::new(PyLanceNamespace::new(&ns_client)?);
+        // Open lazily through the caller's namespace client, pinned to the exact version,
+        // with native managed-versioning and credential renewal support.
+        return RT
+            .block_on(
+                Some(py),
+                EngineSource::open_namespace_table(namespace, table_id, Some(version)),
+            )?
+            .map_err(graph_error_to_pyerr);
+    }
+    if raw_table_id.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "Dataset '{}' has _table_id without _namespace_client; \
+             cannot preserve namespace identity",
+            name
+        )));
     }
     let uri: String = value.getattr("uri")?.extract()?;
     let storage_options: HashMap<String, String> = value
@@ -1339,7 +1345,7 @@ impl CypherEngine {
             let namespace = namespace.borrow().inner.clone();
             RT.block_on(
                 Some(py),
-                EngineSource::open_namespace(namespace.as_ref(), &config.inner),
+                EngineSource::open_namespace_arc(namespace, &config.inner),
             )?
             .map_err(graph_error_to_pyerr)?
         } else {

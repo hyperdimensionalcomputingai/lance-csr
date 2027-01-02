@@ -79,8 +79,10 @@ print(engine.dataset_versions())  # {'Person': 2, 'KNOWS': 2}
 
 What `checkout_latest()` guarantees:
 
-- **Unchanged datasets keep their handle.** A dataset whose version and commit time are unchanged is reused,
-  along with its CSR, node index and statistics, so calling it when nothing changed is cheap.
+- **Unchanged datasets keep their handle.** A dataset whose location, version, commit identity and
+  credentials are unchanged is reused, along with its CSR, node index and statistics, so calling it
+  when nothing changed is cheap. Rotated credentials, a moved table location, or a table dropped and
+  recreated at version 1 are all detected and swapped in.
 - **Schema changes are picked up.** New columns are queryable afterwards.
 - **All or nothing.** The replacement is validated in full before it's swapped in. On error, nothing changes
   and the previous snapshot keeps working.
@@ -176,13 +178,17 @@ engine.checkout_latest()      # the engine sees the new version
 !!! note "Namespace-opened `lance.dataset(...)` handles"
 
     Tables opened with `lance.dataset(namespace_client=..., table_id=...)` are read **lazily** in both
-    `CypherEngine` and `SqlEngine`, without calling `to_table()`. Because `pylance` does not expose the
-    underlying Rust `Dataset` handle to other extensions, the engine bridges the Python `namespace_client`
-    into Rust, pins to the dataset's version, attaches a `LanceNamespaceStorageOptionsProvider` so
-    expiring credentials refresh during scans, and re-describes the table on `checkout_latest()`. Each
-    wrapper uses an isolated namespace ID so separate callers never share a cached object store. Access
-    denials and failed credential refreshes fail closed with an error instead of falling back to ambient
-    credentials or in-memory materialization. Keep `persist_csr=False` with read-only credentials.
+    `CypherEngine` and `SqlEngine`, without calling `to_table()` and without scanning data rows during
+    construction when `use_csr=False`. Because `pylance` does not expose the underlying Rust `Dataset`
+    handle to other extensions, the engine bridges the Python `namespace_client` into Rust, opens
+    through Lance's native namespace builder with `managed_versioning=True` support (`describe_table`,
+    `list_table_versions`, `describe_table_version`), pins to the dataset's version (including tagged
+    pins), renews expiring vended credentials during scans, and re-describes the table on
+    `checkout_latest()`. Each open uses an isolated namespace ID so separate callers never share a
+    cached object store. Access denials, missing namespace operations, incomplete namespace identity,
+    and failed credential refreshes fail closed with redacted errors instead of falling back to
+    ambient credentials or in-memory materialization. Keep `persist_csr=False` with read-only
+    credentials.
 
 ## Compaction and old versions
 

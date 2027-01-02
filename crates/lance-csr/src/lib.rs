@@ -82,7 +82,8 @@ pub const MAX_VARIABLE_LENGTH_HOPS: u32 = 20;
 pub use config::{GraphConfig, NodeMapping, RelationshipMapping};
 pub use csr_index::{CsrIndex, CsrIndexBuilder};
 pub use engine::{
-    open_lance_dataset, CypherEngine, DatasetOptimizeStats, EngineSource, PersistCsr, SqlEngine,
+    open_lance_dataset, CypherEngine, DatasetOptimizeStats, EngineSource, NamespaceTableRef,
+    PersistCsr, SqlEngine,
 };
 pub use error::{GraphError, Result};
 pub use graph_export::{CombineEdges, EdgeWeights, GraphExport};

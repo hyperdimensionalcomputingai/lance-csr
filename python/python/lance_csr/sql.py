@@ -135,9 +135,10 @@ class SqlEngine:
     ------
     ValueError
         If `datasets` is empty, `use_csr` is set without a `config`, a configured
-        column is missing, a Lance dataset has unsupported `_base_store_params` or a
-        namespace client without a valid `_table_id`, or a namespace dataset fails to
-        open (denied/expired access fails closed instead of reading into memory).
+        column is missing, a Lance dataset has unsupported `_base_store_params` or
+        incomplete namespace identity (`_namespace_client` / `_table_id`), or a
+        namespace dataset fails to open (denied/expired access fails closed instead of
+        reading into memory).
 
     Examples
     --------

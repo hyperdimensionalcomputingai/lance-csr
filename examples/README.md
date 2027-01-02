@@ -48,11 +48,17 @@ uv run --with lance-csr python examples/lance_snapshots.py
 uv run --with lance-csr python examples/string_id_csr.py
 ```
 
-- `namespace_lazy_lance.py`: lazy namespace-opened Lance datasets, pinning across `checkout_latest()`,
-  and failing closed when access is revoked.
+- `namespace_lazy_lance.py`: lazy namespace-opened Lance datasets, managed versioning, pinning across
+  `checkout_latest()`, and failing closed when access is revoked.
 
 ```bash
 uv run --with lance-csr --with pylance python examples/namespace_lazy_lance.py
+```
+
+  A matching native Rust example lives in `crates/lance-csr/examples/namespace_lazy_lance.rs`:
+
+```bash
+cargo run -p lance-csr --example namespace_lazy_lance
 ```
 
 - `graph_algorithms.py`: export the graph as CSR arrays, run PageRank and connected components with
